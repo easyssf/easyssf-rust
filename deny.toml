@@ -27,4 +27,19 @@ allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.
 # easyssf-receiver uses it through humantime-serde for the durations of `SsfReceiverConfig`, on
 # values the operator configures. Drop the ignore once the advisory is withdrawn or the durations
 # are parsed by something else.
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0459", "RUSTSEC-2026-0542", "RUSTSEC-2026-0543"]
+#
+# RUSTSEC-2026-0594 (cookie before 0.18.3, private cookie nonces can repeat in processes that fork)
+# is fixed for the axum crate, which reaches cookie 0.18 through tower-sessions. actix-web 4 requires
+# cookie ^0.16, for which there is no fixed release. easyssf-receiver-actix-web adds no cookies
+# itself: it reads and purges the session the application's `SessionMiddleware` keeps, and turns on
+# the cookie session store for its tests only, with `Key::from` and without forking. An application
+# is exposed only if it forks and then adds private cookies on the forking thread in more than one
+# process. Drop the ignore once actix-web moves to cookie 0.18.3 or later.
+ignore = [
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0594",
+]
