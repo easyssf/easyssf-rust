@@ -117,7 +117,9 @@ async fn opaque_subject_revokes_matching_session_and_subject() {
                 issuer,
                 Some("xyz"),
                 None,
-                Some(SystemTime::now() - Duration::from_secs(1))
+                // well before the event: its `event_timestamp` is in whole seconds, so a token issued
+                // one second ago is newer than the event once the clock passes into the next second
+                Some(SystemTime::now() - Duration::from_secs(5))
             ))
             .await
             .unwrap()
