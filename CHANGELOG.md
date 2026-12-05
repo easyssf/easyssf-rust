@@ -16,6 +16,26 @@ reader can hold the changelogs side by side. Versions 0.1.0 to 0.5.0 never exist
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
+The move to jsonwebtoken 12, and with it to rsa 0.10 and p256 0.14: the `rust-crypto` backend no
+longer carries the advisories against rsa 0.9 and crypto-bigint 0.5. The protocol behaviour, the
+options and the database tables are those of 0.7.0, the feature level still that of easyssf 0.7.0
+for Java; the minor version is raised because types of jsonwebtoken and actix-session are part of
+the API. `easyssf-receiver-actix-web` moves to actix-session 0.12.
+
+### Upgrading from 0.7.0
+
+0.8.0 breaks the API in two places, both through a dependency whose types the crates expose:
+
+- `set::supported_algorithm`, `set::rsa_key_bits` and `TestTransmitter::jwk_set` take and return
+  the types of jsonwebtoken 12 (`Algorithm`, `Jwk`, `JwkSet`). An application that names these
+  types raises its own jsonwebtoken dependency to 12; one that does not is not affected. The crypto
+  backend features `rust-crypto` and `aws-lc-rs` are unchanged.
+- `easyssf-receiver-actix-web` with the `actix-session` feature is built on actix-session 0.12:
+  `SsfSessionRevocation`, `sessions::record_login` and `sessions::login` work on its `Session`. An
+  application raises its own actix-session dependency, and with it its `SessionMiddleware`, to 0.12.
+
 ### Changed
 
 - `easyssf-receiver` and `easyssf-test` use jsonwebtoken 12, which builds on rsa 0.10 and p256
@@ -25,6 +45,8 @@ reader can hold the changelogs side by side. Versions 0.1.0 to 0.5.0 never exist
   RUSTSEC-2026-0387 (crypto-bigint 0.5).
 - `easyssf-test` generates its keys with rsa 0.10 and the `SysRng` of `getrandom`, on which it now
   depends: `rand_core` 0.10 has no `OsRng` any more.
+- `easyssf-receiver-actix-web` uses actix-session 0.12 for the `actix-session` feature, whose
+  `Session` is part of the API (`sessions::record_login`, `sessions::login`).
 
 ## [0.7.0] - 2026-11-02
 
