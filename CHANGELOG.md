@@ -3,16 +3,10 @@
 All notable changes to this project will be documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the version follows the Java library.
 
-The version line starts at 0.6.0, not at 0.1.0: the crates follow the release line of
-[easyssf for Java](https://github.com/easyssf/easyssf), of which this library is a port, as the
-[.NET](https://github.com/easyssf/easyssf-dotnet) and [Go](https://github.com/easyssf/easyssf-go)
-ports do. The port was written against the Java library as it stood for its 0.6.0 release and
-carries that state in full: the same protocol behaviour, the same options and defaults, the same
-database tables. The same version therefore means the same feature level on every side, and a
-reader can hold the changelogs side by side. Versions 0.1.0 to 0.5.0 never existed in Rust. Below
-1.0 a minor version may break the API, as in the Java library; between two minor versions,
-`-alpha.N` prereleases follow the Java development line (`0.7.0-alpha.N` alongside
-`0.7.0-SNAPSHOT`).
+The versions follow [easyssf for Java](https://github.com/easyssf/easyssf), of which this library
+is a port, as the [.NET](https://github.com/easyssf/easyssf-dotnet) and
+[Go](https://github.com/easyssf/easyssf-go) ports do: the same version means the same feature
+level, which is why the line starts at 0.6.0. Below 1.0 a minor version may break the API.
 
 ## [Unreleased]
 
