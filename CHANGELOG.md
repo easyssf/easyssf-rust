@@ -20,9 +20,9 @@ reader can hold the changelogs side by side. Versions 0.1.0 to 0.5.0 never exist
 
 The move to jsonwebtoken 12, and with it to rsa 0.10 and p256 0.14: the `rust-crypto` backend no
 longer carries the advisories against rsa 0.9 and crypto-bigint 0.5. The protocol behaviour, the
-options and the database tables are those of 0.7.0, the feature level still that of easyssf 0.7.0
-for Java; the minor version is raised because types of jsonwebtoken and actix-session are part of
-the API. `easyssf-receiver-actix-web` moves to actix-session 0.12.
+options and the database tables are those of 0.7.0, as in easyssf 0.8.0 for Java, whose feature
+level this release has; the minor version is raised because types of jsonwebtoken and actix-session
+are part of the API. `easyssf-receiver-actix-web` moves to actix-session 0.12.
 
 ### Upgrading from 0.7.0
 
@@ -47,6 +47,7 @@ the API. `easyssf-receiver-actix-web` moves to actix-session 0.12.
   depends: `rand_core` 0.10 has no `OsRng` any more.
 - `easyssf-receiver-actix-web` uses actix-session 0.12 for the `actix-session` feature, whose
   `Session` is part of the API (`sessions::record_login`, `sessions::login`).
+- The Keycloak of the examples is 26.8.2-3 (was 26.8.1).
 
 ## [0.7.0] - 2026-11-02
 
