@@ -959,7 +959,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easyssf-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde_json",
  "url",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-actix-web"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "actix-session",
  "actix-web",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-axum"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "easyssf-core",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-sqlx"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "easyssf-core",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-test"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "example-oidc-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "example-resource-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "easyssf-core",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "example-scim-provisioning"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "easyssf-core",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "example-support"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "toml",
@@ -2553,9 +2553,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
