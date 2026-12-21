@@ -233,15 +233,18 @@ impl SsfReceiverConfig {
         {
             // the name is a segment of the path of the endpoint
             for (name, transmitter) in transmitters {
-                if transmitter.delivery_method == SsfDeliveryMethodConfig::Push
-                    && !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-                {
+                // "." and ".." are dot segments (RFC 3986, section 5.2.4): clients and proxies
+                // remove them, so the endpoint would be another path than the one mounted
+                let fits = name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                    && name != "."
+                    && name != "..";
+                if transmitter.delivery_method == SsfDeliveryMethodConfig::Push && !fits {
                     failures.push(format!(
                         "{CONFIGURATION_SECTION}.transmitters.{name}: With a push endpoint per transmitter \
                          ({CONFIGURATION_SECTION}.push.endpoints) the name of a transmitter is part of the path of its \
-                         endpoint and may only consist of letters, digits, '-', '_' and '.'"
+                         endpoint and may only consist of letters, digits, '-', '_' and '.', and not be '.' or '..'"
                     ));
                 }
             }

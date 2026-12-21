@@ -175,8 +175,9 @@ pub struct SsfPollerOptions {
     /// that the transmitter does not deliver the SETs again after a restart; `true` by default.
     pub flush_on_stop: bool,
     /// How long [`SsfPoller::stop`] goes on sending pending acknowledgements, batch after batch,
-    /// and the most one of its requests waits for the response; 5 seconds by default. The request
-    /// for a new access token, if one is needed, is not bounded by it.
+    /// and the most one of its requests waits for the response; 5 seconds by default. The flush as
+    /// a whole is cut off after it, whatever it waits for: the acknowledgement store, a new access
+    /// token or the transmitter.
     pub flush_timeout: Duration,
     /// Whether an answer with an empty body or a JSON object without `sets` counts as a poll
     /// response without SETs; `false` by default. A poll response is a JSON object with a `sets`
@@ -273,9 +274,10 @@ struct Inner {
     checked_endpoint: Mutex<Option<Url>>,
     /// Whether the warning about an answer that is taken for an empty poll response was logged.
     empty_response_seen: AtomicBool,
-    /// What waits for the transmitter and is not in the store, oldest first, see
-    /// [`SsfPoller::record`].
-    unstored_acks: Mutex<Vec<SsfPendingAck>>,
+    /// What waits for the transmitter and is not in the store, oldest first, each with the key
+    /// its acknowledgements are kept under in the store: the issuer of the transmitter or the
+    /// poll endpoint. See [`SsfPoller::record`].
+    unstored_acks: Mutex<Vec<(String, SsfPendingAck)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -447,9 +449,9 @@ impl SsfPoller {
     /// Stops polling: ends the polling task, cancelling an outstanding long poll, and sends the
     /// pending acknowledgements, in as many requests as their number takes and for the
     /// [flush timeout](SsfPollerOptions::flush_timeout) at most, unless
-    /// [`flush_on_stop`](SsfPollerOptions::flush_on_stop) says otherwise. Neither a transmitter
-    /// that does not answer nor an acknowledgement store that fails, a database that is shutting
-    /// down for instance, keeps the poller from stopping.
+    /// [`flush_on_stop`](SsfPollerOptions::flush_on_stop) says otherwise. Neither a transmitter,
+    /// a token provider or an acknowledgement store that does not answer nor a store that fails,
+    /// a database that is shutting down for instance, keeps the poller from stopping.
     pub async fn stop(&self) {
         let task = self.inner.task.lock().unwrap().take();
         let Some(task) = task else {
@@ -460,8 +462,19 @@ impl SsfPoller {
             // the task ends at its next await, a handler that blocks the thread holds it up
             tracing::warn!("The polling task is still handling a SET; it ends after the handlers return");
         }
-        if self.inner.options.flush_on_stop {
-            self.flush_acks().await;
+        let options = &self.inner.options;
+        // the flush as a whole, not only its requests: an acknowledgement store or a token
+        // provider that does not answer must not hold the shutdown up either. What a flush that
+        // is cut off was about to send stays pending
+        if options.flush_on_stop
+            && tokio::time::timeout(options.flush_timeout, self.flush_acks())
+                .await
+                .is_err()
+        {
+            tracing::debug!(
+                timeout = ?options.flush_timeout,
+                "Gave up acknowledging the pending SETs before stopping, they are sent with the next poll"
+            );
         }
     }
 
@@ -783,7 +796,10 @@ impl SsfPoller {
         }
         {
             let mut unstored = self.inner.unstored_acks.lock().unwrap();
-            let known = unstored.iter().position(|kept| kept.jti == jti);
+            // per key, like the store: a jti is only unique per transmitter
+            let known = unstored
+                .iter()
+                .position(|(kept_key, kept)| kept_key == key && kept.jti == jti);
             if length > Self::MAX_REPORTED_JTI_LENGTH {
                 tracing::warn!(
                     jti = %abbreviate(jti),
@@ -794,7 +810,7 @@ impl SsfPoller {
                 return Processed::Left;
             }
             match known {
-                Some(index) => unstored[index] = ack,
+                Some(index) => unstored[index].1 = ack,
                 None if unstored.len() >= Self::MAX_UNSTORED_ACKS => {
                     tracing::warn!(
                         jti = %abbreviate(jti),
@@ -804,24 +820,37 @@ impl SsfPoller {
                     );
                     return Processed::Left;
                 }
-                None => unstored.push(ack),
+                None => unstored.push((key.to_owned(), ack)),
             }
         }
         self.report_pending(key).await;
         Processed::Settled
     }
 
-    /// The number of acknowledgements and error reports waiting for the transmitter: in the
-    /// store, none if the store fails, and the ones the poller keeps itself.
+    /// The number of acknowledgements and error reports waiting for the transmitter with the
+    /// given key: in the store, none if the store fails, and the ones the poller keeps itself.
     async fn pending_acks(&self, key: &str) -> usize {
         let stored = self.inner.options.ack_store.size(key).await.unwrap_or(0);
-        stored + self.inner.unstored_acks.lock().unwrap().len()
+        stored + self.unstored_acks(key, usize::MAX).len()
+    }
+
+    /// What the poller keeps itself for the given key, oldest first, at most `limit`. What it
+    /// keeps for another key, the poll endpoint the stream had before for instance, stays where
+    /// it is: it is not for this transmitter.
+    fn unstored_acks(&self, key: &str, limit: usize) -> Vec<SsfPendingAck> {
+        let unstored = self.inner.unstored_acks.lock().unwrap();
+        unstored
+            .iter()
+            .filter(|(kept_key, _)| kept_key == key)
+            .map(|(_, ack)| ack.clone())
+            .take(limit)
+            .collect()
     }
 
     async fn report_pending(&self, key: &str) {
         let options = &self.inner.options;
         if let Ok(size) = options.ack_store.size(key).await {
-            let unstored = self.inner.unstored_acks.lock().unwrap().len();
+            let unstored = self.unstored_acks(key, usize::MAX).len();
             options
                 .metrics
                 .pending_acks_changed(options.transmitter.as_deref(), size + unstored);
@@ -860,10 +889,7 @@ impl SsfPoller {
         self.check_endpoint(endpoint)?;
         let options = &self.inner.options;
         // what the poller keeps itself first, as a restart loses it; both count for the batch
-        let unstored: Vec<SsfPendingAck> = {
-            let unstored = self.inner.unstored_acks.lock().unwrap();
-            unstored.iter().take(options.max_ack_batch).cloned().collect()
-        };
+        let unstored = self.unstored_acks(key, options.max_ack_batch);
         let pending = if unstored.len() < options.max_ack_batch {
             options
                 .ack_store
@@ -933,7 +959,7 @@ impl SsfPoller {
                 .unstored_acks
                 .lock()
                 .unwrap()
-                .retain(|kept| !unstored.contains(kept));
+                .retain(|(kept_key, kept)| kept_key != key || !unstored.contains(kept));
         }
         if !pending.is_empty() {
             let jtis: Vec<String> = pending.iter().map(|ack| ack.jti.clone()).collect();

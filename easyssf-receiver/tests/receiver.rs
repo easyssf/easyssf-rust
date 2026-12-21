@@ -1032,4 +1032,25 @@ fn name_of_a_transmitter_with_an_endpoint_of_its_own_has_to_fit_into_a_path() {
         error.contains("transmitters.tenant/a") && error.contains("path"),
         "{error}"
     );
+    // dot segments (RFC 3986, section 5.2.4): /ssf/push/.. is /ssf/ for clients and proxies
+    let named = |name: &str| -> SsfReceiverConfig {
+        toml::from_str(&format!(
+            r#"
+            [push]
+            endpoints = "both"
+            [transmitters."{name}"]
+            transmitter-issuer = "https://a.example"
+            expected-audience = "a"
+            "#
+        ))
+        .unwrap()
+    };
+    for name in [".", ".."] {
+        let error = named(name).validate().unwrap_err().to_string();
+        assert!(error.contains("'.' or '..'"), "{name}: {error}");
+    }
+    // a period inside a name is an ordinary character
+    for name in ["tenant.a", "a..b", ".hidden", "..."] {
+        named(name).validate().unwrap();
+    }
 }
