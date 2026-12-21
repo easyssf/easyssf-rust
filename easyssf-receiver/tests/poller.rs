@@ -1520,3 +1520,195 @@ async fn stop_sends_the_reports_the_poller_keeps_itself() {
     assert_eq!(poller.pending_ack_count().await, 0);
     assert_eq!(transmitter.queued_set_count(), 0);
 }
+
+// ---- the flush on stop as a whole is bounded
+
+/// An acknowledgement store that stops answering, as a database does whose connection stalls.
+#[derive(Default)]
+struct StallingAckStore {
+    inner: InMemorySsfPollAckStore,
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+impl StallingAckStore {
+    async fn stall(&self) {
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait]
+impl SsfPollAckStore for StallingAckStore {
+    async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        self.stall().await;
+        self.inner.record(issuer, ack).await
+    }
+
+    async fn pending(
+        &self,
+        issuer: &str,
+        limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.stall().await;
+        self.inner.pending(issuer, limit).await
+    }
+
+    async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.stall().await;
+        self.inner.remove(issuer, jtis).await
+    }
+
+    async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.stall().await;
+        self.inner.size(issuer).await
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_longer_than_the_flush_timeout_for_an_ack_store_that_does_not_answer() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(StallingAckStore::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(transmitter.issuer().to_owned()),
+            interval: Duration::from_secs(60),
+            flush_timeout: Duration::from_millis(200),
+            ..SsfPollerOptions::default()
+        },
+    );
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    store
+        .inner
+        .record(transmitter.issuer(), easyssf_receiver::poll::SsfPendingAck::ack("owed"))
+        .await
+        .unwrap();
+    store.stalled.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    poller.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(!poller.is_running());
+    assert_eq!(transmitter.poll_requests(), 1);
+}
+
+/// A token provider that stops answering, as one does whose authorization server hangs.
+#[derive(Default)]
+struct StallingTokenProvider(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl easyssf_receiver::transmitter::SsfTransmitterTokenProvider for StallingTokenProvider {
+    async fn access_token(&self) -> Result<Option<String>, easyssf_receiver::transmitter::SsfTransmitterUnavailable> {
+        if self.0.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(Some(TestTransmitter::ACCESS_TOKEN.to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_longer_than_the_flush_timeout_for_a_token_provider_that_does_not_answer() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let tokens = Arc::new(StallingTokenProvider::default());
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        transmitter.clone(),
+        tokens.clone(),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(transmitter.issuer().to_owned()),
+            interval: Duration::from_secs(60),
+            flush_timeout: Duration::from_millis(200),
+            ..SsfPollerOptions::default()
+        },
+    );
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    owe(&store, transmitter.issuer(), 1).await;
+    tokens.0.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    poller.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(transmitter.poll_requests(), 1);
+    assert_eq!(
+        store.size(transmitter.issuer()).await.unwrap(),
+        1,
+        "sent with the next poll"
+    );
+}
+
+// ---- reports the poller keeps itself belong to the endpoint they were made for
+
+/// Routes requests to the transmitter whose host they name.
+#[derive(Clone)]
+struct ByHost(TestTransmitter, TestTransmitter);
+
+#[async_trait]
+impl SsfHttpClient for ByHost {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        if request.url.host_str() == Url::parse(self.1.issuer()).unwrap().host_str() {
+            self.1.execute(request).await
+        } else {
+            self.0.execute(request).await
+        }
+    }
+}
+
+/// Without a transmitter the acknowledgements are kept by poll endpoint. A report the poller keeps
+/// itself for one endpoint is not sent to the endpoint the stream has next.
+#[tokio::test]
+async fn report_the_poller_keeps_itself_is_not_sent_to_another_endpoint() {
+    let first = TestTransmitter::new();
+    let second = TestTransmitter::with_metadata(easyssf_test::MetadataLocation::Ssf, Some("second.example"));
+    let endpoint = Arc::new(Mutex::new(Url::parse(&first.poll_uri()).unwrap()));
+    let supplied = endpoint.clone();
+    let poller = SsfPoller::new(
+        ByHost(first.clone(), second.clone()),
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(supplied.lock().unwrap().clone())),
+        Arc::new(processor(&first)),
+        SsfPollerOptions {
+            ack_store: Arc::new(ColumnOf255::default()),
+            max_ack_batch: 1,
+            ..options()
+        },
+    );
+    queue_with_jti_of(&first, "long-1-", 300);
+    let pending = queue_with_jti_of(&first, "long-2-", 300);
+    // the request that acknowledges right away carries one batch, one report stays
+    assert_eq!(poller.poll_now().await.unwrap(), 2);
+    assert_eq!(first.reported_errors().len(), 1);
+    assert_eq!(poller.pending_ack_count().await, 1);
+
+    // the stream moves to another endpoint
+    *endpoint.lock().unwrap() = Url::parse(&second.poll_uri()).unwrap();
+    assert_eq!(
+        poller.pending_ack_count().await,
+        0,
+        "nothing is owed to the new endpoint"
+    );
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+    assert_eq!(second.poll_requests(), 1);
+    assert!(second.last_poll_request().get("setErrs").is_none());
+    assert!(second.reported_errors().is_empty());
+
+    // and back: the report is still there for the endpoint it was made for
+    *endpoint.lock().unwrap() = Url::parse(&first.poll_uri()).unwrap();
+    assert_eq!(poller.pending_ack_count().await, 1);
+    poller.poll_now().await.unwrap();
+    assert_eq!(first.reported_errors().len(), 2);
+    assert_eq!(first.reported_errors()[1].0, pending);
+    assert_eq!(poller.pending_ack_count().await, 0);
+}

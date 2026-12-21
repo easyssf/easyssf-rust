@@ -220,7 +220,8 @@ Changed behaviour, without a compile error:
   lists the endpoints (`SsfPushEndpoint`); `push_route_for_transmitter` of the axum crate and
   `configure_push_for_transmitter` of the actix-web crate mount one at a path of your own. With
   endpoints per transmitter the name of a transmitter that pushes may only consist of letters,
-  digits, `-`, `_` and `.`.
+  digits, `-`, `_` and `.`, and not be `.` or `..`, which are dot segments of a path (RFC 3986,
+  section 5.2.4) that clients and proxies remove.
 - `SsfPushHandler::authenticate(authorization_header)` checks the `Authorization` header of a push
   request before its body is read. The push routes of the framework crates call it first, so a
   caller without the expected header no longer makes them read a body of up to 256 KiB. `handle`
@@ -232,7 +233,9 @@ Changed behaviour, without a compile error:
   by. No setting of the configuration.
 - `SsfPollerOptions::flush_timeout`, 5 seconds by default: how long `SsfPoller::stop` goes on
   sending pending acknowledgements, and the most one of its requests waits for the response, see
-  Fixed. No setting of the configuration.
+  Fixed. The flush as a whole is cut off after it, also where it waits for the acknowledgement
+  store or for a new access token, which the Java library does not bound. No setting of the
+  configuration.
 - `TestTransmitter::push_authorization_header(stream_id)` returns the `Authorization` header the
   receiver set for a stream, which the stream configurations the test transmitter returns do not
   contain.
@@ -260,6 +263,8 @@ Changed behaviour, without a compile error:
   others, go first, and are sent by the flush on stop. A SET beyond those bounds is not reported
   and not settled: it is logged with a warning, and a long poll waits the interval before it asks
   for it again. Log messages and error descriptions show the first 64 characters of such a `jti`.
+  The reports are kept by transmitter like the ones in the store, by poll endpoint where the poller
+  is given no transmitter, so a report for one endpoint is not sent to another.
   SQLite does not enforce the length of a column and was not affected. Not yet in a release of
   easyssf for Java.
 - `SsfPoller::stop` sends all pending acknowledgements, not only the first batch. A request carries
