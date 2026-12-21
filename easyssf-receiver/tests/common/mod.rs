@@ -1,15 +1,18 @@
 //! Shared helpers of the receiver tests.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use easyssf_receiver::Clock;
+use async_trait::async_trait;
 use easyssf_receiver::event::SsfEventContext;
+use easyssf_receiver::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
 use easyssf_receiver::set::{
     HttpSsfJwkSetSource, InMemorySsfJtiDedupStore, JwtSsfSetVerifier, SsfSetProcessor, SsfSetVerifierOptions,
 };
 use easyssf_receiver::transmitter::{SsfTransmitterMetadataResolver, SsfTransmitterUriPolicy};
+use easyssf_receiver::{BoxError, Clock};
 use easyssf_test::TestTransmitter;
 use url::Url;
 
@@ -103,5 +106,80 @@ impl Recorder {
             .iter()
             .map(|c| c.event_token().jti().to_owned())
             .collect()
+    }
+}
+
+/// An HTTP client that answers with the given responses, in order, and records the requests; the
+/// `ScriptedSsfHttpClient` of the Java tests. The last response is repeated.
+#[derive(Clone, Default)]
+pub struct Scripted {
+    responses: Arc<Mutex<VecDeque<SsfHttpResponse>>>,
+    requests: Arc<Mutex<Vec<SsfHttpRequest>>>,
+}
+
+impl Scripted {
+    pub fn respond(self, status: u16, body: &str) -> Self {
+        self.responses
+            .lock()
+            .unwrap()
+            .push_back(SsfHttpResponse::new(status, body));
+        self
+    }
+
+    pub fn requests(&self) -> Vec<SsfHttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl SsfHttpClient for Scripted {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        self.requests.lock().unwrap().push(request);
+        let mut responses = self.responses.lock().unwrap();
+        match responses.len() {
+            0 => Err("the script has no response".into()),
+            1 => Ok(responses[0].clone()),
+            _ => Ok(responses.pop_front().unwrap()),
+        }
+    }
+}
+
+/// Hands the requests to the transmitter of the tests and records them.
+#[derive(Clone)]
+pub struct Capturing {
+    transmitter: TestTransmitter,
+    requests: Arc<Mutex<Vec<SsfHttpRequest>>>,
+}
+
+impl Capturing {
+    pub fn new(transmitter: &TestTransmitter) -> Self {
+        Self {
+            transmitter: transmitter.clone(),
+            requests: Arc::default(),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<SsfHttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The parameters of the form the most recent request posted.
+    pub fn last_form(&self) -> std::collections::HashMap<String, String> {
+        let requests = self.requests.lock().unwrap();
+        let body = requests
+            .last()
+            .and_then(|request| request.body.clone())
+            .unwrap_or_default();
+        url::form_urlencoded::parse(body.as_bytes())
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SsfHttpClient for Capturing {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        self.requests.lock().unwrap().push(request.clone());
+        self.transmitter.execute(request).await
     }
 }

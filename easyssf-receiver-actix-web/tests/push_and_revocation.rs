@@ -13,8 +13,8 @@ use easyssf_receiver::event::{SsfEventContext, for_event};
 use easyssf_receiver::push::SsfPushHandler;
 use easyssf_receiver::revocation::SsfTokenClaims;
 use easyssf_receiver_actix_web::{SsfRevocation, configure_push, configure_push_for};
-use easyssf_test::TestTransmitter;
 use easyssf_test::subjects::{complex, iss_sub, opaque};
+use easyssf_test::{MetadataLocation, TestTransmitter};
 use serde_json::Value;
 
 const SECRET: &str = "Bearer s3cr3t";
@@ -258,4 +258,141 @@ async fn revoked_session_is_purged_on_its_next_request() {
         .cookies()
         .any(|c| c.value().is_empty() || c.max_age().is_some_and(|age| age.is_zero()));
     assert!(removed, "the session cookie was removed");
+}
+
+/// Routes requests to the transmitter whose host they name.
+struct TwoTransmitters(TestTransmitter, TestTransmitter);
+
+#[async_trait::async_trait]
+impl easyssf_receiver::http::SsfHttpClient for TwoTransmitters {
+    async fn execute(
+        &self,
+        request: easyssf_receiver::http::SsfHttpRequest,
+    ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+        if request.url.host_str() == Some("first.example") {
+            self.0.execute(request).await
+        } else {
+            self.1.execute(request).await
+        }
+    }
+}
+
+/// A receiver of two transmitters that push, `default` with `Bearer first` and `second` with
+/// `Bearer second`, and one that is polled, with the given `push.endpoints`.
+fn two_transmitters(endpoints: &str) -> (TestTransmitter, TestTransmitter, SsfReceiverConfig) {
+    let first = TestTransmitter::with_metadata(MetadataLocation::Ssf, Some("first.example"));
+    let second = TestTransmitter::with_metadata(MetadataLocation::Ssf, Some("second.example"));
+    let config = toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        expected-audience = "{aud}"
+        [push]
+        expected-auth-header = "Bearer first"
+        endpoints = "{endpoints}"
+        [transmitters.second]
+        transmitter-issuer = "{}"
+        expected-audience = "{aud}"
+        [transmitters.second.push]
+        expected-auth-header = "Bearer second"
+        [transmitters.polled]
+        transmitter-issuer = "https://polled.example"
+        expected-audience = "{aud}"
+        delivery-method = "poll"
+        [transmitters.polled.poll]
+        endpoint-url = "https://polled.example/poll"
+        auto-startup = false
+        "#,
+        first.issuer(),
+        second.issuer(),
+        aud = TestTransmitter::AUDIENCE
+    ))
+    .unwrap();
+    (first, second, config)
+}
+
+#[actix_web::test]
+async fn every_transmitter_that_pushes_has_an_endpoint_of_its_own() {
+    let (first, second, config) = two_transmitters("per-transmitter");
+    let receiver = SsfReceiver::builder(config)
+        .http_client(TwoTransmitters(first.clone(), second.clone()))
+        .build()
+        .unwrap();
+    let app = test::init_service(App::new().configure(configure_push_for(&receiver))).await;
+    let set = |transmitter: &TestTransmitter| {
+        transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")))
+    };
+    let post = |path: &'static str, authorization: &'static str, body: String| {
+        test::TestRequest::post()
+            .uri(path)
+            .insert_header(("authorization", authorization))
+            .set_payload(body)
+            .to_request()
+    };
+    let response = test::call_service(&app, post("/ssf/push/default", "Bearer first", set(&first))).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let response = test::call_service(&app, post("/ssf/push/second", "Bearer second", set(&second))).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    // the header of the transmitter of the endpoint, whatever the SET says
+    let response = test::call_service(&app, post("/ssf/push/default", "Bearer second", set(&second))).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // a valid SET of another transmitter of the receiver at the wrong endpoint
+    let response = test::call_service(&app, post("/ssf/push/default", "Bearer first", set(&second))).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(body["err"], "invalid_issuer");
+    // not the name of a transmitter that pushes, and no shared endpoint
+    for path in ["/ssf/push/polled", "/ssf/push/unknown", "/ssf/push"] {
+        let response = test::call_service(&app, post(path, "Bearer first", set(&first))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[actix_web::test]
+async fn shared_endpoint_stays_next_to_the_endpoints_per_transmitter_if_asked() {
+    let (first, second, config) = two_transmitters("both");
+    let receiver = SsfReceiver::builder(config)
+        .http_client(TwoTransmitters(first.clone(), second.clone()))
+        .build()
+        .unwrap();
+    let app = test::init_service(App::new().configure(configure_push_for(&receiver))).await;
+    for (path, authorization, transmitter) in [
+        ("/ssf/push", "Bearer second", &second),
+        ("/ssf/push/default", "Bearer first", &first),
+    ] {
+        let request = test::TestRequest::post()
+            .uri(path)
+            .insert_header(("authorization", authorization))
+            .set_payload(transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice"))))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, request).await.status(),
+            StatusCode::ACCEPTED,
+            "{path}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn oversized_set_is_answered_with_the_error_document() {
+    let transmitter = TestTransmitter::new();
+    let receiver = receiver(&transmitter, Arc::new(AtomicUsize::new(0)));
+    let app = test::init_service(App::new().configure(configure_push_for(&receiver))).await;
+    let request = test::TestRequest::post()
+        .uri("/ssf/push")
+        .insert_header(("authorization", SECRET))
+        .set_payload("a".repeat(SsfPushHandler::MAX_SET_SIZE + 2))
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = test::read_body_json(response).await;
+    assert_eq!(body["err"], "invalid_request");
+    // a caller without the header gets no further than the header
+    let request = test::TestRequest::post()
+        .uri("/ssf/push")
+        .set_payload("a".repeat(SsfPushHandler::MAX_SET_SIZE + 2))
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, request).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

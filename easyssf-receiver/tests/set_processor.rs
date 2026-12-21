@@ -317,3 +317,90 @@ async fn rejects_set_with_critical_subject_member_the_receiver_does_not_understa
     processor.process(&with_session, SsfDeliveryMethod::Push).await.unwrap();
     assert_eq!(recorder.count(), 1);
 }
+
+struct Rejecting;
+
+#[async_trait]
+impl SsfSetVerifier for Rejecting {
+    async fn verify(&self, _encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError> {
+        Err(SsfSetVerificationError::rejected(
+            SsfErrorCode::InvalidKey,
+            "not signed",
+        ))
+    }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        issuer == "https://idp.example"
+    }
+}
+
+#[derive(Default)]
+struct ReceivedSets(std::sync::Mutex<Vec<String>>);
+
+impl easyssf_receiver::metrics::SsfReceiverMetrics for ReceivedSets {
+    fn set_received(
+        &self,
+        transmitter: Option<&str>,
+        _delivery_method: SsfDeliveryMethod,
+        outcome: easyssf_receiver::metrics::SsfSetOutcome,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", transmitter.unwrap_or("none"), outcome.as_str()));
+    }
+}
+
+/// The `iss` of a SET that does not verify is whatever its sender put there.
+#[tokio::test]
+async fn issuer_of_a_rejected_set_is_only_reported_if_it_is_a_transmitter_of_the_receiver() {
+    let received = Arc::new(ReceivedSets::default());
+    let processor = SsfSetProcessor::without_dedup(Rejecting).options(SsfSetProcessorOptions {
+        metrics: received.clone(),
+        ..SsfSetProcessorOptions::default()
+    });
+    for issuer in [
+        "https://idp.example",
+        "https://made-up-1.example",
+        "https://made-up-2.example",
+    ] {
+        let mut claims = serde_json::Map::new();
+        claims.insert("iss".to_owned(), issuer.into());
+        let set = TestTransmitter::unsigned(&claims);
+        assert!(processor.process(&set, SsfDeliveryMethod::Push).await.is_err());
+    }
+    assert_eq!(
+        *received.0.lock().unwrap(),
+        ["https://idp.example invalid", "none invalid", "none invalid"]
+    );
+}
+
+/// A verifier that does not tell which issuers it knows: every rejected SET counts as one of no
+/// known transmitter.
+#[tokio::test]
+async fn verifier_that_does_not_tell_its_issuers_reports_none() {
+    struct Silent;
+    #[async_trait]
+    impl SsfSetVerifier for Silent {
+        async fn verify(&self, _encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError> {
+            Err(SsfSetVerificationError::rejected(
+                SsfErrorCode::InvalidKey,
+                "not signed",
+            ))
+        }
+    }
+    let received = Arc::new(ReceivedSets::default());
+    let processor = SsfSetProcessor::without_dedup(Silent).options(SsfSetProcessorOptions {
+        metrics: received.clone(),
+        ..SsfSetProcessorOptions::default()
+    });
+    let mut claims = serde_json::Map::new();
+    claims.insert("iss".to_owned(), "https://idp.example".into());
+    assert!(
+        processor
+            .process(&TestTransmitter::unsigned(&claims), SsfDeliveryMethod::Push)
+            .await
+            .is_err()
+    );
+    assert_eq!(*received.0.lock().unwrap(), ["none invalid"]);
+}

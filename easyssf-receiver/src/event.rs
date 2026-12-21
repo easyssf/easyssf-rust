@@ -19,17 +19,39 @@ pub struct SsfEventContext {
     token: SsfEventToken,
     subject: Arc<SsfSubject>,
     delivery: SsfDeliveryMethod,
+    subject_issuers: Arc<[String]>,
 }
 
 impl SsfEventContext {
-    /// The context of a verified SET.
+    /// The context of a verified SET of a transmitter that is responsible for its own issuer
+    /// only, see [`subject_issuers`](Self::subject_issuers).
     pub fn new(token: SsfEventToken, delivery: SsfDeliveryMethod) -> Self {
         let subject = Arc::new(SsfSubject::from(token.subject_id()));
+        let subject_issuers = Arc::from([token.issuer().to_owned()]);
         Self {
             token,
             subject,
             delivery,
+            subject_issuers,
         }
+    }
+
+    /// Sets the issuers the transmitter of the SET is responsible for besides its own, see
+    /// [`subject_issuers`](Self::subject_issuers). Blank ones are left out.
+    pub fn with_subject_issuers<I, S>(mut self, subject_issuers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut issuers = vec![self.token.issuer().to_owned()];
+        for issuer in subject_issuers {
+            let issuer = issuer.as_ref();
+            if !issuer.trim().is_empty() && !issuers.iter().any(|known| known == issuer) {
+                issuers.push(issuer.to_owned());
+            }
+        }
+        self.subject_issuers = Arc::from(issuers);
+        self
     }
 
     /// The verified SET.
@@ -46,6 +68,22 @@ impl SsfEventContext {
     /// SET: a SET is handled at least once, not exactly once (see [`SsfEventHandler`]).
     pub fn idempotency_key(&self) -> String {
         self.token.idempotency_key()
+    }
+
+    /// The issuers the transmitter of the SET is responsible for: its own, the `iss` of the SET,
+    /// first, and those the receiver was told it may name subjects of. A handler acts on the
+    /// users, sessions and tokens of these issuers only, whatever the subject of the event names:
+    /// the signature of a SET proves who sent it, not that the sender is responsible for the
+    /// subject. With several transmitters, the identity providers of the tenants of an
+    /// application for instance, this keeps one from ending the sessions of the users of another.
+    pub fn subject_issuers(&self) -> &[String] {
+        &self.subject_issuers
+    }
+
+    /// Whether the transmitter of the SET is responsible for the given issuer, see
+    /// [`subject_issuers`](Self::subject_issuers).
+    pub fn is_subject_issuer(&self, issuer: &str) -> bool {
+        self.subject_issuers.iter().any(|known| known == issuer)
     }
 
     /// The event type URIs contained in the SET.
@@ -236,6 +274,17 @@ mod tests {
     fn idempotency_key_is_issuer_and_jti() {
         let context = context(json!({ "jti": "abc", "iss": "https://t.example", "iat": 1, "events": { "e": {} } }));
         assert_eq!(context.idempotency_key(), "https://t.example::abc");
+    }
+
+    #[test]
+    fn transmitter_is_responsible_for_its_own_issuer_and_the_ones_it_is_given() {
+        let claims = json!({ "jti": "abc", "iss": "https://t.example", "iat": 1, "events": { "e": {} } });
+        let own = context(claims.clone());
+        assert_eq!(own.subject_issuers(), ["https://t.example"]);
+        assert!(own.is_subject_issuer("https://t.example"));
+        assert!(!own.is_subject_issuer("https://idp.example"));
+        let given = context(claims).with_subject_issuers(["https://idp.example", " ", "https://t.example"]);
+        assert_eq!(given.subject_issuers(), ["https://t.example", "https://idp.example"]);
     }
 
     #[test]

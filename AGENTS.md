@@ -115,7 +115,15 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   tolerate. Keep that habit.
 - **Strict by default, lenient by configuration.** The receiver rejects what the specification
   forbids and tolerates older drafts or known transmitter quirks only behind an explicit mode
-  (`SubjectCompatibilityMode::Legacy`, `allow-insecure-http`).
+  (`SubjectCompatibilityMode::Legacy`, `allow-insecure-http`, `poll.allow-empty-response`).
+- **A transmitter speaks for its own issuer only.** Handlers that act on users, sessions or tokens
+  check `SsfEventContext::subject_issuers()` before they act: the signature of a SET proves who
+  sent it, not that the sender is responsible for the subject. Further issuers come from
+  `subject-issuers`, never from the SET.
+- **Nothing a caller chooses becomes a metric tag or a log line as it is.** The `iss` of a SET
+  that was not verified is only used once `SsfSetVerifier::knows_issuer` says it is a transmitter
+  of the receiver, and the body of a transmitter's error response is reduced to its error code and
+  description (it may echo the `authorization_header` of the push endpoint).
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again. State that
   must survive a restart belongs in a store trait with an in-memory and a sqlx implementation.
 - `#![forbid(unsafe_code)]` and `missing_docs` are workspace lints; every public item has a doc

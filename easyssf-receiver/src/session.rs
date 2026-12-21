@@ -20,12 +20,31 @@ pub trait SsfSessionTerminator: Send + Sync + 'static {
     /// session identifier if it has one, otherwise all sessions of its user. Returns the number
     /// of terminated sessions.
     async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError>;
+
+    /// Terminates the sessions that belong to the given subject among those of users of the given
+    /// issuers, the issuers the transmitter of the event is responsible for
+    /// ([`SsfEventContext::subject_issuers`]). This is what [`SsfSessionTerminationEventHandler`]
+    /// calls.
+    ///
+    /// The default does not know the issuer of a session and terminates the sessions of the
+    /// subject whatever their issuer. Implement it where sessions of users of several issuers
+    /// exist, of several identity providers or tenants: a subject that names no issuer, an email
+    /// address or a session identifier for instance, otherwise ends the sessions of a user of
+    /// another issuer as well. [`subject_claims_matcher::matches_within`] matches within issuers.
+    async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        let _ = issuers;
+        self.terminate_sessions(subject).await
+    }
 }
 
 #[async_trait]
 impl<T: SsfSessionTerminator> SsfSessionTerminator for Arc<T> {
     async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError> {
         (**self).terminate_sessions(subject).await
+    }
+
+    async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        (**self).terminate_sessions_within(subject, issuers).await
     }
 }
 
@@ -34,6 +53,10 @@ impl SsfSessionTerminator for Arc<dyn SsfSessionTerminator> {
     async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError> {
         (**self).terminate_sessions(subject).await
     }
+
+    async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        (**self).terminate_sessions_within(subject, issuers).await
+    }
 }
 
 /// Terminates local sessions in reaction to security events.
@@ -41,6 +64,11 @@ impl SsfSessionTerminator for Arc<dyn SsfSessionTerminator> {
 /// Session events (by default CAEP `session-revoked`) terminate the session named by the event,
 /// or all sessions of its user if it names no session. User events (by default CAEP
 /// `credential-change`) always terminate all sessions of the user.
+///
+/// Only sessions of users of the issuers the transmitter is responsible for are terminated
+/// ([`SsfEventContext::subject_issuers`]): an event whose subject names another issuer is
+/// ignored, and the [`SsfSessionTerminator`] is given the issuers for the subjects that name
+/// none.
 pub struct SsfSessionTerminationEventHandler {
     terminator: Arc<dyn SsfSessionTerminator>,
     session_event_types: Vec<String>,
@@ -92,7 +120,22 @@ impl SsfSessionTerminationEventHandler {
             );
             return Ok(());
         }
-        let terminated = self.terminator.terminate_sessions(&subject).await?;
+        let issuers = context.subject_issuers();
+        if let Some(issuer) = issuer_of(&subject)
+            && !context.is_subject_issuer(issuer)
+        {
+            // the signature of the SET proves who sent it, not that the sender is responsible
+            // for the subject
+            tracing::warn!(
+                event = alias,
+                jti = context.event_token().jti(),
+                issuer,
+                transmitter = context.event_token().issuer(),
+                "event names a subject of an issuer the transmitter is not responsible for, no sessions were terminated"
+            );
+            return Ok(());
+        }
+        let terminated = self.terminator.terminate_sessions_within(&subject, issuers).await?;
         tracing::info!(
             event = alias,
             terminated,
@@ -101,6 +144,15 @@ impl SsfSessionTerminationEventHandler {
         );
         Ok(())
     }
+}
+
+/// The issuer the subject names: the one of its session or, as a session belongs to its user, of
+/// the user.
+fn issuer_of(subject: &SsfSubject) -> Option<&str> {
+    subject
+        .session()
+        .and_then(|session| session.issuer())
+        .or_else(|| subject.issuer())
 }
 
 fn describe(subject: &SsfSubject) -> String {
@@ -146,6 +198,12 @@ impl SsfEventHandler for SsfSessionTerminationEventHandler {
 /// its `userName`. A SCIM attribute that is multi-valued, such as `emails`, matches if any of its
 /// values (the `value` of each entry) does. Values compared with the `email` claim match ignoring
 /// case, all others exactly.
+///
+/// Most identifiers name no issuer: an email address, a phone number, a session or opaque
+/// identifier and a SCIM resource match a user of any issuer. Where users of several issuers log
+/// in, use [`subject_claims_matcher::matches_within`] with the issuers the transmitter of the
+/// event is responsible for ([`SsfEventContext::subject_issuers`]): only claims with an `iss`
+/// among them match then.
 pub mod subject_claims_matcher {
     use super::*;
 
@@ -163,6 +221,20 @@ pub mod subject_claims_matcher {
             .map(|(a, c)| ((*a).to_owned(), (*c).to_owned()))
             .collect();
         matches_with(subject, claims, name, &defaults)
+    }
+
+    /// Like [`matches_with`], within the issuers the transmitter of the event is responsible for
+    /// ([`SsfEventContext::subject_issuers`]): the subject only matches claims whose `iss` is one
+    /// of `issuers`, so claims without an `iss` never match.
+    pub fn matches_within(
+        subject: &SsfSubject,
+        claims: &Map<String, Value>,
+        name: Option<&str>,
+        scim_attribute_claims: &[(String, String)],
+        issuers: &[String],
+    ) -> bool {
+        string(claims, "iss").is_some_and(|issuer| issuers.contains(&issuer))
+            && matches_with(subject, claims, name, scim_attribute_claims)
     }
 
     /// Like [`matches()`], with the attributes of a `scim` subject (RFC 9967) and the claim each is

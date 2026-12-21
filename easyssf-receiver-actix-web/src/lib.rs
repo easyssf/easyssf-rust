@@ -59,35 +59,104 @@ pub fn configure_push(handler: SsfPushHandler) -> impl Fn(&mut web::ServiceConfi
     configure_push_at(DEFAULT_PUSH_PATH.to_owned(), handler)
 }
 
-/// Configures the push endpoint at `path` for `App::configure`.
+/// Configures the push endpoint at `path` for `App::configure`. The `Authorization` header is
+/// checked before the body is read where it does not depend on the issuer of the SET.
 pub fn configure_push_at(path: String, handler: SsfPushHandler) -> impl Fn(&mut web::ServiceConfig) + Clone {
+    configure(vec![(path, None)], handler)
+}
+
+/// Configures the push endpoint of one transmitter at `path` for `App::configure`, a path of its
+/// own, with the name of the transmitter for instance. It checks the `Authorization` header of
+/// that transmitter before it reads the body and rejects a SET of another transmitter with
+/// `invalid_issuer`, see [`SsfPushHandler::handle_for`]. `transmitter_issuer` is the issuer of the
+/// transmitter the endpoint belongs to.
+pub fn configure_push_for_transmitter(
+    path: String,
+    handler: SsfPushHandler,
+    transmitter_issuer: &str,
+) -> impl Fn(&mut web::ServiceConfig) + Clone {
+    configure(vec![(path, Some(Arc::from(transmitter_issuer)))], handler)
+}
+
+/// Configures the push endpoints of a configured receiver for `App::configure`, by
+/// `easyssf.receiver.push.endpoints`: the endpoint all transmitters share at
+/// `easyssf.receiver.push.endpoint-path`, an endpoint per transmitter that delivers by push at
+/// that path followed by its name (`/ssf/push/default`, `/ssf/push/<name>`), or both. A name that
+/// is not the one of a transmitter that pushes has no route and is answered with `404`.
+pub fn configure_push_for(receiver: &SsfReceiver) -> impl Fn(&mut web::ServiceConfig) + Clone {
+    let endpoints: Vec<(String, Option<Arc<str>>)> = receiver
+        .push_endpoints()
+        .into_iter()
+        .map(|endpoint| {
+            tracing::info!(
+                path = endpoint.path,
+                transmitter = endpoint.transmitter_issuer.as_deref().unwrap_or("all"),
+                "Receiving SSF security events"
+            );
+            (endpoint.path, endpoint.transmitter_issuer.map(Arc::from))
+        })
+        .collect();
+    configure(endpoints, receiver.push_handler())
+}
+
+fn configure(
+    endpoints: Vec<(String, Option<Arc<str>>)>,
+    handler: SsfPushHandler,
+) -> impl Fn(&mut web::ServiceConfig) + Clone {
     move |cfg: &mut web::ServiceConfig| {
-        cfg.service(
-            web::resource(path.clone())
-                .app_data(web::Data::new(handler.clone()))
-                .app_data(web::PayloadConfig::new(SsfPushHandler::MAX_SET_SIZE + 1))
-                .route(web::post().to(push)),
-        );
+        for (path, transmitter_issuer) in &endpoints {
+            cfg.service(
+                web::resource(path.clone())
+                    .app_data(web::Data::new(PushState {
+                        handler: handler.clone(),
+                        transmitter_issuer: transmitter_issuer.clone(),
+                    }))
+                    .route(web::post().to(push)),
+            );
+        }
     }
 }
 
-/// Configures the push endpoint of a configured receiver, at
-/// `easyssf.receiver.push.endpoint-path`, for `App::configure`.
-pub fn configure_push_for(receiver: &SsfReceiver) -> impl Fn(&mut web::ServiceConfig) + Clone {
-    tracing::info!(path = receiver.push_endpoint_path(), "Receiving SSF security events");
-    configure_push_at(receiver.push_endpoint_path().to_owned(), receiver.push_handler())
+struct PushState {
+    handler: SsfPushHandler,
+    /// The transmitter the endpoint belongs to, `None` for the endpoint all transmitters share.
+    transmitter_issuer: Option<Arc<str>>,
 }
 
-async fn push(handler: web::Data<SsfPushHandler>, request: HttpRequest, body: web::Bytes) -> HttpResponse {
+async fn push(state: web::Data<PushState>, request: HttpRequest, body: web::Payload) -> HttpResponse {
     let authorization = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let handler = handler.get_ref().clone();
+    let handler = state.handler.clone();
+    let transmitter_issuer = state.transmitter_issuer.clone();
+    // before the body is read: a caller without the expected header does not make the endpoint
+    // read up to 256 KiB
+    let unauthenticated = match &transmitter_issuer {
+        Some(issuer) => handler.authenticate_for(issuer, authorization.as_deref()),
+        None => handler.authenticate(authorization.as_deref()),
+    };
+    if let Some(response) = unauthenticated {
+        return into_response(response);
+    }
+    let body = match body.to_bytes_limited(SsfPushHandler::MAX_SET_SIZE + 1).await {
+        Ok(Ok(body)) => body,
+        // longer than a SET may be
+        Err(_) => return into_response(SsfPushResponse::too_large()),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "Could not read the pushed SET");
+            return HttpResponse::BadRequest().finish();
+        }
+    };
     // the handlers run to completion even when the transmitter disconnects, which drops this
     // future at whatever await it reached; a panic becomes a 500 with the claim left to the lease
-    let processing = tokio::spawn(async move { handler.handle(authorization.as_deref(), &body).await });
+    let processing = tokio::spawn(async move {
+        match &transmitter_issuer {
+            Some(issuer) => handler.handle_for(issuer, authorization.as_deref(), &body).await,
+            None => handler.handle(authorization.as_deref(), &body).await,
+        }
+    });
     match processing.await {
         Ok(response) => into_response(response),
         Err(error) => {

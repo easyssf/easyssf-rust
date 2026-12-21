@@ -24,7 +24,8 @@ metrics = ["dep:metrics"]
 easyssf-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-jsonwebtoken.workspace = true
+# use_pem: the private key of private_key_jwt is read from PEM
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

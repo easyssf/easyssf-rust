@@ -32,8 +32,8 @@ use easyssf_core::stream::SsfStreamConfiguration;
 use url::Url;
 
 use crate::config::{
-    CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfReceiverConfig,
-    SsfReceiverConfigError, SsfStreamManagement, SsfTransmitterConfig,
+    CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfPrivateKeyJwtConfig,
+    SsfPushEndpoints, SsfReceiverConfig, SsfReceiverConfigError, SsfStreamManagement, SsfTransmitterConfig,
 };
 use crate::event::{BoxedSsfEventHandler, SsfEventHandler};
 use crate::http::SsfHttpClient;
@@ -51,9 +51,10 @@ use crate::stream::{
     SsfReceiverStream, SsfStreamClient, SsfStreamRegistrar, SsfStreamRegistrarState, SsfStreamVerification,
 };
 use crate::transmitter::{
-    ClientCredentialsSsfTransmitterTokenProvider, FixedSsfTransmitterTokenProvider, NoSsfTransmitterTokenProvider,
-    SsfClientCredentialsOptions, SsfTransmitter, SsfTransmitterBuilder, SsfTransmitterMetadataResolver,
-    SsfTransmitterTokenProvider, SsfTransmitterUnavailable, SsfTransmitters,
+    ClientCredentialsSsfTransmitterTokenProvider, FileSsfClientAssertionProvider, FixedSsfTransmitterTokenProvider,
+    NoSsfTransmitterTokenProvider, SsfClientAssertionKey, SsfClientAssertionProvider, SsfClientCredentialsOptions,
+    SsfTransmitter, SsfTransmitterBuilder, SsfTransmitterMetadataResolver, SsfTransmitterTokenProvider,
+    SsfTransmitterUnavailable, SsfTransmitters,
 };
 
 /// Customizes a transmitter before it is built: replaces a part the builder built from the
@@ -73,6 +74,7 @@ pub struct SsfReceiverBuilder {
     poll_ack_store: Option<Arc<dyn SsfPollAckStore>>,
     session_terminator: Option<Arc<dyn SsfSessionTerminator>>,
     metrics: Option<Arc<dyn SsfReceiverMetrics>>,
+    client_assertion_provider: Option<Arc<dyn SsfClientAssertionProvider>>,
     customizers: Vec<SsfTransmitterCustomizer>,
 }
 
@@ -129,6 +131,15 @@ impl SsfReceiverBuilder {
         self
     }
 
+    /// Where the JWT comes from that the receiver authenticates with at the token endpoint of a
+    /// transmitter with `oauth2.client-authentication-method = "client-assertion"` and no
+    /// `oauth2.client-assertion.file`: the token the platform issues for the workload (RFC 7523,
+    /// section 2.2).
+    pub fn client_assertion_provider(mut self, provider: impl SsfClientAssertionProvider) -> Self {
+        self.client_assertion_provider = Some(Arc::new(provider));
+        self
+    }
+
     /// Adds a customizer that is called for every transmitter before it is built.
     pub fn customize_transmitter(
         mut self,
@@ -173,6 +184,7 @@ impl SsfReceiverBuilder {
         };
         let verifications_slot = slot.clone();
         let critical_slot = slot.clone();
+        let subject_issuers_slot = slot.clone();
         processor = processor.options(SsfSetProcessorOptions {
             metrics: metrics.clone(),
             stream_verifications: Some(Arc::new(move |issuer| {
@@ -185,6 +197,12 @@ impl SsfReceiverBuilder {
                 critical_slot
                     .get()
                     .map(|transmitters| transmitters.critical_subject_members(issuer))
+                    .unwrap_or_default()
+            })),
+            subject_issuers: Some(Arc::new(move |issuer| {
+                subject_issuers_slot
+                    .get()
+                    .map(|transmitters| transmitters.subject_issuers(issuer))
                     .unwrap_or_default()
             })),
             // a handler may run longer than the lease: the claim is renewed meanwhile
@@ -220,6 +238,7 @@ impl SsfReceiverBuilder {
                 processor.clone(),
                 metrics.clone(),
                 self.poll_ack_store.clone(),
+                self.client_assertion_provider.clone(),
             )?;
             for customizer in &self.customizers {
                 customizer(&mut builder);
@@ -308,6 +327,12 @@ impl SsfSetVerifier for TransmittersVerifier {
         };
         transmitters.verifier().verify(encoded_set).await
     }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        self.slot
+            .get()
+            .is_some_and(|transmitters| transmitters.by_issuer(issuer).is_some())
+    }
 }
 
 fn describe(name: &str, issuer: &str) -> String {
@@ -320,7 +345,9 @@ fn describe(name: &str, issuer: &str) -> String {
 
 /// A builder with every part of the transmitter built from its configuration, as
 /// `SsfTransmitterFactory` builds them in .NET. An application that assembles a receiver by hand
-/// can use it for the parts it does not want to build itself.
+/// can use it for the parts it does not want to build itself. `client_assertion_provider` supplies
+/// the assertion for `oauth2.client-authentication-method = "client-assertion"` where no
+/// `oauth2.client-assertion.file` is configured.
 pub fn transmitter_builder(
     name: &str,
     config: &SsfTransmitterConfig,
@@ -328,6 +355,7 @@ pub fn transmitter_builder(
     processor: Arc<SsfSetProcessor>,
     metrics: Arc<dyn SsfReceiverMetrics>,
     ack_store: Option<Arc<dyn SsfPollAckStore>>,
+    client_assertion_provider: Option<Arc<dyn SsfClientAssertionProvider>>,
 ) -> Result<SsfTransmitterBuilder, SsfReceiverConfigError> {
     let prefix = SsfTransmitterConfig::prefix(name);
     let failures = config.validate(name);
@@ -357,7 +385,7 @@ pub fn transmitter_builder(
             "{prefix}allow-insecure-http is on, the SSF transmitter is used without TLS. For development only"
         );
     }
-    let token_provider: Arc<dyn SsfTransmitterTokenProvider> = token_provider(config, http.clone());
+    let token_provider = token_provider(name, config, http.clone(), client_assertion_provider)?;
     let stream_client = Arc::new(SsfStreamClient::new(
         http.clone(),
         token_provider.clone(),
@@ -397,6 +425,7 @@ pub fn transmitter_builder(
             long_polling_hold: poll.long_polling.then_some(poll.long_polling_hold),
             rate_limit_fallback: poll.rate_limit.fallback_backoff,
             max_pause: poll.rate_limit.max_backoff,
+            allow_empty_response: poll.allow_empty_response,
             uri_policy: config.uri_policy(),
             ..SsfPollerOptions::default()
         };
@@ -439,38 +468,106 @@ pub fn transmitter_builder(
     builder.poller = poller;
     builder.auto_start_polling = config.poll.auto_startup;
     builder.push_authorization_header = config.push.expected_auth_header.clone();
+    builder.subject_issuers = config.subject_issuers.clone();
     Ok(builder)
 }
 
-fn token_provider(config: &SsfTransmitterConfig, http: Arc<dyn SsfHttpClient>) -> Arc<dyn SsfTransmitterTokenProvider> {
+/// The token provider of the transmitter: the configured access token, else the client credentials
+/// grant with the configured client authentication method, else none.
+fn token_provider(
+    name: &str,
+    config: &SsfTransmitterConfig,
+    http: Arc<dyn SsfHttpClient>,
+    client_assertion_provider: Option<Arc<dyn SsfClientAssertionProvider>>,
+) -> Result<Arc<dyn SsfTransmitterTokenProvider>, SsfReceiverConfigError> {
     if let Some(token) = config
         .transmitter_access_token
         .as_deref()
         .filter(|t| !t.trim().is_empty())
     {
-        return Arc::new(FixedSsfTransmitterTokenProvider(token.to_owned()));
+        return Ok(Arc::new(FixedSsfTransmitterTokenProvider(token.to_owned())));
     }
     let Some(token_uri) = &config.oauth2.token_uri else {
-        return Arc::new(NoSsfTransmitterTokenProvider);
+        return Ok(Arc::new(NoSsfTransmitterTokenProvider));
     };
+    let prefix = SsfTransmitterConfig::prefix(name);
     let oauth2 = &config.oauth2;
-    Arc::new(ClientCredentialsSsfTransmitterTokenProvider::new(
-        http,
-        token_uri.clone(),
-        oauth2.client_id.clone().unwrap_or_default(),
-        oauth2.client_secret.clone().unwrap_or_default(),
-        SsfClientCredentialsOptions {
-            scopes: oauth2.scopes.clone(),
-            authenticate_with_request_body: oauth2.client_authentication_method == SsfClientAuthenticationMethod::Post,
-            expiry_safety_window: oauth2.expiry_safety_window,
-            additional_parameters: oauth2
-                .additional_parameters
-                .iter()
-                .map(|(n, v)| (n.clone(), v.clone()))
-                .collect(),
-            ..SsfClientCredentialsOptions::default()
-        },
-    ))
+    let token_uri = token_uri.clone();
+    let client_id = oauth2.client_id.clone().unwrap_or_default();
+    let options = SsfClientCredentialsOptions {
+        scopes: oauth2.scopes.clone(),
+        authenticate_with_request_body: oauth2.client_authentication_method == SsfClientAuthenticationMethod::Post,
+        expiry_safety_window: oauth2.expiry_safety_window,
+        additional_parameters: oauth2
+            .additional_parameters
+            .iter()
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect(),
+        client_assertion_audience: oauth2.private_key_jwt.audience.clone(),
+        ..SsfClientCredentialsOptions::default()
+    };
+    let provider = match oauth2.client_authentication_method {
+        SsfClientAuthenticationMethod::Basic | SsfClientAuthenticationMethod::Post => {
+            ClientCredentialsSsfTransmitterTokenProvider::new(
+                http,
+                token_uri,
+                client_id,
+                oauth2.client_secret.clone().unwrap_or_default(),
+                options,
+            )
+        }
+        SsfClientAuthenticationMethod::TlsClientAuth => {
+            ClientCredentialsSsfTransmitterTokenProvider::with_tls_client_authentication(
+                http, token_uri, client_id, options,
+            )
+        }
+        SsfClientAuthenticationMethod::PrivateKeyJwt => {
+            let key = client_assertion_key(&oauth2.private_key_jwt)
+                .map_err(|e| SsfReceiverConfigError::new(format!("{prefix}oauth2.private-key-jwt.{e}")))?;
+            ClientCredentialsSsfTransmitterTokenProvider::with_private_key_jwt(http, token_uri, client_id, key, options)
+        }
+        SsfClientAuthenticationMethod::ClientAssertion => {
+            let assertions: Arc<dyn SsfClientAssertionProvider> =
+                match (&oauth2.client_assertion.file, client_assertion_provider) {
+                    (Some(file), _) => Arc::new(FileSsfClientAssertionProvider::new(file.clone())),
+                    (None, Some(provider)) => provider,
+                    (None, None) => {
+                        return Err(SsfReceiverConfigError::new(format!(
+                            "{prefix}oauth2.client-assertion.file: The client assertion needs a source: set \
+                             {prefix}oauth2.client-assertion.file or give the builder an SsfClientAssertionProvider"
+                        )));
+                    }
+                };
+            ClientCredentialsSsfTransmitterTokenProvider::with_client_assertion(
+                http,
+                token_uri,
+                oauth2.client_id.as_deref(),
+                assertions,
+                options,
+            )
+        }
+    };
+    Ok(Arc::new(provider))
+}
+
+/// The key of `private_key_jwt` from its settings; the error starts with the key of the setting
+/// that is wrong.
+fn client_assertion_key(config: &SsfPrivateKeyJwtConfig) -> Result<SsfClientAssertionKey, String> {
+    let private_key = config.private_key.as_deref().unwrap_or_default().trim();
+    let pem = if private_key.starts_with("-----BEGIN") {
+        private_key.as_bytes().to_vec()
+    } else {
+        std::fs::read(private_key).map_err(|e| format!("private-key: Could not read the file {private_key}: {e}"))?
+    };
+    let mut key = SsfClientAssertionKey::from_pem(&pem)
+        .map_err(|e| format!("private-key: {e}"))?
+        .with_key_id(config.key_id.as_deref());
+    if let Some(algorithm) = config.algorithm.as_deref().filter(|a| !a.trim().is_empty()) {
+        let algorithm = supported_algorithm(algorithm)
+            .ok_or_else(|| format!("algorithm: Not an asymmetric signature algorithm: {algorithm}"))?;
+        key = key.with_algorithm(algorithm).map_err(|e| format!("algorithm: {e}"))?;
+    }
+    Ok(key)
 }
 
 /// The verifier of the transmitter. The audience is the configured one; without one, the
@@ -607,6 +704,7 @@ impl SsfReceiver {
             poll_ack_store: None,
             session_terminator: None,
             metrics: None,
+            client_assertion_provider: None,
             customizers: Vec::new(),
         }
     }
@@ -634,6 +732,34 @@ impl SsfReceiver {
     /// The path of the push endpoint, `easyssf.receiver.push.endpoint-path`.
     pub fn push_endpoint_path(&self) -> &str {
         &self.config.transmitter.push.endpoint_path
+    }
+
+    /// The push endpoints the application is to offer, by `easyssf.receiver.push.endpoints`: the
+    /// shared one at the endpoint path, and one per transmitter that delivers by push at the
+    /// endpoint path followed by its name, `/ssf/push/default` and `/ssf/push/<name>`. The push
+    /// routes of the framework crates mount them; a name that is not the one of a transmitter
+    /// that pushes has no endpoint and is answered with `404`.
+    pub fn push_endpoints(&self) -> Vec<SsfPushEndpoint> {
+        let push = &self.config.transmitter.push;
+        let mut endpoints = Vec::new();
+        if push.endpoints != SsfPushEndpoints::PerTransmitter {
+            endpoints.push(SsfPushEndpoint {
+                path: push.endpoint_path.clone(),
+                transmitter_issuer: None,
+            });
+        }
+        if push.endpoints != SsfPushEndpoints::Shared {
+            let base = push.endpoint_path.trim_end_matches('/');
+            for transmitter in self.transmitters.all() {
+                if transmitter.poller().is_none() {
+                    endpoints.push(SsfPushEndpoint {
+                        path: format!("{base}/{}", transmitter.name()),
+                        transmitter_issuer: Some(transmitter.issuer().to_owned()),
+                    });
+                }
+            }
+        }
+        endpoints
     }
 
     /// The revocation store the web framework consults.
@@ -699,6 +825,17 @@ impl SsfReceiver {
             transmitters,
         }
     }
+}
+
+/// A push endpoint of a configured receiver, see [`SsfReceiver::push_endpoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsfPushEndpoint {
+    /// The path of the endpoint.
+    pub path: String,
+    /// The issuer of the transmitter the endpoint belongs to, for
+    /// [`SsfPushHandler::handle_for`]; `None` for the endpoint all transmitters share, for
+    /// [`SsfPushHandler::handle`].
+    pub transmitter_issuer: Option<String>,
 }
 
 /// Whether the receiver is in contact with its transmitters.

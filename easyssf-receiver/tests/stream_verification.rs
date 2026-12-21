@@ -172,3 +172,117 @@ async fn processor_rejects_invalid_verification_event_without_handling_or_rememb
         .unwrap();
     assert_eq!(recorder.count(), 1);
 }
+
+#[test]
+fn unanswered_verification_request_is_forgotten_after_its_lifetime() {
+    let clock = common::TestClock::new();
+    let verification = for_stream("s-1")
+        .with_clock(clock.clock())
+        .with_pending_state_lifetime(std::time::Duration::from_secs(120));
+    let state = verification.new_state();
+    // as long as the answer is waited for, another state is not accepted
+    let error = verification
+        .validate(&verification_event(Some("s-1"), Some("made-up")))
+        .unwrap_err();
+    assert_eq!(code(error), SsfErrorCode::InvalidState);
+    clock.advance(std::time::Duration::from_secs(120));
+    // the answer arrived at another instance: the events that follow are not rejected for good
+    assert!(!verification.is_pending());
+    verification
+        .validate(&verification_event(Some("s-1"), Some("made-up")))
+        .unwrap();
+    // and the late answer is a state nobody waits for
+    let strict = verification.with_reject_unrequested_state(true);
+    let error = strict
+        .validate(&verification_event(Some("s-1"), Some(&state)))
+        .unwrap_err();
+    assert_eq!(code(error), SsfErrorCode::InvalidState);
+}
+
+#[test]
+fn keeps_the_most_recent_verification_requests_only() {
+    let clock = common::TestClock::new();
+    let verification = for_stream("s-1")
+        .with_clock(clock.clock())
+        .with_reject_unrequested_state(true);
+    let first = verification.new_state();
+    let mut most_recent = String::new();
+    for _ in 0..SsfStreamVerification::MAX_PENDING_STATES {
+        clock.advance(std::time::Duration::from_secs(1));
+        most_recent = verification.new_state();
+    }
+    let error = verification
+        .validate(&verification_event(Some("s-1"), Some(&first)))
+        .unwrap_err();
+    assert_eq!(code(error), SsfErrorCode::InvalidState);
+    verification
+        .validate(&verification_event(Some("s-1"), Some(&most_recent)))
+        .unwrap();
+}
+
+/// The transmitter delivers the SET that answered a request again after a handler failed on it,
+/// and once more as a duplicate: its state was used up by the first delivery.
+#[tokio::test]
+async fn verification_set_that_is_delivered_again_is_not_rejected_for_its_used_state() {
+    let transmitter = TestTransmitter::new();
+    let verification = Arc::new(SsfStreamVerification::new().with_reject_unrequested_state(true));
+    let lookup = verification.clone();
+    let failures = Arc::new(Mutex::new(1));
+    let handled = Recorder::default();
+    let seen = handled.0.clone();
+    let remaining = failures.clone();
+    let processor = processor(&transmitter)
+        .options(SsfSetProcessorOptions {
+            stream_verifications: Some(Arc::new(move |_| Some(lookup.clone()))),
+            ..SsfSetProcessorOptions::default()
+        })
+        .handler(move |context: SsfEventContext| {
+            let mut remaining = remaining.lock().unwrap();
+            let failed = *remaining > 0;
+            if failed {
+                *remaining -= 1;
+            } else {
+                seen.lock().unwrap().push(context);
+            }
+            async move {
+                if failed {
+                    return Err(easyssf_receiver::BoxError::from("store is down"));
+                }
+                Ok(())
+            }
+        });
+    let answer = |state: &str| {
+        let mut payload = Map::new();
+        payload.insert("state".to_owned(), Value::String(state.to_owned()));
+        transmitter.sign_set(&transmitter.set_claims_with_payload(
+            event_types::SSF_STREAM_VERIFICATION,
+            Some(opaque("s-1")),
+            payload,
+        ))
+    };
+    let set = answer(&verification.new_state());
+    assert!(matches!(
+        processor.process(&set, SsfDeliveryMethod::Push).await,
+        Err(SsfSetProcessingError::Handling { .. })
+    ));
+    // the transmitter delivers the SET again after the 500, and once more for good measure
+    assert_eq!(
+        processor.process(&set, SsfDeliveryMethod::Push).await.unwrap(),
+        easyssf_receiver::set::SsfSetProcessingOutcome::Handled
+    );
+    assert_eq!(
+        processor.process(&set, SsfDeliveryMethod::Push).await.unwrap(),
+        easyssf_receiver::set::SsfSetProcessingOutcome::Duplicate
+    );
+    assert_eq!(handled.count(), 1);
+    assert!(!verification.is_pending());
+    // a state that was never requested is still refused
+    let error = processor
+        .process(&answer("made-up"), SsfDeliveryMethod::Push)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SsfSetProcessingError::Verification(error) if error.code() == Some(SsfErrorCode::InvalidState)
+    ));
+}

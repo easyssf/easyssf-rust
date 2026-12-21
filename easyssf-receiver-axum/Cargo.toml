@@ -39,6 +39,8 @@ tower = { workspace = true, features = ["util"] }
 tower-sessions = { workspace = true, features = ["memory-store", "axum-core"] }
 http-body-util.workspace = true
 toml = "1.1"
+async-trait.workspace = true
+futures-util.workspace = true
 
 [lints]
 workspace = true

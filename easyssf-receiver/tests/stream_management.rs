@@ -640,3 +640,118 @@ async fn stop_deletes_only_a_stream_published_since_the_last_stop() {
     registrar.stop().await;
     assert_eq!(http.requests(), requests);
 }
+
+/// A transmitter that echoes the rejected stream configuration: the message of the error is
+/// logged and shown by the health of the receiver.
+#[tokio::test]
+async fn failed_call_does_not_report_the_body_of_the_transmitter_as_it_is() {
+    let transmitter = TestTransmitter::new();
+    let echo = r#"{"err":"invalid_delivery","description":"cannot push with 'Bearer top-secret'","request":{"delivery":{"authorization_header":"Bearer top-secret"}}}"#;
+    let scripted = common::Scripted::default()
+        .respond(400, echo)
+        .respond(500, "<html>Bearer top-secret</html>");
+    let client = SsfStreamClient::new(
+        scripted,
+        easyssf_receiver::transmitter::FixedSsfTransmitterTokenProvider("token".to_owned()),
+        common::metadata_resolver(&transmitter),
+    );
+    let stream = SsfStreamConfiguration::push(
+        &Url::parse("https://app.example/ssf/push").unwrap(),
+        Some("Bearer top-secret"),
+        &["CaepSessionRevoked".to_owned()],
+        None,
+    );
+    let error = client.create_stream(&stream).await.unwrap_err();
+    assert_eq!(error.status(), 400);
+    let message = error.to_string();
+    assert!(!message.contains("top-secret"), "{message}");
+    assert!(
+        message.contains("failed with status 400: invalid_delivery, cannot push with '***'"),
+        "{message}"
+    );
+    let message = client.create_stream(&stream).await.unwrap_err().to_string();
+    assert!(!message.contains("top-secret"), "{message}");
+    assert!(message.ends_with("status 500"), "{message}");
+}
+
+#[tokio::test]
+async fn failed_call_reports_the_error_of_oauth_and_cuts_a_long_description_off() {
+    let transmitter = TestTransmitter::new();
+    let long = "x".repeat(1000);
+    let scripted = common::Scripted::default()
+        .respond(
+            403,
+            r#"{"error":"insufficient_scope","error_description":"ssf.manage is needed"}"#,
+        )
+        .respond(400, &format!(r#"{{"err":"bad","description":"{long}"}}"#));
+    let client = SsfStreamClient::new(
+        scripted,
+        easyssf_receiver::transmitter::FixedSsfTransmitterTokenProvider("token".to_owned()),
+        common::metadata_resolver(&transmitter),
+    );
+    let message = client.streams().await.unwrap_err().to_string();
+    assert!(
+        message.ends_with("failed with status 403: insufficient_scope, ssf.manage is needed"),
+        "{message}"
+    );
+    let message = client.streams().await.unwrap_err().to_string();
+    assert!(message.ends_with("...") && message.len() < 500, "{message}");
+}
+
+#[tokio::test]
+async fn rejected_access_token_is_not_sent_again_when_there_is_no_other() {
+    let transmitter = TestTransmitter::new();
+    let scripted = common::Scripted::default().respond(401, "");
+    let client = SsfStreamClient::new(
+        scripted.clone(),
+        easyssf_receiver::transmitter::FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        common::metadata_resolver(&transmitter),
+    );
+    assert_eq!(client.streams().await.unwrap_err().status(), 401);
+    assert_eq!(scripted.requests().len(), 1);
+}
+
+/// The transmitter does not return the header, so the receiver cannot tell whether the one it
+/// expects now is the one the transmitter sends.
+#[tokio::test]
+async fn registrar_sends_a_changed_authorization_header_to_the_existing_stream() {
+    let transmitter = TestTransmitter::new();
+    let push = |header: &str| {
+        SsfStreamConfiguration::push(
+            &Url::parse("https://app.example/ssf/push").unwrap(),
+            Some(header),
+            &["CaepSessionRevoked".to_owned()],
+            None,
+        )
+    };
+    let registrar = |stream| {
+        SsfStreamRegistrar::for_managed_stream(client(&transmitter), Arc::new(SsfReceiverStream::new()), stream)
+    };
+    let created = registrar(push("Bearer old")).register().await.unwrap();
+    let stream_id = created.stream_id().unwrap().to_owned();
+    assert_eq!(
+        transmitter.push_authorization_header(&stream_id).as_deref(),
+        Some("Bearer old")
+    );
+    let stream = registrar(push("Bearer new")).register().await.unwrap();
+    assert_eq!(stream.stream_id(), Some(stream_id.as_str()));
+    assert_eq!(
+        transmitter.push_authorization_header(&stream_id).as_deref(),
+        Some("Bearer new")
+    );
+    assert_eq!(transmitter.streams().len(), 1);
+}
+
+/// A stream without a header, or with POLL delivery, is only looked up as before.
+#[tokio::test]
+async fn registrar_does_not_update_an_existing_stream_that_needs_no_header() {
+    let transmitter = TestTransmitter::new();
+    let registrar = || {
+        SsfStreamRegistrar::for_managed_stream(client(&transmitter), Arc::new(SsfReceiverStream::new()), poll_stream())
+    };
+    registrar().register().await.unwrap();
+    let requests = transmitter.requests();
+    registrar().register().await.unwrap();
+    // a client of its own each time: the metadata, a token and the look-up, no PATCH
+    assert_eq!(transmitter.requests(), requests + 3);
+}

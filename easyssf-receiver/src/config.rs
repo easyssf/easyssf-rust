@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use easyssf_core::{SsfDeliveryMethod, SsfSubject, SubjectCompatibilityMode, event_types};
@@ -227,6 +228,24 @@ impl SsfReceiverConfig {
                 "{CONFIGURATION_SECTION}.push.endpoint-path: The path of the push endpoint must start with '/' (value: '{path}')"
             ));
         }
+        if self.transmitter.push.endpoints != SsfPushEndpoints::Shared
+            && let Ok(transmitters) = self.configured_transmitters()
+        {
+            // the name is a segment of the path of the endpoint
+            for (name, transmitter) in transmitters {
+                if transmitter.delivery_method == SsfDeliveryMethodConfig::Push
+                    && !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                {
+                    failures.push(format!(
+                        "{CONFIGURATION_SECTION}.transmitters.{name}: With a push endpoint per transmitter \
+                         ({CONFIGURATION_SECTION}.push.endpoints) the name of a transmitter is part of the path of its \
+                         endpoint and may only consist of letters, digits, '-', '_' and '.'"
+                    ));
+                }
+            }
+        }
         if self.dedup.capacity == 0 || self.dedup.lease.is_zero() {
             failures.push(format!(
                 "{CONFIGURATION_SECTION}.dedup: capacity and lease must be positive"
@@ -305,6 +324,12 @@ pub struct SsfTransmitterConfig {
     pub set_validation: SsfSetValidationConfig,
     /// PUSH delivery (RFC 8935) from this transmitter.
     pub push: SsfPushConfig,
+    /// The issuers the transmitter is responsible for besides its own: its events take effect on
+    /// the sessions and access tokens of its own issuer and of these only. Needed where the
+    /// transmitter is not the issuer of the tokens and sessions, an SSF service next to the
+    /// identity provider for instance: set the issuer of the identity provider here, the events
+    /// of the transmitter are ignored otherwise. Empty by default.
+    pub subject_issuers: Vec<String>,
 }
 
 impl Default for SsfTransmitterConfig {
@@ -322,6 +347,7 @@ impl Default for SsfTransmitterConfig {
             poll: SsfPollConfig::default(),
             set_validation: SsfSetValidationConfig::default(),
             push: SsfPushConfig::default(),
+            subject_issuers: Vec::new(),
         }
     }
 }
@@ -413,14 +439,13 @@ impl SsfTransmitterConfig {
             .transmitter_access_token
             .as_deref()
             .is_none_or(|t| t.trim().is_empty())
-            && self.oauth2.token_uri.is_some()
-            && (self.oauth2.client_id.as_deref().is_none_or(|c| c.trim().is_empty())
-                || self.oauth2.client_secret.as_deref().is_none_or(|c| c.trim().is_empty()))
+            && let Some(token_uri) = &self.oauth2.token_uri
         {
-            failures.push(format!(
-                "{prefix}oauth2.client-id: {prefix}oauth2.client-id and {prefix}oauth2.client-secret are required to obtain \
-                 access tokens from {prefix}oauth2.token-uri"
-            ));
+            // the credentials of the client go to the token endpoint
+            if let Err(e) = policy.check_endpoint(token_uri, "The token endpoint") {
+                failures.push(format!("{prefix}oauth2.token-uri: {e}"));
+            }
+            failures.extend(self.oauth2.validate(&prefix));
         }
         if self.stream.management == SsfStreamManagement::Receiver
             && self.delivery_method == SsfDeliveryMethodConfig::Push
@@ -482,9 +507,13 @@ pub struct SsfOAuth2Config {
     pub client_secret: Option<String>,
     /// Scopes to request.
     pub scopes: Vec<String>,
-    /// How the client authenticates at the token endpoint: `basic` (`client_secret_basic`) or
-    /// `post` (`client_secret_post`).
+    /// How the client authenticates at the token endpoint: `basic` (`client_secret_basic`),
+    /// `post` (`client_secret_post`), `private-key-jwt`, `client-assertion` or `tls-client-auth`.
     pub client_authentication_method: SsfClientAuthenticationMethod,
+    /// The key the client signs its assertions with, for `private-key-jwt`.
+    pub private_key_jwt: SsfPrivateKeyJwtConfig,
+    /// Where the assertion of the client comes from, for `client-assertion`.
+    pub client_assertion: SsfClientAssertionConfig,
     /// How long before its expiry an access token is renewed; never more than a quarter of the
     /// token's lifetime.
     #[serde(with = "humantime_serde")]
@@ -501,21 +530,125 @@ impl Default for SsfOAuth2Config {
             client_secret: None,
             scopes: Vec::new(),
             client_authentication_method: SsfClientAuthenticationMethod::Basic,
+            private_key_jwt: SsfPrivateKeyJwtConfig::default(),
+            client_assertion: SsfClientAssertionConfig::default(),
             expiry_safety_window: Duration::from_secs(30),
             additional_parameters: BTreeMap::new(),
         }
     }
 }
 
-/// How the receiver authenticates at the token endpoint (RFC 6749, section 2.3.1).
+impl SsfOAuth2Config {
+    /// Checks what the client authentication method needs; `prefix` is the configuration prefix
+    /// of the transmitter. Returns what is wrong, empty if the settings are usable.
+    fn validate(&self, prefix: &str) -> Vec<String> {
+        let blank = |value: &Option<String>| value.as_deref().is_none_or(|v| v.trim().is_empty());
+        let mut failures = Vec::new();
+        match self.client_authentication_method {
+            SsfClientAuthenticationMethod::Basic | SsfClientAuthenticationMethod::Post => {
+                if blank(&self.client_id) || blank(&self.client_secret) {
+                    failures.push(format!(
+                        "{prefix}oauth2.client-id: {prefix}oauth2.client-id and {prefix}oauth2.client-secret are required to \
+                         obtain access tokens from {prefix}oauth2.token-uri"
+                    ));
+                }
+            }
+            SsfClientAuthenticationMethod::TlsClientAuth => {
+                if blank(&self.client_id) {
+                    failures.push(format!(
+                        "{prefix}oauth2.client-id: {prefix}oauth2.client-id is required to obtain access tokens from \
+                         {prefix}oauth2.token-uri with the TLS client certificate"
+                    ));
+                }
+            }
+            SsfClientAuthenticationMethod::PrivateKeyJwt => {
+                if blank(&self.client_id) || blank(&self.private_key_jwt.private_key) {
+                    failures.push(format!(
+                        "{prefix}oauth2.private-key-jwt.private-key: {prefix}oauth2.client-id and \
+                         {prefix}oauth2.private-key-jwt.private-key are required to obtain access tokens from \
+                         {prefix}oauth2.token-uri with private_key_jwt"
+                    ));
+                }
+                if let Some(algorithm) = self
+                    .private_key_jwt
+                    .algorithm
+                    .as_deref()
+                    .filter(|a| !a.trim().is_empty())
+                    && supported_algorithm(algorithm).is_none()
+                {
+                    failures.push(format!(
+                        "{prefix}oauth2.private-key-jwt.algorithm: Not an asymmetric signature algorithm: {algorithm}"
+                    ));
+                }
+            }
+            // the assertion comes from the file or from the provider given to the builder, which
+            // the configuration does not know: checked when the receiver is built
+            SsfClientAuthenticationMethod::ClientAssertion => {}
+        }
+        failures
+    }
+}
+
+/// How the receiver authenticates at the token endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SsfClientAuthenticationMethod {
-    /// `client_secret_basic`: HTTP basic authentication.
+    /// `client_secret_basic`: HTTP basic authentication (RFC 6749, section 2.3.1).
     #[default]
     Basic,
-    /// `client_secret_post`: the credentials in the request body.
+    /// `client_secret_post`: the credentials in the request body (RFC 6749, section 2.3.1).
     Post,
+    /// `private_key_jwt`: a JWT the client signs with its private key (OpenID Connect Core 1.0,
+    /// section 9; RFC 7523), see [`SsfPrivateKeyJwtConfig`].
+    PrivateKeyJwt,
+    /// A JWT the client is given instead of one it signs (RFC 7523, section 2.2), the token the
+    /// platform issues for the workload, see [`SsfClientAssertionConfig`].
+    ClientAssertion,
+    /// `tls_client_auth` or `self_signed_tls_client_auth`: the TLS client certificate (RFC 8705).
+    /// Needs no secret; the certificate belongs to the HTTP client given to the receiver.
+    TlsClientAuth,
+}
+
+/// The key of `private_key_jwt`, at `oauth2.private-key-jwt`.
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct SsfPrivateKeyJwtConfig {
+    /// The private key in PEM format: the path of a file, or the PEM itself (a value that starts
+    /// with `-----BEGIN`). An RSA key (PKCS #1 or PKCS #8) or an EC key of the curve P-256 or
+    /// P-384 (PKCS #8), not encrypted.
+    pub private_key: Option<String>,
+    /// The `kid` header of the assertion, by which an authorization server picks the key from the
+    /// JWK Set of the client. None is sent when not set.
+    pub key_id: Option<String>,
+    /// The JWS algorithm of the assertion when the default for the key does not suit the
+    /// authorization server: `RS256` for an RSA key, `ES256` or `ES384` by the curve of an EC
+    /// key.
+    pub algorithm: Option<String>,
+    /// The `aud` of the assertion, for an authorization server that expects its issuer identifier
+    /// there. The token endpoint when not set.
+    pub audience: Option<String>,
+}
+
+impl fmt::Debug for SsfPrivateKeyJwtConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the key may be configured as its PEM
+        f.debug_struct("SsfPrivateKeyJwtConfig")
+            .field("private_key", &self.private_key.as_ref().map(|_| "***"))
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("audience", &self.audience)
+            .finish()
+    }
+}
+
+/// Where the assertion of the client comes from, at `oauth2.client-assertion`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct SsfClientAssertionConfig {
+    /// The file that holds the JWT the platform issued for the workload, for example the
+    /// projected service account token of a Kubernetes pod. Read for every token request. Not
+    /// needed when the builder of the receiver is given an `SsfClientAssertionProvider`.
+    pub file: Option<PathBuf>,
 }
 
 /// The event stream of this receiver at the transmitter.
@@ -592,6 +725,11 @@ pub struct SsfPollConfig {
     pub long_polling_hold: Duration,
     /// How the poller reacts when the transmitter rate-limits the poll endpoint.
     pub rate_limit: SsfRateLimitConfig,
+    /// Whether an answer with an empty body or without `sets` counts as a poll response without
+    /// SETs. Off by default: a poll response is a JSON object with a `sets` member that is a JSON
+    /// object (RFC 8936, section 2.3), any other answer fails the poll. Only for a transmitter
+    /// that answers a poll without SETs that way.
+    pub allow_empty_response: bool,
 }
 
 impl Default for SsfPollConfig {
@@ -605,6 +743,7 @@ impl Default for SsfPollConfig {
             long_polling: false,
             long_polling_hold: Duration::from_secs(30),
             rate_limit: SsfRateLimitConfig::default(),
+            allow_empty_response: false,
         }
     }
 }
@@ -635,8 +774,9 @@ impl Default for SsfRateLimitConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct SsfSetValidationConfig {
-    /// JWS algorithms accepted for SET signatures. Empty, the default, accepts `RS256`, as
-    /// required by the CAEP interoperability profile.
+    /// JWS algorithms accepted for SET signatures. Empty, the default, accepts `RS256`, `RS384`,
+    /// `RS512`, `PS256`, `PS384`, `PS512` and `ES384`. `ES256` and `EdDSA`, on 256-bit elliptic
+    /// curves, have to be named and are logged with a warning.
     pub accepted_algorithms: Vec<String>,
     /// Minimum RSA key size in bits for SET signing keys. `0` disables the check.
     pub min_rsa_key_size: usize,
@@ -671,7 +811,8 @@ impl Default for SsfSetValidationConfig {
 
 impl SsfSetValidationConfig {
     /// The algorithms accepted when `accepted-algorithms` is left empty.
-    pub const DEFAULT_ACCEPTED_ALGORITHMS: [&'static str; 1] = ["RS256"];
+    pub const DEFAULT_ACCEPTED_ALGORITHMS: [&'static str; 7] =
+        ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES384"];
 
     /// The algorithms accepted: the configured ones, or the default if none are configured.
     pub fn effective_accepted_algorithms(&self) -> Vec<String> {
@@ -718,6 +859,27 @@ pub struct SsfPushConfig {
     /// Path of the push endpoint of this application, `/ssf/push` by default. Shared by all
     /// transmitters, read from `easyssf.receiver.push` only.
     pub endpoint_path: String,
+    /// Which push endpoints the application has: `shared`, the default, one for all transmitters
+    /// at the endpoint path; `per-transmitter`, one per transmitter that delivers by push at the
+    /// endpoint path followed by its name, `/ssf/push/default` and `/ssf/push/<name>`; `both`.
+    /// Read from `easyssf.receiver.push` only.
+    pub endpoints: SsfPushEndpoints,
+}
+
+/// Which push endpoints a receiver has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SsfPushEndpoints {
+    /// One endpoint for all transmitters, at the endpoint path: the `iss` of a SET tells its
+    /// transmitter.
+    #[default]
+    Shared,
+    /// An endpoint per transmitter that delivers by push, at the endpoint path followed by the
+    /// name of the transmitter. It checks the `expected-auth-header` of that transmitter before
+    /// it reads the body and rejects the SETs of another transmitter.
+    PerTransmitter,
+    /// The shared endpoint and the endpoints per transmitter.
+    Both,
 }
 
 impl Default for SsfPushConfig {
@@ -726,6 +888,7 @@ impl Default for SsfPushConfig {
             expected_auth_header: None,
             delivery_endpoint_url: None,
             endpoint_path: "/ssf/push".to_owned(),
+            endpoints: SsfPushEndpoints::Shared,
         }
     }
 }

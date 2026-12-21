@@ -116,24 +116,43 @@ impl SsfTokenRevocationStore for Arc<dyn SsfTokenRevocationStore> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SubjectRevocation {
-    revoked_at: SystemTime,
-    expires_at: SystemTime,
+/// The revocation of a subject in an [`InMemorySsfTokenRevocationStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsfSubjectRevocation {
+    /// The time up to which the tokens of the subject are revoked.
+    pub revoked_at: SystemTime,
+    /// When the store forgets the revocation.
+    pub expires_at: SystemTime,
 }
+
+/// Decides what an [`InMemorySsfTokenRevocationStore`] keeps for a subject that has a revocation
+/// and is revoked again: the existing revocation, which may be expired, the new one, and the time
+/// of the new revocation.
+pub type SsfSubjectRevocationMerge =
+    Arc<dyn Fn(SsfSubjectRevocation, SsfSubjectRevocation, SystemTime) -> SsfSubjectRevocation + Send + Sync>;
 
 /// [`SsfTokenRevocationStore`] that keeps revocations in memory for a fixed time. Its content is
 /// lost on restart and not shared between instances.
+///
+/// An expired revocation is no longer answered from the moment it expires. It is removed from
+/// memory with a revocation that follows, at most once a minute: going through all revocations
+/// with every new one would make a burst of them slow.
 pub struct InMemorySsfTokenRevocationStore {
     sessions: Mutex<HashMap<(String, String), SystemTime>>,
-    subjects: Mutex<HashMap<(String, String), SubjectRevocation>>,
+    subjects: Mutex<HashMap<(String, String), SsfSubjectRevocation>>,
     ttl: Duration,
+    cleanup_interval: Duration,
+    /// `None` until the first revocation, as the clock may be replaced after `new`.
+    next_cleanup: Mutex<Option<SystemTime>>,
+    merge: SsfSubjectRevocationMerge,
     clock: Clock,
 }
 
 impl InMemorySsfTokenRevocationStore {
     /// The time to live by default: 24 hours.
     pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+    const MAX_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
     /// A store that remembers a revocation for `ttl`, at least the maximum access token lifetime.
     ///
@@ -146,8 +165,48 @@ impl InMemorySsfTokenRevocationStore {
             sessions: Mutex::new(HashMap::new()),
             subjects: Mutex::new(HashMap::new()),
             ttl,
+            cleanup_interval: ttl.min(Self::MAX_CLEANUP_INTERVAL),
+            next_cleanup: Mutex::new(None),
+            merge: Arc::new(Self::merge),
             clock: system_clock(),
         }
+    }
+
+    /// What the store keeps by default for a subject that has a revocation and is revoked again:
+    /// the later time of revocation with the expiry of the new one, as an event delivered late
+    /// must not shorten a more recent revocation. A revocation that is expired does not count;
+    /// it is only still there because expired ones are not removed with every revocation.
+    pub fn merge(existing: SsfSubjectRevocation, added: SsfSubjectRevocation, now: SystemTime) -> SsfSubjectRevocation {
+        if existing.expires_at > now && existing.revoked_at > added.revoked_at {
+            SsfSubjectRevocation {
+                revoked_at: existing.revoked_at,
+                expires_at: added.expires_at,
+            }
+        } else {
+            added
+        }
+    }
+
+    /// Replaces the rule for a subject that is revoked again, [`merge`](Self::merge) by default.
+    pub fn with_merge(
+        mut self,
+        merge: impl Fn(SsfSubjectRevocation, SsfSubjectRevocation, SystemTime) -> SsfSubjectRevocation
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.merge = Arc::new(merge);
+        self
+    }
+
+    /// The number of revocations in memory, the expired ones that were not removed yet included.
+    pub fn len(&self) -> usize {
+        self.sessions.lock().unwrap().len() + self.subjects.lock().unwrap().len()
+    }
+
+    /// Whether no revocation is in memory.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The clock the time to live is measured by.
@@ -156,7 +215,21 @@ impl InMemorySsfTokenRevocationStore {
         self
     }
 
+    /// Removes the expired revocations, at most once per cleanup interval. Each map is purged
+    /// under its lock, in which revocations are made as well, so a revocation renewed meanwhile
+    /// is seen with its new expiry and kept.
     fn remove_expired(&self, now: SystemTime) {
+        {
+            let mut next_cleanup = self.next_cleanup.lock().unwrap();
+            match *next_cleanup {
+                Some(next) if now >= next => *next_cleanup = Some(now + self.cleanup_interval),
+                Some(_) => return,
+                None => {
+                    *next_cleanup = Some(now + self.cleanup_interval);
+                    return;
+                }
+            }
+        }
         self.sessions.lock().unwrap().retain(|_, expires_at| *expires_at > now);
         self.subjects
             .lock()
@@ -186,18 +259,15 @@ impl SsfTokenRevocationStore for InMemorySsfTokenRevocationStore {
     async fn revoke_subject(&self, issuer: &str, subject: &str, revoked_at: SystemTime) -> Result<(), BoxError> {
         let now = (self.clock)();
         self.remove_expired(now);
+        let added = SsfSubjectRevocation {
+            revoked_at,
+            expires_at: now + self.ttl,
+        };
         let mut subjects = self.subjects.lock().unwrap();
-        let entry = subjects.entry((issuer.to_owned(), subject.to_owned()));
-        // an event delivered late must not shorten a more recent revocation
-        entry
-            .and_modify(|existing| {
-                existing.revoked_at = existing.revoked_at.max(revoked_at);
-                existing.expires_at = now + self.ttl;
-            })
-            .or_insert(SubjectRevocation {
-                revoked_at,
-                expires_at: now + self.ttl,
-            });
+        subjects
+            .entry((issuer.to_owned(), subject.to_owned()))
+            .and_modify(|existing| *existing = (self.merge)(*existing, added, now))
+            .or_insert(added);
         Ok(())
     }
 
@@ -228,8 +298,14 @@ impl SsfTokenRevocationStore for InMemorySsfTokenRevocationStore {
 ///
 /// A session event that names a session revokes the tokens of that session; one that only names
 /// a user revokes all tokens of that user issued up to the time of the event. A user event (none
-/// by default, `CaepCredentialChange` for an application whose sessions are cookies) always
-/// revokes all tokens of the user.
+/// by default, `CaepCredentialChange` or `RiscAccountDisabled` for instance) is about the user
+/// even if its subject names a session as well: it revokes all tokens of the user issued up to
+/// the time of the event, and only where the subject names nothing but a session, the tokens of
+/// that session.
+///
+/// Tokens are revoked at the issuer the subject names, else at the transmitter, and only at an
+/// issuer the transmitter is responsible for ([`SsfEventContext::subject_issuers`]): an event
+/// whose subject names another issuer is ignored.
 pub struct SsfTokenRevocationEventHandler {
     store: Arc<dyn SsfTokenRevocationStore>,
     session_event_types: Vec<String>,
@@ -262,7 +338,13 @@ impl SsfTokenRevocationEventHandler {
 
     async fn revoke(&self, context: &SsfEventContext, event_type: &str, user_event: bool) -> Result<(), BoxError> {
         let subject = context.subject_for(event_type);
-        let subject = if user_event { subject.without_session() } else { subject };
+        // widened to the user where the subject tells one; a subject that only names a session
+        // still revokes that
+        let subject = if user_event && subject.without_session().subject().is_some() {
+            subject.without_session()
+        } else {
+            subject
+        };
         let revoked_at = context.event_timestamp(event_type);
         let alias = event_types::alias_of(event_type);
         let transmitter = context.event_token().issuer();
@@ -272,6 +354,9 @@ impl SsfTokenRevocationEventHandler {
                 .issuer()
                 .or_else(|| subject.user().and_then(|user| user.issuer()))
                 .unwrap_or(transmitter);
+            if !is_subject_issuer(context, &alias, issuer) {
+                return Ok(());
+            }
             self.store.revoke_session(issuer, session_id).await?;
             tracing::info!(
                 event = alias,
@@ -284,6 +369,9 @@ impl SsfTokenRevocationEventHandler {
                 .user_identifier()
                 .and_then(|user| user.issuer())
                 .unwrap_or(transmitter);
+            if !is_subject_issuer(context, &alias, issuer) {
+                return Ok(());
+            }
             self.store.revoke_subject(issuer, sub, revoked_at).await?;
             tracing::info!(event = alias, subject = sub, issuer, "revoked access tokens of subject");
         } else if let Some(opaque_id) = subject.opaque_id() {
@@ -305,6 +393,23 @@ impl SsfTokenRevocationEventHandler {
         }
         Ok(())
     }
+}
+
+/// Whether the transmitter of the event may revoke tokens of the given issuer: its own, or one it
+/// was given besides ([`SsfEventContext::subject_issuers`]). The signature of a SET proves who
+/// sent it, not that the sender is responsible for the subject.
+fn is_subject_issuer(context: &SsfEventContext, alias: &str, issuer: &str) -> bool {
+    if context.is_subject_issuer(issuer) {
+        return true;
+    }
+    tracing::warn!(
+        event = alias,
+        jti = context.event_token().jti(),
+        issuer,
+        transmitter = context.event_token().issuer(),
+        "event names a subject of an issuer the transmitter is not responsible for, no tokens were revoked"
+    );
+    false
 }
 
 impl SsfEventHandler for SsfTokenRevocationEventHandler {

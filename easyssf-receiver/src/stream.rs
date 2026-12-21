@@ -1,10 +1,10 @@
 //! Stream management (SSF 1.0, section 8.1): the client, the stream of the receiver, its
 //! registration and the verification events.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use easyssf_core::metadata::SsfTransmitterMetadata;
 use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamStatus};
@@ -13,11 +13,11 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::BoxError;
 use crate::event::SsfEventContext;
 use crate::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
 use crate::set::{SsfErrorCode, SsfSetVerificationError};
 use crate::transmitter::{SsfTransmitterMetadataResolver, SsfTransmitterTokenProvider};
+use crate::{BoxError, Clock, system_clock};
 
 /// A call to the stream management API of the transmitter failed.
 #[derive(Debug, thiserror::Error)]
@@ -343,17 +343,27 @@ impl SsfStreamClient {
         body: Option<&Map<String, Value>>,
     ) -> Result<String, SsfStreamError> {
         let failed = |e: BoxError| SsfStreamError::call(format!("{method} {url} failed: {e}"), 0, Some(e));
-        let mut response = self.send(method, &url, body).await.map_err(failed)?;
+        let token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+        let mut response = self.send(method, &url, body, token.as_deref()).await.map_err(failed)?;
         if response.status == 401 {
-            // the access token expired or was revoked: try once more with a new one
+            // the access token expired or was revoked: try once more with a new one. A provider
+            // that has no other token, a configured one for example, is not asked the same
+            // question twice
             self.token_provider.invalidate().await;
-            response = self.send(method, &url, body).await.map_err(failed)?;
+            let new_token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+            if new_token != token {
+                response = self
+                    .send(method, &url, body, new_token.as_deref())
+                    .await
+                    .map_err(failed)?;
+            }
         }
         if !response.is_successful() {
             return Err(SsfStreamError::call(
                 format!(
-                    "{method} {url} failed with status {}: {}",
-                    response.status, response.body
+                    "{method} {url} failed with status {}{}",
+                    response.status,
+                    error_of(&response.body, body)
                 ),
                 response.status,
                 None,
@@ -367,16 +377,55 @@ impl SsfStreamClient {
         method: &str,
         url: &Url,
         body: Option<&Map<String, Value>>,
+        access_token: Option<&str>,
     ) -> Result<SsfHttpResponse, BoxError> {
-        let token = self.token_provider.access_token().await?;
         let mut request = SsfHttpRequest::of(method, url.clone())
             .with_header("Accept", "application/json")
-            .with_bearer_token(token.as_deref());
+            .with_bearer_token(access_token);
         if let Some(body) = body {
             request = request.with_json_body(Value::Object(body.clone()).to_string());
         }
         self.http.execute(request).await
     }
+}
+
+const ERROR_MEMBERS: [&str; 4] = ["err", "error", "description", "error_description"];
+const MAX_ERROR_LENGTH: usize = 300;
+
+/// What the transmitter says about a failed call, for the message of the error, which is logged
+/// and shown by the health of the receiver. Only the error code and description of an error
+/// document are taken (SSF 1.0 leaves the body of an error response open, transmitters answer
+/// with `err` and `description` or with the `error` and `error_description` of OAuth 2.0), not
+/// the body as it is: a transmitter that echoes the rejected stream configuration would put the
+/// `authorization_header` of the push endpoint into the logs.
+fn error_of(response_body: &str, request_body: Option<&Map<String, Value>>) -> String {
+    let Ok(Value::Object(error)) = serde_json::from_str::<Value>(response_body) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for member in ERROR_MEMBERS {
+        if let Some(value) = error.get(member).and_then(Value::as_str).map(str::trim)
+            && !value.is_empty()
+        {
+            text.push_str(if text.is_empty() { ": " } else { ", " });
+            text.push_str(value);
+        }
+    }
+    if text.chars().count() > MAX_ERROR_LENGTH {
+        text = text.chars().take(MAX_ERROR_LENGTH).collect::<String>() + "...";
+    }
+    // a description may quote the request all the same
+    if let Some(secret) = request_body.and_then(authorization_header_of)
+        && !secret.is_empty()
+    {
+        text = text.replace(secret, "***");
+    }
+    text
+}
+
+/// The `authorization_header` of the delivery of a stream configuration (SSF 1.0, section 8.1.1).
+fn authorization_header_of(stream: &Map<String, Value>) -> Option<&str> {
+    stream.get("delivery")?.get("authorization_header")?.as_str()
 }
 
 fn parse(body: &str) -> Result<Map<String, Value>, SsfStreamError> {
@@ -456,12 +505,51 @@ impl SsfReceiverStream {
 ///
 /// A verification event has to be about the stream of the receiver: its `sub_id` is an `opaque`
 /// identifier with the identifier of the stream. If it echoes a `state`, that has to be a state
-/// the receiver sent with a verification request that was not answered yet. An event without
-/// `state` was initiated by the transmitter and is accepted.
+/// the receiver sent with a verification request that was not answered yet, or was answered a
+/// moment ago: the SET that answered it is delivered again when a handler failed on it. An event
+/// without `state` was initiated by the transmitter and is accepted.
+///
+/// A verification request is waited for [5 minutes](Self::with_pending_state_lifetime). The
+/// states are kept in memory, so with several instances the answer may arrive at another one than
+/// the instance that asked; that instance must not reject the verification events that follow
+/// for good.
 pub struct SsfStreamVerification {
-    pending_states: Mutex<HashSet<String>>,
+    states: Mutex<VerificationStates>,
     stream_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     reject_unrequested_state: bool,
+    pending_state_lifetime: Duration,
+    clock: Clock,
+}
+
+#[derive(Default)]
+struct VerificationStates {
+    /// The states of the verification requests not answered yet, with when they expire.
+    pending: HashMap<String, SystemTime>,
+    /// The states of the verification requests that were answered, with when they expire: the
+    /// SET that answered a request is delivered again when a handler failed on it, or as a
+    /// duplicate, and is not to be rejected for a state that was used up.
+    answered: HashMap<String, SystemTime>,
+}
+
+impl VerificationStates {
+    fn forget_expired(&mut self, now: SystemTime) {
+        self.pending.retain(|_, expiry| *expiry > now);
+        self.answered.retain(|_, expiry| *expiry > now);
+    }
+}
+
+/// Removes the states that expire first until one more fits.
+fn make_room(states: &mut HashMap<String, SystemTime>) {
+    while states.len() >= SsfStreamVerification::MAX_PENDING_STATES {
+        let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, expiry)| **expiry)
+            .map(|(state, _)| state.clone())
+        else {
+            return;
+        };
+        states.remove(&oldest);
+    }
 }
 
 impl Default for SsfStreamVerification {
@@ -471,14 +559,41 @@ impl Default for SsfStreamVerification {
 }
 
 impl SsfStreamVerification {
+    /// More verification requests than that are not waited for at a time.
+    pub const MAX_PENDING_STATES: usize = 100;
+    /// How long the answer to a verification request is waited for by default: 5 minutes.
+    pub const DEFAULT_PENDING_STATE_LIFETIME: Duration = Duration::from_secs(300);
+
     /// A verification that does not know the stream yet, see
     /// [`with_stream_id`](Self::with_stream_id).
     pub fn new() -> Self {
         Self {
-            pending_states: Mutex::new(HashSet::new()),
+            states: Mutex::new(VerificationStates::default()),
             stream_id: Arc::new(|| None),
             reject_unrequested_state: false,
+            pending_state_lifetime: Self::DEFAULT_PENDING_STATE_LIFETIME,
+            clock: system_clock(),
         }
+    }
+
+    /// Sets how long the answer to a verification request is waited for, 5 minutes by default.
+    /// Afterwards its state is forgotten: a verification event that echoes it is treated like one
+    /// with a state the receiver did not ask for, and the request no longer makes the receiver
+    /// reject events with another state.
+    ///
+    /// # Panics
+    ///
+    /// If `lifetime` is zero.
+    pub fn with_pending_state_lifetime(mut self, lifetime: Duration) -> Self {
+        assert!(!lifetime.is_zero(), "pending_state_lifetime must be positive");
+        self.pending_state_lifetime = lifetime;
+        self
+    }
+
+    /// The clock the lifetime of a verification request is measured by.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Sets what tells the identifier of the stream of this receiver, `None` as long as it is not
@@ -497,10 +612,16 @@ impl SsfStreamVerification {
     }
 
     /// Creates a state for a verification request and remembers it until the verification event
-    /// that echoes it arrived.
+    /// that echoes it arrived, or until the
+    /// [lifetime](Self::with_pending_state_lifetime) of the request is over.
     pub fn new_state(&self) -> String {
         let state = uuid::Uuid::new_v4().to_string();
-        self.pending_states.lock().unwrap().insert(state.clone());
+        let now = (self.clock)();
+        let mut states = self.states.lock().unwrap();
+        states.forget_expired(now);
+        // the request that was sent first is the least likely to be answered still
+        make_room(&mut states.pending);
+        states.pending.insert(state.clone(), now + self.pending_state_lifetime);
         state
     }
 
@@ -513,7 +634,7 @@ impl SsfStreamVerification {
     ) -> Result<String, SsfStreamError> {
         let state = self.new_state();
         if let Err(error) = client.request_verification(stream_id, Some(&state)).await {
-            self.pending_states.lock().unwrap().remove(&state);
+            self.states.lock().unwrap().pending.remove(&state);
             return Err(error);
         }
         Ok(state)
@@ -521,7 +642,9 @@ impl SsfStreamVerification {
 
     /// Whether a verification request was sent that has not been answered yet.
     pub fn is_pending(&self) -> bool {
-        !self.pending_states.lock().unwrap().is_empty()
+        let mut states = self.states.lock().unwrap();
+        states.forget_expired((self.clock)());
+        !states.pending.is_empty()
     }
 
     /// Validates the verification event of a SET, if it has one.
@@ -559,11 +682,19 @@ impl SsfStreamVerification {
         let Some(state) = state else {
             return Ok(());
         };
-        let mut pending = self.pending_states.lock().unwrap();
-        if pending.remove(&state) {
+        let now = (self.clock)();
+        let mut states = self.states.lock().unwrap();
+        states.forget_expired(now);
+        if states.pending.remove(&state).is_some() {
+            make_room(&mut states.answered);
+            states.answered.insert(state, now + self.pending_state_lifetime);
             return Ok(());
         }
-        if !pending.is_empty() || self.reject_unrequested_state {
+        if states.answered.contains_key(&state) {
+            // the SET that answered the request, delivered again
+            return Ok(());
+        }
+        if !states.pending.is_empty() || self.reject_unrequested_state {
             return Err(SsfSetVerificationError::rejected(
                 SsfErrorCode::InvalidState,
                 "The state of the verification event is not the one this receiver sent",
@@ -626,7 +757,9 @@ struct Registration {
 ///
 /// Either looks up a stream that was created at the transmitter by its identifier, or manages
 /// the stream itself: it reuses the stream the receiver already has at the transmitter, brings
-/// it in line with the desired configuration, or creates it.
+/// it in line with the desired configuration, or creates it. The delivery of a push stream with
+/// an `Authorization` header is sent to the transmitter on every registration unless the
+/// transmitter returns that very header, so that a changed header arrives.
 ///
 /// [Listeners](Self::add_listener) learn when the stream is registered; `SsfTransmitter` uses
 /// that to have the poller fetch right away instead of an interval later.
@@ -877,7 +1010,11 @@ impl SsfStreamRegistrar {
         let streams = self.client.streams().await?;
         let existing = streams.iter().find(|stream| has_desired_delivery(stream, desired));
         let (stream, action, created) = match existing {
-            Some(existing) if has_desired_events(existing, desired) => (existing.clone(), "Using existing", false),
+            Some(existing)
+                if has_desired_events(existing, desired) && has_desired_authorization_header(existing, desired) =>
+            {
+                (existing.clone(), "Using existing", false)
+            }
             Some(existing) => (
                 self.client
                     .update_stream(existing.stream_id().unwrap_or(""), &changes(desired))
@@ -951,6 +1088,18 @@ impl SsfStreamRegistrar {
 fn has_desired_events(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
     let resolved = |events: Vec<String>| events.iter().map(|e| event_types::resolve(e)).collect::<HashSet<_>>();
     resolved(stream.events_requested()) == resolved(desired.events_requested())
+}
+
+/// Whether the transmitter is known to send the `Authorization` header the receiver expects with
+/// a push (SSF 1.0, section 8.1.1, `authorization_header` of the delivery). A transmitter that
+/// does not return the header, as it is a secret, leaves that open: the delivery is sent again
+/// then, a header that was changed since the stream was created would otherwise never reach the
+/// transmitter and every push would be answered with 401.
+fn has_desired_authorization_header(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
+    match authorization_header_of(desired.claims()) {
+        None => true,
+        Some(desired) => authorization_header_of(stream.claims()) == Some(desired),
+    }
 }
 
 fn has_desired_delivery(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {

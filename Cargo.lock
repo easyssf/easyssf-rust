@@ -953,7 +953,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easyssf-core"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "serde_json",
  "url",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -986,10 +986,11 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-actix-web"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "actix-session",
  "actix-web",
+ "async-trait",
  "easyssf-receiver",
  "easyssf-test",
  "futures-util",
@@ -1002,12 +1003,14 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-axum"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
+ "async-trait",
  "axum",
  "easyssf-core",
  "easyssf-receiver",
  "easyssf-test",
+ "futures-util",
  "http 1.6.0",
  "http-body-util",
  "serde",
@@ -1021,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-receiver-sqlx"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "easyssf-core",
@@ -1040,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "easyssf-test"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1048,6 +1051,8 @@ dependencies = [
  "easyssf-receiver",
  "getrandom 0.4.3",
  "jsonwebtoken",
+ "p256",
+ "p384",
  "rsa 0.10.0",
  "serde_json",
  "tokio",
@@ -1057,9 +1062,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.3",
  "digest 0.11.3",
@@ -1188,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "example-oidc-client"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1208,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "example-resource-server"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "axum",
  "easyssf-core",
@@ -1228,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "example-scim-provisioning"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "axum",
  "easyssf-core",
@@ -1246,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "example-support"
-version = "0.9.0-alpha.1"
+version = "0.9.0"
 dependencies = [
  "serde",
  "toml",

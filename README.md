@@ -47,8 +47,9 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
   no `exp` and jsonwebtoken's defaults would reject every SET.
 - **Caches the JWK Set** and fetches it again when a SET names a key it does not know, rate
   limited so that bogus SETs cannot make the receiver flood the transmitter.
-- Accepts only asymmetric signature algorithms (`RS256` by default) and RSA keys of at least 2048
-  bits.
+- Accepts only asymmetric signature algorithms (`RS256` to `RS512`, `PS256` to `PS512` and `ES384`
+  by default; `ES256` and `EdDSA` when asked for, with a warning), RSA keys of at least 2048 bits
+  and EC keys on the curve of the algorithm only.
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
@@ -57,8 +58,10 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
   time, verifies, **skips SETs it has already processed** (`jti` de-duplication with a lease and
   claim renewal, so a SET another instance is handling is left alone and one abandoned by a crash
   is taken over), hands verified events to the handlers, answers `202`, `400` with an error
-  document, `401`, `413`, `500` or `503`. The web framework crates run the processing in a spawned
-  task, so a transmitter that disconnects does not cancel the handlers.
+  document, `401`, `413`, `500` or `503`. The web framework crates check the header before they
+  read the body and run the processing in a spawned task, so a transmitter that disconnects does
+  not cancel the handlers. One endpoint serves all transmitters, or every transmitter gets
+  [an endpoint of its own](#an-endpoint-per-transmitter).
 - **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
   at the one OpenID providers tend to use, and holds its issuer and endpoints, the poll endpoint
   included, to `https` unless a loopback address (`localhost`, `127.0.0.0/8`, `::1`) or
@@ -70,12 +73,19 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
   complete (`stop_with_timeout` sets how long) and deletes a stream created on the way if the
   stream is deleted on shutdown.
 - **Polls** (RFC 8936) with short or long polling, acknowledges handled SETs and reports invalid
-  ones, and ones listed under a key other than their `jti`, with the next request, keeps acknowledgements in an `SsfPollAckStore`, backs off on
-  `Retry-After`, authenticates with the client credentials grant.
+  ones, and ones listed under a key other than their `jti`, with the next request, keeps
+  acknowledgements in an `SsfPollAckStore`, backs off on `Retry-After`, and takes only a poll
+  response for one: an answer without a `sets` object fails the poll instead of passing for "no
+  SETs" (`poll.allow-empty-response` for the transmitters that answer so).
+- **Authenticates at the transmitter** with a configured access token or the client credentials
+  grant, [with a client secret, `private_key_jwt`, a client assertion of the platform or the TLS
+  client certificate](#authenticating-at-the-token-endpoint).
 - **Revokes access tokens and sessions**: `session-revoked` events fill an
   `SsfTokenRevocationStore`; the axum layer and the actix middleware reject tokens with that `sid`
   or that `sub` issued up to the event, and the session layers end sessions on their next request.
-  An `SsfSessionTerminator` ends server-side sessions as the event arrives.
+  An `SsfSessionTerminator` ends server-side sessions as the event arrives. The events of a
+  transmitter only take effect on the tokens and sessions of
+  [the issuers it is responsible for](#issuers-a-transmitter-is-responsible-for).
 - **Typed events** with handler traits: `SsfCaepEventHandler`, `SsfRiscEventHandler`,
   `SsfScimEventHandler`, each adapted with `caep(...)`, `risc(...)` or `scim(...)`.
 - Records **metrics** with the `metrics` facade under the Java names (feature `metrics`) and
@@ -85,8 +95,8 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
 
 ```toml
 [dependencies]
-easyssf-receiver = "0.8.0"
-easyssf-receiver-axum = "0.8.0"
+easyssf-receiver = "0.9.0"
+easyssf-receiver-axum = "0.9.0"
 ```
 
 The configuration keys are those of the Spring Boot starter and the .NET options, in kebab-case,
@@ -149,6 +159,95 @@ Every setting, with its default, is documented on `SsfReceiverConfig` and its su
 [.NET configuration table](https://github.com/easyssf/easyssf-dotnet#configuration) in
 kebab-case, with durations as strings such as `"30s"` or `"24h"`.
 
+### Issuers a transmitter is responsible for
+
+The signature of a SET proves who sent it, not that the sender is responsible for the subject. The
+events of a transmitter therefore take effect on the sessions and access tokens of its own issuer,
+the `iss` of its SETs, and of the issuers listed in `subject-issuers`, nothing else. That matters as
+soon as a receiver has more than one transmitter, the identity providers of the tenants of an
+application for instance: the one of a tenant cannot end the sessions or revoke the tokens of the
+users of another, whatever it writes into the subject of an event.
+
+An identity provider that sends its own events needs no setting. **A transmitter that is not the
+issuer of the tokens and sessions, an SSF service next to the identity provider for instance, has
+to be given that issuer; its events are ignored otherwise, with a warning:**
+
+```toml
+[easyssf.receiver]
+transmitter-issuer = "https://ssf.acme.example"
+subject-issuers = ["https://login.acme.example"]     # the iss of the access and ID tokens
+```
+
+`SsfTokenRevocationEventHandler` and `SsfSessionTerminationEventHandler` apply the rule. A handler
+of your own finds the issuers in `context.subject_issuers()`, the one of the SET first, and an
+`SsfSessionTerminator` gets them in `terminate_sessions_within(subject, issuers)`: implement it
+where users of several issuers log in, and match with `subject_claims_matcher::matches_within`, so
+that a subject that names no issuer, an email address or a session identifier, only ends sessions
+whose `iss` is one of them. Without the configured receiver, the issuers go to
+`SsfTransmitterBuilder::subject_issuers` and `SsfSetProcessorOptions::subject_issuers`.
+
+### Authenticating at the token endpoint
+
+The receiver calls the stream management and poll endpoints with `transmitter-access-token`, or
+with an access token of the client credentials grant from `oauth2.token-uri`, which has to be
+`https` like the other endpoints. `oauth2.client-authentication-method` says how the client
+authenticates there:
+
+| Method | The client authenticates with | Settings under `oauth2` |
+|---|---|---|
+| `basic` (default) | `client_secret_basic`, id and secret form-urlencoded as RFC 6749, section 2.3.1 requires | `client-id`, `client-secret` |
+| `post` | `client_secret_post` | `client-id`, `client-secret` |
+| `private-key-jwt` | `private_key_jwt` (OpenID Connect Core 1.0, section 9; RFC 7523): a JWT signed with the private key of the receiver, new for every token request and valid for a minute, with the client id as `iss` and `sub` and the token endpoint as `aud` | `client-id`, `private-key-jwt.private-key` (an RSA key, or an EC key of the curve P-256 or P-384 as PKCS #8, in PEM format: the path of the file or the content, not encrypted), and where needed `private-key-jwt.key-id`, `.algorithm`, `.audience` |
+| `client-assertion` | A JWT the platform issued for the workload (RFC 7523, section 2.2), such as the projected service account token of a Kubernetes pod, read for every token request | `client-assertion.file`, or `SsfReceiverBuilder::client_assertion_provider`; `client-id` is optional |
+| `tls-client-auth` | Its TLS client certificate, `tls_client_auth` or `self_signed_tls_client_auth` (RFC 8705) | `client-id`; the certificate belongs to the HTTP client |
+
+```toml
+[easyssf.receiver.oauth2]
+token-uri = "https://idp.example/realms/demo/protocol/openid-connect/token"
+client-id = "my-app"
+client-authentication-method = "private-key-jwt"
+[easyssf.receiver.oauth2.private-key-jwt]
+private-key = "/etc/ssf/receiver.key"
+key-id = "receiver-2026"
+```
+
+An RSA key signs with `RS256` unless `algorithm` names another RSA algorithm, an EC key with the
+algorithm of its curve; a key of the curve P-256 is used with a warning, as `ES256` is being
+deprecated for JOSE. For mutual TLS, give the receiver an HTTP client with the certificate; the
+same client calls the transmitter, so access tokens bound to the certificate (RFC 8705, section 3)
+work at the stream management and poll endpoints:
+
+```rust
+let identity = reqwest::Identity::from_pem(&std::fs::read("/etc/ssf/receiver-cert-and-key.pem")?)?;
+let client = reqwest::Client::builder().identity(identity).build()?;
+let receiver = SsfReceiver::builder(config)
+    .http_client(ReqwestSsfHttpClient::from_client(client, Duration::from_secs(5)))
+    .build()?;
+```
+
+### An endpoint per transmitter
+
+By default one endpoint, `push.endpoint-path`, receives the SETs of all transmitters: the `iss` of
+a SET tells its transmitter, and with it the `expected-auth-header` to check, so the body is read
+before the caller is authenticated. With `push.endpoints` set to `per-transmitter`,
+`push_router_for` and `configure_push_for` give every transmitter that delivers by push an endpoint
+at the endpoint path followed by its name, as an OAuth 2.0 client has a callback per registration:
+
+```toml
+[easyssf.receiver.push]
+endpoints = "per-transmitter"            # or "both", to keep /ssf/push as well; "shared" by default
+expected-auth-header = "Bearer ${SSF_PUSH_SECRET}"                 # POST /ssf/push/default
+[easyssf.receiver.transmitters.okta.push]
+expected-auth-header = "Bearer ${OKTA_PUSH_SECRET}"                # POST /ssf/push/okta
+```
+
+The endpoint of a transmitter checks the header of that transmitter before it reads the body and
+rejects a valid SET of another transmitter of the receiver with `invalid_issuer`; a name that is not
+the one of a transmitter that pushes is answered with `404`. Tell each transmitter its own URL: for
+a stream the receiver manages that is `push.delivery-endpoint-url` of the transmitter. A route of
+your own calls `SsfPushHandler::authenticate_for` and `handle_for` with the issuer of the
+transmitter; `SsfReceiver::push_endpoints` lists the paths.
+
 ### actix-web
 
 actix-web builds the `App` once per worker thread. Build the receiver once, outside the
@@ -172,10 +271,14 @@ HttpServer::new(move || {
 ### Plain Rust
 
 Every framework integrates the library the same way: `SsfPushHandler::handle(authorization_header,
-body)` returns a status and an optional JSON body. Run it in a spawned task so that a transmitter
-that disconnects does not cancel the handlers:
+body)` returns a status and an optional JSON body. `authenticate(authorization_header)` before the
+body is read answers a caller without the expected header early. Run the handling in a spawned task
+so that a transmitter that disconnects does not cancel the handlers:
 
 ```rust
+if let Some(response) = push_handler.authenticate(authorization.as_deref()) {
+    return response;                     // 401, the body was not read
+}
 let response = tokio::spawn(async move { push_handler.handle(authorization.as_deref(), &body).await }).await?;
 // send response.status and, if Some, response.body as application/json with Content-Language: en
 ```
@@ -223,7 +326,11 @@ let set = transmitter.set("CaepSessionRevoked", Some(complex(Some(iss_sub(transm
 `transmitter.set_available(false)` simulates an outage, `transmitter.acknowledged_sets()` and
 `transmitter.reported_errors()` show what a polling receiver acknowledged, `transmitter.streams()`
 the streams a receiver registered. `TestSigningKey::generate(1024, "weak")` makes keys a receiver
-has to reject.
+has to reject, `TestSigningKey::generate_ec(TestCurve::P384, "ec")` the key of a transmitter that
+does not sign with RSA. `transmitter.require_private_key_jwt(&[&client_key])` and
+`require_client_assertion(issuer, subject, &[&platform_key])` make the token endpoint verify the
+assertion of a client without a secret, and `client_authentication_failures()` tells why a client
+was refused.
 
 ## Features
 
@@ -245,6 +352,9 @@ has to reject.
   OpenID plans are the next step.
 - OpenTelemetry metrics: the `metrics` facade is in, an OTel exporter bridges onto it.
 - A transmitter. `easyssf-core` is written to be shared with one.
+- `ES512` for SETs, the curve P-521 and encrypted private keys for `private_key_jwt`: jsonwebtoken
+  implements none of them. A `ReqwestSsfHttpClient` built from the configuration has no client
+  certificate either, see [Authenticating at the token endpoint](#authenticating-at-the-token-endpoint).
 
 ## Examples
 
