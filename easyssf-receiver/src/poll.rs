@@ -831,7 +831,14 @@ impl SsfPoller {
     /// given key: in the store, none if the store fails, and the ones the poller keeps itself.
     async fn pending_acks(&self, key: &str) -> usize {
         let stored = self.inner.options.ack_store.size(key).await.unwrap_or(0);
-        stored + self.unstored_acks(key, usize::MAX).len()
+        stored + self.unstored_ack_count(key)
+    }
+
+    /// The number of acknowledgements and error reports the poller keeps itself for the given
+    /// key.
+    fn unstored_ack_count(&self, key: &str) -> usize {
+        let unstored = self.inner.unstored_acks.lock().unwrap();
+        unstored.iter().filter(|(kept_key, _)| kept_key == key).count()
     }
 
     /// What the poller keeps itself for the given key, oldest first, at most `limit`. What it
@@ -850,7 +857,7 @@ impl SsfPoller {
     async fn report_pending(&self, key: &str) {
         let options = &self.inner.options;
         if let Ok(size) = options.ack_store.size(key).await {
-            let unstored = self.unstored_acks(key, usize::MAX).len();
+            let unstored = self.unstored_ack_count(key);
             options
                 .metrics
                 .pending_acks_changed(options.transmitter.as_deref(), size + unstored);
