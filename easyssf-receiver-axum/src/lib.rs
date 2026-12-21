@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::Body;
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, post};
 use easyssf_receiver::SsfReceiver;
@@ -56,28 +56,89 @@ pub fn push_router_at(path: &str, handler: SsfPushHandler) -> Router {
     Router::new().route(path, push_route(handler))
 }
 
-/// A router with the push endpoint of a configured receiver, at
-/// `easyssf.receiver.push.endpoint-path`.
+/// A router with the push endpoints of a configured receiver, by
+/// `easyssf.receiver.push.endpoints`: the endpoint all transmitters share at
+/// `easyssf.receiver.push.endpoint-path`, an endpoint per transmitter that delivers by push at
+/// that path followed by its name (`/ssf/push/default`, `/ssf/push/<name>`), or both. A name that
+/// is not the one of a transmitter that pushes has no route and is answered with `404`.
 pub fn push_router_for(receiver: &SsfReceiver) -> Router {
-    tracing::info!(path = receiver.push_endpoint_path(), "Receiving SSF security events");
-    push_router_at(receiver.push_endpoint_path(), receiver.push_handler())
+    let mut router = Router::new();
+    for endpoint in receiver.push_endpoints() {
+        tracing::info!(
+            path = endpoint.path,
+            transmitter = endpoint.transmitter_issuer.as_deref().unwrap_or("all"),
+            "Receiving SSF security events"
+        );
+        let route = match &endpoint.transmitter_issuer {
+            Some(issuer) => push_route_for_transmitter(receiver.push_handler(), issuer),
+            None => push_route(receiver.push_handler()),
+        };
+        router = router.route(&endpoint.path, route);
+    }
+    router
 }
 
-/// The push endpoint as a method router, to mount at a path of your own.
+/// The push endpoint as a method router, to mount at a path of your own. The `Authorization`
+/// header is checked before the body is read where it does not depend on the issuer of the SET.
 pub fn push_route<S: Clone + Send + Sync + 'static>(handler: SsfPushHandler) -> MethodRouter<S> {
-    post(push)
-        .layer(DefaultBodyLimit::max(SsfPushHandler::MAX_SET_SIZE + 1))
-        .with_state(handler)
+    post(push).with_state(PushState {
+        handler,
+        transmitter_issuer: None,
+    })
 }
 
-async fn push(State(handler): State<SsfPushHandler>, headers: HeaderMap, body: Bytes) -> Response {
+/// The push endpoint of one transmitter as a method router, to mount at a path of its own, with
+/// the name of the transmitter for instance. It checks the `Authorization` header of that
+/// transmitter before it reads the body and rejects a SET of another transmitter with
+/// `invalid_issuer`, see [`SsfPushHandler::handle_for`]. `transmitter_issuer` is the issuer of the
+/// transmitter the endpoint belongs to.
+pub fn push_route_for_transmitter<S: Clone + Send + Sync + 'static>(
+    handler: SsfPushHandler,
+    transmitter_issuer: &str,
+) -> MethodRouter<S> {
+    post(push).with_state(PushState {
+        handler,
+        transmitter_issuer: Some(Arc::from(transmitter_issuer)),
+    })
+}
+
+#[derive(Clone)]
+struct PushState {
+    handler: SsfPushHandler,
+    /// The transmitter the endpoint belongs to, `None` for the endpoint all transmitters share.
+    transmitter_issuer: Option<Arc<str>>,
+}
+
+async fn push(State(state): State<PushState>, headers: HeaderMap, body: Body) -> Response {
+    let PushState {
+        handler,
+        transmitter_issuer,
+    } = state;
     let authorization = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    // before the body is read: a caller without the expected header does not make the endpoint
+    // read up to 256 KiB
+    let unauthenticated = match &transmitter_issuer {
+        Some(issuer) => handler.authenticate_for(issuer, authorization.as_deref()),
+        None => handler.authenticate(authorization.as_deref()),
+    };
+    if let Some(response) = unauthenticated {
+        return into_response(response);
+    }
+    let Ok(body) = axum::body::to_bytes(body, SsfPushHandler::MAX_SET_SIZE + 1).await else {
+        // longer than a SET may be, or the transmitter went away
+        return into_response(SsfPushResponse::too_large());
+    };
     // the handlers run to completion even when the transmitter disconnects, which drops this
     // future at whatever await it reached; a panic becomes a 500 with the claim left to the lease
-    let processing = tokio::spawn(async move { handler.handle(authorization.as_deref(), &body).await });
+    let processing = tokio::spawn(async move {
+        match &transmitter_issuer {
+            Some(issuer) => handler.handle_for(issuer, authorization.as_deref(), &body).await,
+            None => handler.handle(authorization.as_deref(), &body).await,
+        }
+    });
     match processing.await {
         Ok(response) => into_response(response),
         Err(error) => {

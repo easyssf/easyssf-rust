@@ -8,29 +8,62 @@ use async_trait::async_trait;
 use common::processor;
 use easyssf_core::{SsfDeliveryMethod, SsfSubject};
 use easyssf_receiver::BoxError;
-use easyssf_receiver::session::subject_claims_matcher::{DEFAULT_SCIM_ATTRIBUTE_CLAIMS, matches, matches_with};
+use easyssf_receiver::session::subject_claims_matcher::{
+    DEFAULT_SCIM_ATTRIBUTE_CLAIMS, matches, matches_with, matches_within,
+};
 use easyssf_receiver::session::{SsfSessionTerminationEventHandler, SsfSessionTerminator};
+use easyssf_receiver::set::SsfSetProcessorOptions;
 use easyssf_test::TestTransmitter;
 use easyssf_test::subjects::{self, aliases, complex, complex_members, email, iss_sub, opaque, phone_number, scim};
 use serde_json::{Map, Value, json};
 
-const IDP: &str = "https://idp.example";
+/// The identity provider is the transmitter: the issuer of the `TestTransmitter`.
+const IDP: &str = "https://transmitter.example/realms/test";
+/// An issuer the transmitter is not responsible for unless it is given it.
+const OTHER: &str = "https://other.example";
 
 /// Sessions by (claims) that a terminator ends when the subject matches.
 #[derive(Default)]
 struct Sessions {
     logged_in: Mutex<Vec<Map<String, Value>>>,
     terminated: Mutex<Vec<SsfSubject>>,
+    issuers: Mutex<Vec<Vec<String>>>,
 }
 
 #[async_trait]
 impl SsfSessionTerminator for Sessions {
-    async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError> {
+    async fn terminate_sessions(&self, _subject: &SsfSubject) -> Result<usize, BoxError> {
+        panic!("sessions are terminated within the issuers of the transmitter");
+    }
+
+    async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
         self.terminated.lock().unwrap().push(subject.clone());
+        self.issuers.lock().unwrap().push(issuers.to_vec());
         let mut sessions = self.logged_in.lock().unwrap();
         let before = sessions.len();
-        sessions.retain(|claims| !matches(subject, claims, None));
+        sessions.retain(|claims| !matches_within(subject, claims, None, &scim_defaults(), issuers));
         Ok(before - sessions.len())
+    }
+}
+
+fn scim_defaults() -> Vec<(String, String)> {
+    DEFAULT_SCIM_ATTRIBUTE_CLAIMS
+        .iter()
+        .map(|(attribute, claim)| ((*attribute).to_owned(), (*claim).to_owned()))
+        .collect()
+}
+
+/// A terminator that only implements the method without issuers.
+#[derive(Default)]
+struct IssuerUnawareSessions {
+    terminated: Mutex<Vec<SsfSubject>>,
+}
+
+#[async_trait]
+impl SsfSessionTerminator for IssuerUnawareSessions {
+    async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError> {
+        self.terminated.lock().unwrap().push(subject.clone());
+        Ok(1)
     }
 }
 
@@ -130,7 +163,139 @@ async fn event_without_subject_terminates_nothing() {
     assert_eq!(sessions.logged_in.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn subject_of_an_issuer_the_transmitter_is_not_responsible_for_terminates_nothing() {
+    let transmitter = TestTransmitter::new();
+    let sessions = Arc::new(Sessions::default());
+    for (event_type, subject) in [
+        ("CaepSessionRevoked", iss_sub(OTHER, "alice")),
+        (
+            "CaepSessionRevoked",
+            complex(Some(iss_sub(OTHER, "alice")), Some(opaque("s1"))),
+        ),
+        (
+            "CaepCredentialChange",
+            complex(Some(iss_sub(OTHER, "alice")), Some(opaque("s1"))),
+        ),
+        // the session names the other issuer, its user the one of the transmitter
+        (
+            "CaepSessionRevoked",
+            complex(Some(iss_sub(IDP, "alice")), Some(iss_sub(OTHER, "s1"))),
+        ),
+    ] {
+        assert_eq!(login_and_handle(&transmitter, &sessions, event_type, subject).await, 0);
+        assert!(sessions.terminated.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sessions_are_terminated_within_the_issuers_of_the_transmitter() {
+    let transmitter = TestTransmitter::new();
+    let sessions = Arc::new(Sessions::default());
+    *sessions.logged_in.lock().unwrap() = vec![
+        claims(json!({ "iss": IDP, "sub": "alice", "sid": "s1", "email": "alice@example.com" })),
+        // the user of another identity provider with the same address, and a login that does
+        // not tell its issuer
+        claims(json!({ "iss": OTHER, "sub": "alice", "sid": "s2", "email": "alice@example.com" })),
+        claims(json!({ "sub": "alice", "sid": "s3", "email": "alice@example.com" })),
+    ];
+    let processor = processor(&transmitter).handler(SsfSessionTerminationEventHandler::new(sessions.clone()));
+    let set = transmitter.set("CaepSessionRevoked", Some(email("alice@example.com")));
+    processor.process(&set, SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(*sessions.issuers.lock().unwrap(), [vec![IDP.to_owned()]]);
+    let left: Vec<Value> = sessions
+        .logged_in
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|claims| claims["sid"].clone())
+        .collect();
+    assert_eq!(left, [json!("s2"), json!("s3")]);
+}
+
+#[tokio::test]
+async fn subject_of_a_further_issuer_of_the_transmitter_terminates_its_sessions() {
+    let transmitter = TestTransmitter::new();
+    let sessions = Arc::new(Sessions::default());
+    *sessions.logged_in.lock().unwrap() = vec![claims(json!({ "iss": OTHER, "sub": "alice", "sid": "s1" }))];
+    let processor = processor(&transmitter)
+        .options(SsfSetProcessorOptions {
+            subject_issuers: Some(Arc::new(|_| vec![OTHER.to_owned()])),
+            ..SsfSetProcessorOptions::default()
+        })
+        .handler(SsfSessionTerminationEventHandler::new(sessions.clone()));
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(OTHER, "alice")));
+    processor.process(&set, SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(sessions.terminated.lock().unwrap().len(), 1);
+    assert_eq!(
+        *sessions.issuers.lock().unwrap(),
+        [vec![IDP.to_owned(), OTHER.to_owned()]]
+    );
+    assert!(sessions.logged_in.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminator_that_does_not_know_issuers_is_still_called() {
+    let transmitter = TestTransmitter::new();
+    let sessions = Arc::new(IssuerUnawareSessions::default());
+    let processor = processor(&transmitter).handler(SsfSessionTerminationEventHandler::new(sessions.clone()));
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(OTHER, "alice")));
+    processor.process(&set, SsfDeliveryMethod::Push).await.unwrap();
+    assert!(sessions.terminated.lock().unwrap().is_empty());
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(IDP, "alice")));
+    processor.process(&set, SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(sessions.terminated.lock().unwrap().len(), 1);
+}
+
 // SsfSubjectClaimsMatcherTests
+
+#[test]
+fn subject_matches_only_users_and_sessions_of_the_given_issuers() {
+    let claims = claims(json!({
+        "iss": "https://idp.example", "sub": "alice", "sid": "session-1", "email": "alice@example.com"
+    }));
+    let other = [OTHER.to_owned()];
+    for identifier in [
+        email("alice@example.com"),
+        opaque("alice"),
+        complex(None, Some(opaque("session-1"))),
+        iss_sub("https://idp.example", "alice"),
+        scim("/Users/alice"),
+        aliases(vec![
+            email("alice@example.com"),
+            iss_sub("https://idp.example", "alice"),
+        ]),
+    ] {
+        assert!(matches(&subject(identifier.clone()), &claims, None), "{identifier:?}");
+        assert!(
+            !matches_within(&subject(identifier.clone()), &claims, None, &scim_defaults(), &other),
+            "{identifier:?}"
+        );
+    }
+    // claims that do not tell their issuer belong to none
+    let without_issuer = self::claims(json!({ "email": "alice@example.com" }));
+    assert!(!matches_within(
+        &subject(email("alice@example.com")),
+        &without_issuer,
+        None,
+        &scim_defaults(),
+        &["https://idp.example".to_owned()]
+    ));
+}
+
+#[test]
+fn subject_matches_within_the_given_issuers() {
+    let claims = claims(json!({
+        "iss": "https://idp.example", "sub": "alice", "sid": "session-1", "email": "alice@example.com"
+    }));
+    let issuers = ["https://idp.example".to_owned(), OTHER.to_owned()];
+    let within = |identifier| matches_within(&subject(identifier), &claims, None, &scim_defaults(), &issuers);
+    assert!(within(email("alice@example.com")));
+    assert!(within(complex(None, Some(opaque("session-1")))));
+    assert!(within(iss_sub("https://idp.example", "alice")));
+    // the issuer an identifier names still has to be the one of the claims
+    assert!(!within(iss_sub(OTHER, "alice")));
+}
 
 #[test]
 fn session_subject_matches_that_session_only() {

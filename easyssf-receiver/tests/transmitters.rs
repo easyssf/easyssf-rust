@@ -200,3 +200,71 @@ async fn poller_fetches_as_soon_as_the_stream_is_registered() {
     assert!(built.stream_registrar().is_some());
     assert_eq!(built.to_string(), format!("default ({})", transmitter.issuer()));
 }
+
+#[test]
+fn transmitter_is_responsible_for_its_own_issuer_unless_given_others() {
+    let (first, second, transmitters) = two();
+    assert_eq!(transmitters.subject_issuers(first.issuer()), [first.issuer()]);
+    assert!(transmitters.subject_issuers("https://other.example").is_empty());
+    let mut builder = SsfTransmitter::builder("service", second.issuer());
+    builder.metadata_resolver = Some(metadata_resolver(&second));
+    builder.verifier = Some(Arc::new(verifier(&second)));
+    builder.subject_issuers = vec![
+        "https://tokens.example".to_owned(),
+        String::new(),
+        second.issuer().to_owned(),
+    ];
+    let service = builder.build();
+    assert_eq!(service.subject_issuers(), [second.issuer(), "https://tokens.example"]);
+}
+
+/// Two tenants with an identity provider each: the one of a tenant is not responsible for the
+/// users of the other, whatever it writes into the subject of an event.
+#[tokio::test]
+async fn handlers_are_told_the_issuers_the_transmitter_of_a_set_is_responsible_for() {
+    use easyssf_core::SsfDeliveryMethod;
+    use easyssf_receiver::set::SsfSetProcessorOptions;
+    let (first, second, transmitters) = two();
+    let transmitters = Arc::new(transmitters);
+    let set = |transmitter: &TestTransmitter| {
+        transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")))
+    };
+    let seen = |recorder: &Recorder| -> Vec<Vec<String>> {
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|context| context.subject_issuers().to_vec())
+            .collect()
+    };
+
+    let recorder = Recorder::default();
+    let processor = SsfSetProcessor::without_dedup(transmitters.verifier()).handler(recorder.handler());
+    processor.process(&set(&first), SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(seen(&recorder), [vec![first.issuer().to_owned()]]);
+
+    let recorder = Recorder::default();
+    let lookup = transmitters.clone();
+    let processor = SsfSetProcessor::without_dedup(transmitters.verifier())
+        .options(SsfSetProcessorOptions {
+            subject_issuers: Some(Arc::new(move |issuer| lookup.subject_issuers(issuer))),
+            ..SsfSetProcessorOptions::default()
+        })
+        .handler(recorder.handler());
+    processor.process(&set(&second), SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(seen(&recorder), [vec![second.issuer().to_owned()]]);
+
+    let recorder = Recorder::default();
+    let processor = SsfSetProcessor::without_dedup(transmitters.verifier())
+        .options(SsfSetProcessorOptions {
+            subject_issuers: Some(Arc::new(|_| vec!["https://tokens.example".to_owned()])),
+            ..SsfSetProcessorOptions::default()
+        })
+        .handler(recorder.handler());
+    processor.process(&set(&second), SsfDeliveryMethod::Push).await.unwrap();
+    assert_eq!(
+        seen(&recorder),
+        [vec![second.issuer().to_owned(), "https://tokens.example".to_owned()]]
+    );
+}

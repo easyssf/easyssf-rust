@@ -2,6 +2,7 @@
 //! token to call it with, and everything the receiver holds for it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -9,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use base64::Engine;
 use easyssf_core::metadata::SsfTransmitterMetadata;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
@@ -381,13 +383,181 @@ impl SsfTransmitterTokenProvider for FixedSsfTransmitterTokenProvider {
     }
 }
 
+/// Supplies the JWT a client authenticates with at the token endpoint when it does not sign one
+/// itself (RFC 7523, section 2.2): the token the platform issues for the workload, such as the
+/// projected service account token of a Kubernetes pod. Asked for with every token request, as the
+/// platform replaces the token before it expires.
+#[async_trait]
+pub trait SsfClientAssertionProvider: Send + Sync + 'static {
+    /// The assertion, a JWT in compact serialization.
+    async fn client_assertion(&self) -> Result<String, BoxError>;
+}
+
+#[async_trait]
+impl<T: SsfClientAssertionProvider> SsfClientAssertionProvider for Arc<T> {
+    async fn client_assertion(&self) -> Result<String, BoxError> {
+        (**self).client_assertion().await
+    }
+}
+
+#[async_trait]
+impl SsfClientAssertionProvider for Arc<dyn SsfClientAssertionProvider> {
+    async fn client_assertion(&self) -> Result<String, BoxError> {
+        (**self).client_assertion().await
+    }
+}
+
+/// [`SsfClientAssertionProvider`] that reads the assertion from a file, for example the projected
+/// service account token of a Kubernetes pod (`/var/run/secrets/tokens/<name>`). The file is read
+/// for every token request, as the platform replaces the token before it expires.
+#[derive(Debug, Clone)]
+pub struct FileSsfClientAssertionProvider {
+    file: PathBuf,
+}
+
+impl FileSsfClientAssertionProvider {
+    /// A provider that reads `file`, which holds the JWT and nothing else; it need not exist yet.
+    pub fn new(file: impl Into<PathBuf>) -> Self {
+        Self { file: file.into() }
+    }
+
+    /// The file the assertion is read from.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
+#[async_trait]
+impl SsfClientAssertionProvider for FileSsfClientAssertionProvider {
+    async fn client_assertion(&self) -> Result<String, BoxError> {
+        let file = self.file.clone();
+        // a small file on a local or projected volume, read off the async threads all the same
+        let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&file)).await?;
+        let assertion = content
+            .map_err(|e| format!("Could not read the client assertion from {}: {e}", self.file.display()))?
+            .trim()
+            .to_owned();
+        if assertion.is_empty() {
+            return Err(format!("The client assertion file {} is empty", self.file.display()).into());
+        }
+        Ok(assertion)
+    }
+}
+
+/// The private key a client signs its assertions with for `private_key_jwt` (OpenID Connect Core
+/// 1.0, section 9; RFC 7523), together with the algorithm and the `kid` of the assertions.
+#[derive(Clone)]
+pub struct SsfClientAssertionKey {
+    key: EncodingKey,
+    algorithm: Algorithm,
+    key_id: Option<String>,
+}
+
+impl SsfClientAssertionKey {
+    /// Reads an RSA key (PKCS #1 or PKCS #8) or an EC key of the curve P-256 or P-384 (PKCS #8)
+    /// in PEM format. The algorithm is `RS256` for an RSA key and `ES256` or `ES384` by the curve
+    /// of an EC key (RFC 7518, section 3.4), unless [another one](Self::with_algorithm) is set. A
+    /// key of the curve P-256 is used with a warning by the token provider, as `ES256` is being
+    /// deprecated (draft-jones-jose-update-alg-recommendations); prefer an RSA key of 3072 bits
+    /// or more or the curve P-384. The curve P-521 and encrypted keys are not supported:
+    /// [`jsonwebtoken`] implements neither.
+    ///
+    /// # Errors
+    ///
+    /// If the PEM holds no such key.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, String> {
+        if let Ok(key) = EncodingKey::from_rsa_pem(pem) {
+            return Ok(Self {
+                key,
+                algorithm: Algorithm::RS256,
+                key_id: None,
+            });
+        }
+        let key = EncodingKey::from_ec_pem(pem).map_err(|e| {
+            format!("The private key is neither an RSA key nor an EC key of the curve P-256 or P-384 in PEM format (PKCS #8): {e}")
+        })?;
+        // the PEM does not tell the curve to this crate, signing does: a key signs with the
+        // algorithm of its curve only
+        for algorithm in [Algorithm::ES384, Algorithm::ES256] {
+            if jsonwebtoken::encode(&Header::new(algorithm), &Map::<String, Value>::new(), &key).is_ok() {
+                return Ok(Self {
+                    key,
+                    algorithm,
+                    key_id: None,
+                });
+            }
+        }
+        Err("The private key is an EC key of another curve than P-256 or P-384".to_owned())
+    }
+
+    /// A key that is loaded already, with the algorithm it signs with: `RS256` to `RS512` or
+    /// `PS256` to `PS512` for an RSA key, `ES256` or `ES384` for an EC key of that curve, `EdDSA`
+    /// for an Ed25519 key.
+    ///
+    /// # Errors
+    ///
+    /// If the key does not sign with the algorithm.
+    pub fn new(key: EncodingKey, algorithm: Algorithm) -> Result<Self, String> {
+        Self {
+            key,
+            algorithm,
+            key_id: None,
+        }
+        .with_algorithm(algorithm)
+    }
+
+    /// Sets the `kid` header of the assertions, by which an authorization server picks the key
+    /// from the JWK Set of the client; `None` or blank to send none.
+    pub fn with_key_id(mut self, key_id: Option<&str>) -> Self {
+        self.key_id = key_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+        self
+    }
+
+    /// Sets the JWS algorithm of the assertions, when the default for the key does not suit the
+    /// authorization server: `RS256`, `RS384`, `RS512`, `PS256`, `PS384` or `PS512` for an RSA
+    /// key.
+    ///
+    /// # Errors
+    ///
+    /// If the key does not sign with the algorithm.
+    pub fn with_algorithm(mut self, algorithm: Algorithm) -> Result<Self, String> {
+        if !crate::set::SUPPORTED_ALGORITHMS.contains(&algorithm) {
+            return Err(format!("Not an asymmetric signature algorithm: {algorithm:?}"));
+        }
+        jsonwebtoken::encode(&Header::new(algorithm), &Map::<String, Value>::new(), &self.key)
+            .map_err(|_| format!("The algorithm {algorithm:?} does not fit the private key of the client"))?;
+        self.algorithm = algorithm;
+        Ok(self)
+    }
+
+    /// The JWS algorithm of the assertions.
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// The `kid` header of the assertions, if any.
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+}
+
+impl std::fmt::Debug for SsfClientAssertionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SsfClientAssertionKey")
+            .field("algorithm", &self.algorithm)
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How a [`ClientCredentialsSsfTransmitterTokenProvider`] obtains tokens.
 #[derive(Clone)]
 pub struct SsfClientCredentialsOptions {
     /// The scopes to request, none by default.
     pub scopes: Vec<String>,
     /// Whether the client credentials are sent in the request body (`client_secret_post`) instead
-    /// of with HTTP basic authentication (`client_secret_basic`).
+    /// of with HTTP basic authentication (`client_secret_basic`). Without effect on a client that
+    /// authenticates with its certificate or with a JWT.
     pub authenticate_with_request_body: bool,
     /// How long before its expiry a token is renewed, 30 seconds by default; never more than a
     /// quarter of the token's lifetime.
@@ -395,6 +565,10 @@ pub struct SsfClientCredentialsOptions {
     /// Form parameters to send with the token request in addition to the grant, for extensions
     /// of the token endpoint.
     pub additional_parameters: Vec<(String, String)>,
+    /// The `aud` of the client assertion of `private_key_jwt`, for an authorization server that
+    /// expects its issuer identifier there instead of the token endpoint; `None`, the default,
+    /// for the token endpoint. Without effect on an assertion the client is given.
+    pub client_assertion_audience: Option<String>,
     /// The clock the expiry is measured by.
     pub clock: Clock,
 }
@@ -406,6 +580,7 @@ impl Default for SsfClientCredentialsOptions {
             authenticate_with_request_body: false,
             expiry_safety_window: Duration::from_secs(30),
             additional_parameters: Vec::new(),
+            client_assertion_audience: None,
             clock: system_clock(),
         }
     }
@@ -416,19 +591,42 @@ struct CachedToken {
     expires_at: SystemTime,
 }
 
+/// How the client authenticates at the token endpoint.
+enum ClientAuthentication {
+    /// `client_secret_basic` or `client_secret_post`.
+    Secret(String),
+    /// `tls_client_auth` or `self_signed_tls_client_auth` (RFC 8705, section 2).
+    TlsCertificate,
+    /// `private_key_jwt`.
+    PrivateKeyJwt(SsfClientAssertionKey),
+    /// A JWT the client is given (RFC 7523, section 2.2).
+    Assertion(Arc<dyn SsfClientAssertionProvider>),
+}
+
 /// [`SsfTransmitterTokenProvider`] that obtains access tokens with the OAuth2 client credentials
 /// grant and caches them until shortly before they expire.
+///
+/// The client authenticates with its secret (`client_secret_basic`, or `client_secret_post` with
+/// [`authenticate_with_request_body`](SsfClientCredentialsOptions::authenticate_with_request_body)),
+/// or with its TLS client certificate, see
+/// [`with_tls_client_authentication`](Self::with_tls_client_authentication), or with a JWT it
+/// signs with its private key, see [`with_private_key_jwt`](Self::with_private_key_jwt), or with
+/// a JWT of the platform it runs on, see [`with_client_assertion`](Self::with_client_assertion).
 pub struct ClientCredentialsSsfTransmitterTokenProvider {
     http: Arc<dyn SsfHttpClient>,
     token_uri: Url,
-    client_id: String,
-    client_secret: String,
+    client_id: Option<String>,
+    authentication: ClientAuthentication,
     options: SsfClientCredentialsOptions,
     cached: tokio::sync::Mutex<Option<CachedToken>>,
 }
 
 impl ClientCredentialsSsfTransmitterTokenProvider {
-    /// A provider that requests tokens at `token_uri` for the client.
+    const CLIENT_ASSERTION_TYPE: &'static str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+    const CLIENT_ASSERTION_LIFETIME: Duration = Duration::from_secs(60);
+
+    /// A provider that requests tokens at `token_uri` for a client that authenticates with its
+    /// secret.
     pub fn new(
         http: impl SsfHttpClient,
         token_uri: Url,
@@ -436,17 +634,180 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
         client_secret: impl Into<String>,
         options: SsfClientCredentialsOptions,
     ) -> Self {
-        Self {
-            http: Arc::new(http),
+        Self::create(
+            Arc::new(http),
             token_uri,
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
+            Some(client_id.into()),
+            ClientAuthentication::Secret(client_secret.into()),
+            options,
+        )
+    }
+
+    /// A provider for a client that authenticates with its X.509 certificate in the TLS
+    /// handshake, OAuth 2.0 Mutual-TLS Client Authentication (RFC 8705, section 2): the methods
+    /// `tls_client_auth` and `self_signed_tls_client_auth`, which differ only in how the
+    /// authorization server checks the certificate. The token request names the client with
+    /// `client_id` (RFC 8705, section 2) and carries no secret.
+    ///
+    /// The certificate is not part of the request, the HTTP client presents it: use a client with
+    /// the key material, for example a `ReqwestSsfHttpClient` built
+    /// [from a `reqwest::Client`](crate::http::ReqwestSsfHttpClient::from_client) with an
+    /// identity. The access tokens of such a client are usually bound to its certificate (RFC
+    /// 8705, section 3), so the calls to the transmitter have to present it as well: give the
+    /// stream client and the poller the same HTTP client. Of an authorization server that
+    /// publishes `mtls_endpoint_aliases` (RFC 8705, section 5), `token_uri` is the
+    /// `token_endpoint` of those.
+    pub fn with_tls_client_authentication(
+        http: impl SsfHttpClient,
+        token_uri: Url,
+        client_id: impl Into<String>,
+        options: SsfClientCredentialsOptions,
+    ) -> Self {
+        Self::create(
+            Arc::new(http),
+            token_uri,
+            Some(client_id.into()),
+            ClientAuthentication::TlsCertificate,
+            options,
+        )
+    }
+
+    /// A provider for a client that authenticates with a JWT it signs with its private key, the
+    /// method `private_key_jwt` (OpenID Connect Core 1.0, section 9; RFC 7523, sections 2.2 and
+    /// 3). The authorization server verifies the JWT with the public key registered for the
+    /// client, as a certificate or in its JWK Set. Every token request carries a new assertion
+    /// that is valid for a minute, with the client id as `iss` and `sub`, a `jti` of its own and
+    /// the token endpoint as `aud`, unless
+    /// [another audience](SsfClientCredentialsOptions::client_assertion_audience) is set.
+    pub fn with_private_key_jwt(
+        http: impl SsfHttpClient,
+        token_uri: Url,
+        client_id: impl Into<String>,
+        key: SsfClientAssertionKey,
+        options: SsfClientCredentialsOptions,
+    ) -> Self {
+        let client_id = client_id.into();
+        if key.algorithm == Algorithm::ES256 || key.algorithm == Algorithm::EdDSA {
+            // draft-jones-jose-update-alg-recommendations-00, section 3.1: deprecated
+            tracing::warn!(
+                client_id,
+                token_uri = %token_uri,
+                algorithm = ?key.algorithm,
+                "The client assertions are signed with an algorithm on a 256-bit elliptic curve, which is being \
+                 deprecated for JOSE; use an RSA key of 3072 bits or more or an EC key of the curve P-384"
+            );
+        }
+        Self::create(
+            Arc::new(http),
+            token_uri,
+            Some(client_id),
+            ClientAuthentication::PrivateKeyJwt(key),
+            options,
+        )
+    }
+
+    /// A provider for a client that authenticates with a JWT it is given instead of one it signs
+    /// (RFC 7523, section 2.2): the token of the workload that the platform issues, such as the
+    /// projected service account token of a Kubernetes pod, accepted by an authorization server
+    /// that federates with the issuer of the platform. The assertion is asked for with every
+    /// token request. `client_id` is sent as `client_id`; `None` or blank sends none, for an
+    /// authorization server that tells the client by the assertion alone.
+    pub fn with_client_assertion(
+        http: impl SsfHttpClient,
+        token_uri: Url,
+        client_id: Option<&str>,
+        assertion_provider: impl SsfClientAssertionProvider,
+        options: SsfClientCredentialsOptions,
+    ) -> Self {
+        Self::create(
+            Arc::new(http),
+            token_uri,
+            client_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned),
+            ClientAuthentication::Assertion(Arc::new(assertion_provider)),
+            options,
+        )
+    }
+
+    fn create(
+        http: Arc<dyn SsfHttpClient>,
+        token_uri: Url,
+        client_id: Option<String>,
+        authentication: ClientAuthentication,
+        options: SsfClientCredentialsOptions,
+    ) -> Self {
+        Self {
+            http,
+            token_uri,
+            client_id,
+            authentication,
             options,
             cached: tokio::sync::Mutex::new(None),
         }
     }
 
-    fn token_request(&self) -> SsfHttpRequest {
+    /// The JWT the client authenticates with: RFC 7523, section 3 for the claims, a new `jti`
+    /// each time, as the authorization server may refuse a second use.
+    fn client_assertion(&self, key: &SsfClientAssertionKey) -> Result<String, SsfTransmitterUnavailable> {
+        let client_id = self.client_id.as_deref().unwrap_or_default();
+        let now = crate::unix_seconds((self.options.clock)());
+        let audience = self
+            .options
+            .client_assertion_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|audience| !audience.is_empty())
+            .unwrap_or(self.token_uri.as_str());
+        let claims = serde_json::json!({
+            "iss": client_id,
+            "sub": client_id,
+            "aud": audience,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "iat": now,
+            "exp": now + Self::CLIENT_ASSERTION_LIFETIME.as_secs() as i64,
+        });
+        let mut header = Header::new(key.algorithm);
+        header.kid = key.key_id.clone();
+        jsonwebtoken::encode(&header, &claims, &key.key).map_err(|e| {
+            SsfTransmitterUnavailable::caused(
+                format!(
+                    "Could not sign the client assertion for the token endpoint {}",
+                    self.token_uri
+                ),
+                e,
+            )
+        })
+    }
+
+    async fn provided_client_assertion(
+        &self,
+        provider: &Arc<dyn SsfClientAssertionProvider>,
+    ) -> Result<String, SsfTransmitterUnavailable> {
+        let assertion = provider.client_assertion().await.map_err(|e| {
+            SsfTransmitterUnavailable::caused(
+                format!(
+                    "Could not obtain the client assertion for the token endpoint {}",
+                    self.token_uri
+                ),
+                e,
+            )
+        })?;
+        if assertion.trim().is_empty() {
+            return Err(SsfTransmitterUnavailable::new(format!(
+                "There is no client assertion for the token endpoint {}",
+                self.token_uri
+            )));
+        }
+        Ok(assertion)
+    }
+
+    async fn token_request(&self) -> Result<SsfHttpRequest, SsfTransmitterUnavailable> {
+        // before the form is written: the serializer is not `Send` and must not live across the
+        // await
+        let assertion = match &self.authentication {
+            ClientAuthentication::Assertion(provider) => Some(self.provided_client_assertion(provider).await?),
+            ClientAuthentication::PrivateKeyJwt(key) => Some(self.client_assertion(key)?),
+            _ => None,
+        };
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "client_credentials");
         if !self.options.scopes.is_empty() {
@@ -458,19 +819,38 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
             }
         }
         let mut request = SsfHttpRequest::of("POST", self.token_uri.clone()).with_header("Accept", "application/json");
-        if self.options.authenticate_with_request_body {
-            form.append_pair("client_id", &self.client_id);
-            form.append_pair("client_secret", &self.client_secret);
-        } else {
-            let credentials =
-                base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", self.client_id, self.client_secret));
-            request = request.with_header("Authorization", &format!("Basic {credentials}"));
+        let client_id = self.client_id.as_deref();
+        match &self.authentication {
+            ClientAuthentication::PrivateKeyJwt(_) | ClientAuthentication::Assertion(_) => {
+                // RFC 7523, section 2.2; client_id is not needed, but some servers ask for it
+                if let Some(client_id) = client_id {
+                    form.append_pair("client_id", client_id);
+                }
+                form.append_pair("client_assertion_type", Self::CLIENT_ASSERTION_TYPE);
+                form.append_pair("client_assertion", assertion.as_deref().unwrap_or_default());
+            }
+            ClientAuthentication::TlsCertificate => {
+                // RFC 8705, section 2: the certificate authenticates, client_id tells whose
+                form.append_pair("client_id", client_id.unwrap_or_default());
+            }
+            ClientAuthentication::Secret(secret) if self.options.authenticate_with_request_body => {
+                form.append_pair("client_id", client_id.unwrap_or_default());
+                form.append_pair("client_secret", secret);
+            }
+            ClientAuthentication::Secret(secret) => {
+                // RFC 6749, section 2.3.1: client identifier and secret are form-urlencoded
+                // before they are joined, the authorization server decodes them
+                let encode = |value: &str| url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>();
+                let credentials = format!("{}:{}", encode(client_id.unwrap_or_default()), encode(secret));
+                let credentials = base64::engine::general_purpose::STANDARD.encode(credentials);
+                request = request.with_header("Authorization", &format!("Basic {credentials}"));
+            }
         }
-        request.with_body("application/x-www-form-urlencoded", form.finish())
+        Ok(request.with_body("application/x-www-form-urlencoded", form.finish()))
     }
 
     async fn request_token(&self) -> Result<CachedToken, SsfTransmitterUnavailable> {
-        let request = self.token_request();
+        let request = self.token_request().await?;
         let unavailable = |e: BoxError| {
             SsfTransmitterUnavailable::caused(
                 format!(
@@ -545,6 +925,7 @@ pub struct SsfTransmitter {
     poller: Option<SsfPoller>,
     auto_start_polling: bool,
     push_authorization_header: Option<String>,
+    subject_issuers: Vec<String>,
 }
 
 impl SsfTransmitter {
@@ -567,6 +948,7 @@ impl SsfTransmitter {
             poller: None,
             auto_start_polling: true,
             push_authorization_header: None,
+            subject_issuers: Vec::new(),
         }
     }
 
@@ -624,6 +1006,14 @@ impl SsfTransmitter {
     /// none is expected.
     pub fn push_authorization_header(&self) -> Option<&str> {
         self.push_authorization_header.as_deref()
+    }
+
+    /// The issuers the transmitter is responsible for: its own, first, and those it was given
+    /// besides. Its events take effect on the users, sessions and tokens of these issuers only. An
+    /// identity provider is responsible for its own users; a transmitter that is a service of its
+    /// own, next to the identity provider that issues the tokens, is given the issuer of that.
+    pub fn subject_issuers(&self) -> &[String] {
+        &self.subject_issuers
     }
 
     /// Starts the background work: looking up or registering the stream, and polling. Needs a
@@ -700,6 +1090,9 @@ pub struct SsfTransmitterBuilder {
     /// The `Authorization` header the transmitter has to send to the push endpoint, `None` or
     /// blank if none is expected.
     pub push_authorization_header: Option<String>,
+    /// The issuers the transmitter is responsible for besides its own, see
+    /// [`SsfTransmitter::subject_issuers`]. None by default; blank ones are left out.
+    pub subject_issuers: Vec<String>,
 }
 
 impl SsfTransmitterBuilder {
@@ -721,7 +1114,14 @@ impl SsfTransmitterBuilder {
             let poller = poller.clone();
             registrar.add_listener(move |_| poller.wake_up());
         }
+        let mut subject_issuers = vec![self.issuer.clone()];
+        for issuer in self.subject_issuers {
+            if !issuer.trim().is_empty() && !subject_issuers.contains(&issuer) {
+                subject_issuers.push(issuer);
+            }
+        }
         SsfTransmitter {
+            subject_issuers,
             name: self.name,
             issuer: self.issuer,
             metadata_resolver,
@@ -821,12 +1221,22 @@ impl SsfTransmitters {
     }
 
     /// The `critical_subject_members` the transmitter with the given issuer declares in its
-    /// metadata, empty if none or the issuer is unknown. The metadata is the resolved one: a SET
-    /// of the transmitter was verified with its keys before.
+    /// metadata, empty if none or the issuer is unknown. The metadata is the resolved one and is
+    /// not retrieved for this: a transmitter that is given its JWK Set URL and manages no stream
+    /// has none, as the URL is there to do without metadata discovery, and its critical members
+    /// are not known then.
     pub fn critical_subject_members(&self, issuer: &str) -> Vec<String> {
         self.by_issuer(issuer)
             .and_then(|t| t.metadata_resolver.resolved_metadata())
             .map(|metadata| metadata.critical_subject_members())
+            .unwrap_or_default()
+    }
+
+    /// The issuers the transmitter with the given issuer is responsible for
+    /// ([`SsfTransmitter::subject_issuers`]), empty for an unknown issuer.
+    pub fn subject_issuers(&self, issuer: &str) -> Vec<String> {
+        self.by_issuer(issuer)
+            .map(|t| t.subject_issuers.clone())
             .unwrap_or_default()
     }
 

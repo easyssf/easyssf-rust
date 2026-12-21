@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use easyssf_core::{SsfDeliveryMethod, SsfEventToken, SsfSubject, SubjectCompatibilityMode, event_types};
-use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
+use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value};
 use url::Url;
@@ -107,6 +107,17 @@ fn rejected(code: SsfErrorCode, description: impl Into<String>) -> SsfSetVerific
 pub trait SsfSetVerifier: Send + Sync + 'static {
     /// Verifies the signature and claims of the given SET, in JWS compact serialization.
     async fn verify(&self, encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError>;
+
+    /// Whether SETs of the given issuer are verified by this verifier, that is whether the issuer
+    /// is one of the transmitters of the receiver. The issuer of a SET that was rejected is not
+    /// verified: before it is used for something that is kept, a metric tag for instance, it has
+    /// to be a known one, or every caller of the push endpoint could add a value of its own.
+    /// `false` by default, as for a verifier that does not tell; a verifier that wraps another
+    /// should pass it on.
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        let _ = issuer;
+        false
+    }
 }
 
 #[async_trait]
@@ -114,12 +125,20 @@ impl<T: SsfSetVerifier> SsfSetVerifier for Arc<T> {
     async fn verify(&self, encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError> {
         (**self).verify(encoded_set).await
     }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        (**self).knows_issuer(issuer)
+    }
 }
 
 #[async_trait]
 impl SsfSetVerifier for Arc<dyn SsfSetVerifier> {
     async fn verify(&self, encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError> {
         (**self).verify(encoded_set).await
+    }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        (**self).knows_issuer(issuer)
     }
 }
 
@@ -316,6 +335,34 @@ pub const SUPPORTED_ALGORITHMS: [Algorithm; 9] = [
     Algorithm::EdDSA,
 ];
 
+/// The JWS algorithms a SET may be signed with unless
+/// [others](SsfSetVerifierOptions::accepted_algorithms) are set: RSA with PKCS #1 v1.5 or PSS
+/// padding and ECDSA on the curve P-384. Neither SSF 1.0 nor the CAEP Interoperability Profile
+/// prescribes an algorithm; the profile required `RS256` in earlier drafts. Algorithms on 256-bit
+/// elliptic curves (`ES256`, `EdDSA`) are left out, as
+/// draft-jones-jose-update-alg-recommendations deprecates them. `ES512`, which the Java library
+/// accepts by default as well, is not among the [`SUPPORTED_ALGORITHMS`]: [`jsonwebtoken`] does
+/// not implement it.
+pub const DEFAULT_ACCEPTED_ALGORITHMS: [Algorithm; 7] = [
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES384,
+];
+
+/// draft-jones-jose-update-alg-recommendations-00, section 3: deprecated; `EdDSA` (RFC 8037) is
+/// Ed25519 here.
+const ALGORITHMS_ON_256_BIT_CURVES: [Algorithm; 2] = [Algorithm::ES256, Algorithm::EdDSA];
+
+/// The longest `jti` a SET may have, in characters. RFC 7519 sets no limit, but the `jti` is what
+/// the receiver remembers a SET by, and the database stores keep it in a column of this length: a
+/// SET with a longer one could neither be recorded as processed nor be acknowledged, and would be
+/// delivered again for good.
+pub const MAX_JTI_LENGTH: usize = 255;
+
 /// The algorithm with the given JWS name, if it is one of the [`SUPPORTED_ALGORITHMS`].
 pub fn supported_algorithm(name: &str) -> Option<Algorithm> {
     let algorithm = Algorithm::from_str(name.trim()).ok()?;
@@ -336,10 +383,13 @@ pub struct SsfSetVerifierOptions {
     /// example the audience of a stream once it is registered. Any audience is accepted while the
     /// provider returns none.
     pub expected_audiences_provider: Option<ExpectedAudiencesProvider>,
-    /// The JWS algorithms SETs may be signed with, `RS256` by default; only the
-    /// [`SUPPORTED_ALGORITHMS`] are allowed.
+    /// The JWS algorithms SETs may be signed with, the [`DEFAULT_ACCEPTED_ALGORITHMS`] by
+    /// default; only the [`SUPPORTED_ALGORITHMS`] are allowed. An algorithm on a 256-bit elliptic
+    /// curve (`ES256`, `EdDSA`) is accepted when asked for, with a warning.
     pub accepted_algorithms: Vec<Algorithm>,
-    /// The minimum size of RSA signing keys in bits, `0` to accept any. 2048 by default.
+    /// The minimum size of RSA signing keys in bits, `0` to accept any. 2048 by default. Neither
+    /// SSF 1.0 nor the CAEP Interoperability Profile prescribes a size; set 3072 where the
+    /// transmitter signs with such a key.
     pub min_rsa_key_size: usize,
     /// Whether a SET must have a `typ` header of `secevent+jwt` (RFC 8417, section 2.3). `true`
     /// by default.
@@ -361,7 +411,7 @@ impl Default for SsfSetVerifierOptions {
         Self {
             expected_audiences: Vec::new(),
             expected_audiences_provider: None,
-            accepted_algorithms: vec![Algorithm::RS256],
+            accepted_algorithms: DEFAULT_ACCEPTED_ALGORITHMS.to_vec(),
             min_rsa_key_size: 2048,
             require_type_header: true,
             subject_compatibility: SubjectCompatibilityMode::Strict,
@@ -418,8 +468,23 @@ impl JwtSsfSetVerifier {
                 "Not an asymmetric signature algorithm: {algorithm:?}"
             );
         }
+        let issuer = issuer.into();
+        let deprecated: Vec<String> = options
+            .accepted_algorithms
+            .iter()
+            .filter(|algorithm| ALGORITHMS_ON_256_BIT_CURVES.contains(algorithm))
+            .map(|algorithm| format!("{algorithm:?}"))
+            .collect();
+        if !deprecated.is_empty() {
+            tracing::warn!(
+                transmitter = issuer,
+                algorithms = ?deprecated,
+                "SETs may be signed with algorithms on 256-bit elliptic curves, which are being deprecated for JOSE; \
+                 ask the transmitter for RSA with 3072 bits or more, or ES384"
+            );
+        }
         Self {
-            issuer: issuer.into(),
+            issuer,
             keys: Arc::new(keys),
             options,
         }
@@ -511,6 +576,16 @@ impl JwtSsfSetVerifier {
         {
             return Err(rejected(InvalidRequest, "The SET has no jti claim"));
         }
+        if claims
+            .get("jti")
+            .and_then(Value::as_str)
+            .is_some_and(|jti| jti.chars().count() > MAX_JTI_LENGTH)
+        {
+            return Err(rejected(
+                InvalidRequest,
+                format!("The jti claim of the SET is longer than {MAX_JTI_LENGTH} characters"),
+            ));
+        }
         let Some(issued_at) = claims
             .get("iat")
             .and_then(|iat| iat.as_i64().or_else(|| iat.as_f64().map(|f| f as i64)))
@@ -549,20 +624,24 @@ fn key_algorithm_matches(key_algorithm: KeyAlgorithm, algorithm: Algorithm) -> b
     key_algorithm.to_string() == format!("{algorithm:?}")
 }
 
+/// Whether the key is of the type the algorithm signs with. An ECDSA algorithm takes a key on its
+/// own curve only (RFC 7518, section 3.4): `ES256` one on P-256, `ES384` one on P-384.
 fn key_type_matches(key: &Jwk, algorithm: Algorithm) -> bool {
-    matches!(
-        (&key.algorithm, algorithm),
+    match (&key.algorithm, algorithm) {
         (
             AlgorithmParameters::RSA(_),
-            Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512
-        ) | (
-            AlgorithmParameters::RSA(_),
-            Algorithm::PS256 | Algorithm::PS384 | Algorithm::PS512
-        ) | (
-            AlgorithmParameters::EllipticCurve(_),
-            Algorithm::ES256 | Algorithm::ES384
-        ) | (AlgorithmParameters::OctetKeyPair(_), Algorithm::EdDSA)
-    )
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512,
+        ) => true,
+        (AlgorithmParameters::EllipticCurve(ec), Algorithm::ES256) => ec.curve == EllipticCurve::P256,
+        (AlgorithmParameters::EllipticCurve(ec), Algorithm::ES384) => ec.curve == EllipticCurve::P384,
+        (AlgorithmParameters::OctetKeyPair(_), Algorithm::EdDSA) => true,
+        _ => false,
+    }
 }
 
 /// The size of an RSA key in bits, `None` for other key types.
@@ -642,6 +721,10 @@ impl SsfSetVerifier for JwtSsfSetVerifier {
             .claims;
         self.validate_claims(claims)
     }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        self.issuer == issuer
+    }
 }
 
 /// Verifies SETs of several transmitters: the `iss` claim of a SET selects the [`SsfSetVerifier`]
@@ -684,6 +767,10 @@ impl SsfSetVerifier for IssuerRoutingSsfSetVerifier {
             ));
         };
         verifier.verify(encoded_set).await
+    }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        self.verifiers.contains_key(issuer)
     }
 }
 
@@ -1007,6 +1094,10 @@ pub enum SsfSetProcessingError {
 /// Looks up the stream verification of a transmitter by its issuer.
 pub type StreamVerifications = Arc<dyn Fn(&str) -> Option<Arc<SsfStreamVerification>> + Send + Sync>;
 
+/// Looks up the issuers a transmitter is responsible for besides its own, by its issuer; empty for
+/// none, see [`SsfEventContext::subject_issuers`].
+pub type SubjectIssuers = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
 /// Looks up the `critical_subject_members` a transmitter declares in its metadata, by its issuer;
 /// empty for an unknown issuer.
 pub type CriticalSubjectMembers = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
@@ -1029,6 +1120,11 @@ pub struct SsfSetProcessorOptions {
     /// The `critical_subject_members` a transmitter declares in its metadata, by its issuer.
     /// Nothing is critical while this is `None`.
     pub critical_subject_members: Option<CriticalSubjectMembers>,
+    /// The issuers a transmitter is responsible for besides its own, by its issuer. While this is
+    /// `None`, the default, a transmitter is responsible for its own issuer only: handlers act on
+    /// the users, sessions and tokens of the issuer of a SET, see
+    /// [`SsfEventContext::subject_issuers`].
+    pub subject_issuers: Option<SubjectIssuers>,
     /// Renews the claim of a SET at this interval while its handlers run
     /// ([`SsfJtiDedupStore::renew`]), so that a handler that runs longer than the lease of the
     /// dedup store does not lose the SET to another instance; a third of the lease is a good
@@ -1045,6 +1141,7 @@ impl Default for SsfSetProcessorOptions {
             stream_verifications: None,
             understood_subject_members: SsfSubject::MEMBERS.iter().map(|m| (*m).to_owned()).collect(),
             critical_subject_members: None,
+            subject_issuers: None,
             claim_renewal: None,
         }
     }
@@ -1102,6 +1199,11 @@ impl SsfSetProcessor {
         self
     }
 
+    /// The verifier of the SETs.
+    pub fn verifier(&self) -> &Arc<dyn SsfSetVerifier> {
+        &self.verifier
+    }
+
     /// The number of handlers.
     pub fn handler_count(&self) -> usize {
         self.handlers.len()
@@ -1114,7 +1216,10 @@ impl SsfSetProcessor {
         delivery: SsfDeliveryMethod,
     ) -> Result<SsfSetProcessingOutcome, SsfSetProcessingError> {
         let metrics = &self.options.metrics;
-        let unverified_issuer = unverified_issuer(encoded_set);
+        // not verified, anyone who reaches the push endpoint chooses it: only the issuer of a
+        // transmitter of this receiver is passed on to the metrics, every other SET counts as one
+        // of no known transmitter
+        let unverified_issuer = unverified_issuer(encoded_set).filter(|issuer| self.verifier.knows_issuer(issuer));
         let token = match self.verify(encoded_set).await {
             Ok(token) => token,
             Err(error) => {
@@ -1127,7 +1232,7 @@ impl SsfSetProcessor {
             }
         };
         let issuer = token.issuer().to_owned();
-        let context = SsfEventContext::new(token.clone(), delivery);
+        let context = self.context(&token, delivery);
         let mut claim = None;
         if let Some(dedup) = &self.dedup {
             match dedup.claim(&token).await.map_err(SsfSetProcessingError::Store)? {
@@ -1203,7 +1308,7 @@ impl SsfSetProcessor {
 
     async fn verify(&self, encoded_set: &str) -> Result<SsfEventToken, SsfSetVerificationError> {
         let token = self.verifier.verify(encoded_set).await?;
-        let context = SsfEventContext::new(token.clone(), SsfDeliveryMethod::Push);
+        let context = self.context(&token, SsfDeliveryMethod::Push);
         if let Some(verifications) = &self.options.stream_verifications
             && let Some(verification) = verifications(token.issuer())
         {
@@ -1211,6 +1316,14 @@ impl SsfSetProcessor {
         }
         self.check_critical_subject_members(&context)?;
         Ok(token)
+    }
+
+    fn context(&self, token: &SsfEventToken, delivery: SsfDeliveryMethod) -> SsfEventContext {
+        let context = SsfEventContext::new(token.clone(), delivery);
+        match &self.options.subject_issuers {
+            Some(subject_issuers) => context.with_subject_issuers(subject_issuers(token.issuer())),
+            None => context,
+        }
     }
 
     fn check_critical_subject_members(&self, context: &SsfEventContext) -> Result<(), SsfSetVerificationError> {

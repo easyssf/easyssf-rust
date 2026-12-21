@@ -5,6 +5,12 @@
 //! [`SsfHttpClient`] trait: give the receiver under test the transmitter as its HTTP client, no
 //! socket is involved.
 //!
+//! The client authenticates at the token endpoint with [its secret](TestTransmitter::CLIENT_SECRET)
+//! (`client_secret_basic` or `client_secret_post`) unless the transmitter is told to require a
+//! signed assertion ([`TestTransmitter::require_private_key_jwt`]) or an assertion of the platform
+//! ([`TestTransmitter::require_client_assertion`]). As no socket is involved, there is no TLS
+//! handshake and no client certificate to require.
+//!
 //! ```
 //! # use easyssf_test::{TestTransmitter, subjects::{complex, iss_sub, opaque}};
 //! let transmitter = TestTransmitter::new();
@@ -24,8 +30,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use easyssf_receiver::BoxError;
 use easyssf_receiver::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
-use jsonwebtoken::jwk::JwkSet;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::jwk::{Jwk, JwkSet};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::pkcs8::EncodePrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
 use serde_json::{Map, Value, json};
@@ -33,18 +42,42 @@ use tokio::sync::Notify;
 
 pub use easyssf_core::event::subjects;
 
-/// An RSA key pair a [`TestTransmitter`] signs with, together with its `kid`. Keys of any size
-/// can be generated, so that tests can sign with keys a receiver has to reject.
+/// The elliptic curve of a [`TestSigningKey`], see [`TestSigningKey::generate_ec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestCurve {
+    /// P-256, for `ES256`.
+    P256,
+    /// P-384, for `ES384`.
+    P384,
+}
+
+impl TestCurve {
+    /// The name of the curve in a JWK (RFC 7518, section 6.2.1.1): `P-256` or `P-384`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+        }
+    }
+}
+
+/// A key pair a [`TestTransmitter`] signs with, together with its `kid`: an RSA key of any size,
+/// so that tests can sign with keys a receiver has to reject, or an EC key, for a transmitter
+/// that does not sign with RSA.
 #[derive(Clone)]
 pub struct TestSigningKey {
     kid: String,
     bits: usize,
+    curve: Option<TestCurve>,
+    algorithm: Algorithm,
     encoding_key: EncodingKey,
+    private_key_pem: String,
     jwk: Value,
 }
 
 impl TestSigningKey {
-    /// Generates a key pair; `TestSigningKey::generate(1024, "weak")` is one a receiver refuses.
+    /// Generates an RSA key pair; `TestSigningKey::generate(1024, "weak")` is one a receiver
+    /// refuses.
     pub fn generate(bits: usize, kid: &str) -> Self {
         let key = rsa::PrivateKey::new(&mut getrandom::SysRng, bits).expect("RSA key");
         let pem = key.to_pkcs1_pem(Default::default()).expect("PEM");
@@ -56,7 +89,49 @@ impl TestSigningKey {
         Self {
             kid: kid.to_owned(),
             bits,
+            curve: None,
+            algorithm: Algorithm::RS256,
             encoding_key: EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key"),
+            private_key_pem: pem.to_string(),
+            jwk,
+        }
+    }
+
+    /// Generates an EC key pair on the given curve, which signs with `ES256` (P-256) or `ES384`
+    /// (P-384).
+    pub fn generate_ec(curve: TestCurve, kid: &str) -> Self {
+        // the uncompressed point: 0x04, then x and y of the same length (SEC 1, section 2.3.3)
+        let (pem, point, algorithm) = match curve {
+            TestCurve::P256 => {
+                let key = p256::SecretKey::try_generate_from_rng(&mut getrandom::SysRng).expect("EC key");
+                (
+                    key.to_pkcs8_pem(Default::default()).expect("PEM"),
+                    key.public_key().to_sec1_point(false).as_bytes().to_vec(),
+                    Algorithm::ES256,
+                )
+            }
+            TestCurve::P384 => {
+                let key = p384::SecretKey::try_generate_from_rng(&mut getrandom::SysRng).expect("EC key");
+                (
+                    key.to_pkcs8_pem(Default::default()).expect("PEM"),
+                    key.public_key().to_sec1_point(false).as_bytes().to_vec(),
+                    Algorithm::ES384,
+                )
+            }
+        };
+        let coordinate = (point.len() - 1) / 2;
+        let jwk = json!({
+            "kty": "EC", "use": "sig", "kid": kid, "crv": curve.name(),
+            "x": URL_SAFE_NO_PAD.encode(&point[1..=coordinate]),
+            "y": URL_SAFE_NO_PAD.encode(&point[1 + coordinate..]),
+        });
+        Self {
+            kid: kid.to_owned(),
+            bits: coordinate * 8,
+            curve: Some(curve),
+            algorithm,
+            encoding_key: EncodingKey::from_ec_pem(pem.as_bytes()).expect("key"),
+            private_key_pem: pem.to_string(),
             jwk,
         }
     }
@@ -66,12 +141,30 @@ impl TestSigningKey {
         &self.kid
     }
 
-    /// The size of the key in bits.
+    /// The size of the key in bits: of the modulus of an RSA key, of the field of an EC key.
     pub fn key_size(&self) -> usize {
         self.bits
     }
 
-    /// The public key as a JWK (RFC 7517): `kty`, `use`, `kid`, `n` and `e`.
+    /// The curve of an EC key, `None` for an RSA key.
+    pub fn curve(&self) -> Option<TestCurve> {
+        self.curve
+    }
+
+    /// The algorithm the key signs with unless another one is asked for: `RS256` for an RSA key,
+    /// `ES256` or `ES384` by the curve of an EC key (RFC 7518, section 3.4).
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// The private key in PEM format, PKCS #1 for an RSA key and PKCS #8 for an EC key: for a
+    /// client that authenticates with `private_key_jwt`.
+    pub fn private_key_pem(&self) -> &str {
+        &self.private_key_pem
+    }
+
+    /// The public key as a JWK (RFC 7517): `kty`, `use`, `kid`, and `n` and `e` of an RSA key or
+    /// `crv`, `x` and `y` of an EC key.
     pub fn public_jwk(&self) -> Value {
         self.jwk.clone()
     }
@@ -82,9 +175,8 @@ impl TestSigningKey {
         jwk["kid"] = Value::String(kid.to_owned());
         Self {
             kid: kid.to_owned(),
-            bits: self.bits,
-            encoding_key: self.encoding_key.clone(),
             jwk,
+            ..self.clone()
         }
     }
 }
@@ -125,6 +217,25 @@ struct Inner {
     valid_access_token: Mutex<String>,
     stream_issuer: Mutex<Option<String>>,
     last_user_agent: Mutex<Option<String>>,
+    push_authorization_headers: Mutex<HashMap<String, String>>,
+    client_authentication: Mutex<ClientAuthentication>,
+    used_assertion_ids: Mutex<Vec<String>>,
+    client_authentication_failures: Mutex<Vec<String>>,
+    last_client_assertion: Mutex<Option<String>>,
+}
+
+/// How the token endpoint authenticates the client.
+#[derive(Clone)]
+enum ClientAuthentication {
+    ClientSecret,
+    PrivateKeyJwt {
+        client_keys: Vec<Value>,
+    },
+    ClientAssertion {
+        issuer: String,
+        subject: String,
+        issuer_keys: Vec<Value>,
+    },
 }
 
 /// A minimal SSF transmitter for tests, see the [crate documentation](crate). Cheap to clone;
@@ -193,6 +304,11 @@ impl TestTransmitter {
                 valid_access_token: Mutex::new(Self::ACCESS_TOKEN.to_owned()),
                 stream_issuer: Mutex::new(None),
                 last_user_agent: Mutex::new(None),
+                push_authorization_headers: Mutex::new(HashMap::new()),
+                client_authentication: Mutex::new(ClientAuthentication::ClientSecret),
+                used_assertion_ids: Mutex::new(Vec::new()),
+                client_authentication_failures: Mutex::new(Vec::new()),
+                last_client_assertion: Mutex::new(None),
             }),
         };
         transmitter.publish_jwks(&[&transmitter.inner.key]);
@@ -260,6 +376,83 @@ impl TestTransmitter {
     /// and the token endpoint issues another token.
     pub fn expire_access_tokens(&self) {
         *self.inner.valid_access_token.lock().unwrap() = format!("{}-{}", Self::ACCESS_TOKEN, uuid::Uuid::new_v4());
+    }
+
+    /// Makes the token endpoint authenticate the client with `private_key_jwt` (RFC 7523) instead
+    /// of its secret: the token request has to carry a JWT signed with one of the given keys,
+    /// with the client id as `iss` and `sub`, the token endpoint or the issuer as `aud`, an `exp`
+    /// in the future and a `jti` that was not used before.
+    pub fn require_private_key_jwt(&self, client_keys: &[&TestSigningKey]) {
+        *self.inner.client_authentication.lock().unwrap() = ClientAuthentication::PrivateKeyJwt {
+            client_keys: client_keys.iter().map(|key| key.public_jwk()).collect(),
+        };
+    }
+
+    /// Makes the token endpoint authenticate the client by a JWT the platform it runs on issued
+    /// for it (RFC 7523, section 2.2), such as the projected service account token of a
+    /// Kubernetes pod, instead of its secret: the transmitter federates with the issuer of the
+    /// platform. The token request has to carry a JWT signed with one of the given keys, with the
+    /// given `iss` and `sub`, the token endpoint or the issuer of the transmitter as `aud` and an
+    /// `exp` in the future. The same JWT is accepted again until it expires, as the platform
+    /// replaces it only then. `issuer` is the issuer of the platform, for Kubernetes the one of
+    /// the cluster; `subject` the name of the client at the platform, for Kubernetes
+    /// `system:serviceaccount:<namespace>:<name>`. See
+    /// [`sign_client_assertion`](Self::sign_client_assertion).
+    pub fn require_client_assertion(&self, issuer: &str, subject: &str, issuer_keys: &[&TestSigningKey]) {
+        *self.inner.client_authentication.lock().unwrap() = ClientAuthentication::ClientAssertion {
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+            issuer_keys: issuer_keys.iter().map(|key| key.public_jwk()).collect(),
+        };
+    }
+
+    /// Makes the token endpoint authenticate the client by its secret again, the default.
+    pub fn require_client_secret(&self) {
+        *self.inner.client_authentication.lock().unwrap() = ClientAuthentication::ClientSecret;
+    }
+
+    /// Signs a JWT as a platform does for a workload, to authenticate with where
+    /// [a client assertion is required](Self::require_client_assertion): with the token endpoint
+    /// as `aud`, a `jti` and an `iat` of its own. `issuer_key` is the key of the platform,
+    /// `issuer` its issuer, `subject` the name of the client at the platform.
+    pub fn sign_client_assertion(
+        &self,
+        issuer_key: &TestSigningKey,
+        issuer: &str,
+        subject: &str,
+        expires_at: SystemTime,
+    ) -> String {
+        let claims = json!({
+            "iss": issuer,
+            "sub": subject,
+            "aud": self.token_uri(),
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "iat": now_seconds(),
+            "exp": expires_at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        });
+        Self::sign(issuer_key, Some(Self::JWT_TYPE), claims.as_object().unwrap())
+    }
+
+    /// Why the transmitter refused clients at the token endpoint, in the order of the requests.
+    pub fn client_authentication_failures(&self) -> Vec<String> {
+        self.inner.client_authentication_failures.lock().unwrap().clone()
+    }
+
+    /// The client assertion of the most recent token request, `None` if it carried none.
+    pub fn last_client_assertion(&self) -> Option<String> {
+        self.inner.last_client_assertion.lock().unwrap().clone()
+    }
+
+    /// The `Authorization` header the receiver last asked the transmitter to send with a push on
+    /// the stream; the stream configurations the transmitter returns do not contain it. `None`
+    /// if none was set.
+    pub fn push_authorization_header(&self, stream_id: &str) -> Option<String> {
+        self.inner
+            .push_authorization_headers
+            .lock()
+            .unwrap()
+            .get(stream_id)
+            .cloned()
     }
 
     /// The number of HTTP requests received so far.
@@ -339,8 +532,11 @@ impl TestTransmitter {
         self.inner.set_queued.notify_waiters();
     }
 
-    /// Forgets streams, queued SETs and what the receiver reported.
+    /// Forgets streams, queued SETs and what the receiver reported. How the client authenticates
+    /// stays as it was set.
     pub fn reset(&self) {
+        self.inner.push_authorization_headers.lock().unwrap().clear();
+        self.inner.client_authentication_failures.lock().unwrap().clear();
         self.inner.streams.lock().unwrap().clear();
         self.inner.queued_sets.lock().unwrap().clear();
         self.inner.acknowledged_sets.lock().unwrap().clear();
@@ -371,7 +567,8 @@ impl TestTransmitter {
         self.inner.documents.lock().unwrap().remove(path);
     }
 
-    /// Publishes the public keys as the JWK Set of the transmitter.
+    /// Publishes the public keys as the JWK Set of the transmitter, keys of any type: for a
+    /// transmitter that does not sign with RSA, publish its EC key and sign with it.
     pub fn publish_jwks(&self, keys: &[&TestSigningKey]) {
         let jwks: Vec<Value> = keys.iter().map(|key| key.public_jwk()).collect();
         self.publish_document(&format!("{REALM}/jwks"), &json!({ "keys": jwks }).to_string());
@@ -425,7 +622,14 @@ impl TestTransmitter {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        delivery.remove("authorization_header");
+        // kept to itself, as transmitters do with the secret of the receiver
+        if let Some(Value::String(header)) = delivery.remove("authorization_header") {
+            self.inner
+                .push_authorization_headers
+                .lock()
+                .unwrap()
+                .insert(stream_id.clone(), header);
+        }
         if delivery.get("method").and_then(Value::as_str) == Some("urn:ietf:rfc:8936") {
             delivery.insert("endpoint_url".to_owned(), Value::String(self.poll_uri()));
         }
@@ -486,14 +690,17 @@ impl TestTransmitter {
         Self::sign(&self.inner.key, Some(Self::JWT_TYPE), claims.as_object().unwrap())
     }
 
-    /// Signs the claims with `RS256`; `typ` is the `typ` header, left out if `None`.
+    /// Signs the claims with the [algorithm of the key](TestSigningKey::algorithm): `RS256` for
+    /// an RSA key, `ES256` or `ES384` for an EC key; `typ` is the `typ` header, left out if
+    /// `None`.
     pub fn sign(key: &TestSigningKey, typ: Option<&str>, claims: &Map<String, Value>) -> String {
-        Self::sign_with(key, Algorithm::RS256, typ, claims)
+        Self::sign_with(key, key.algorithm(), typ, claims)
     }
 
-    /// Signs the claims as a JWS in compact serialization with an RSA algorithm of RFC 7518:
-    /// `RS256`, `RS384`, `RS512`, `PS256`, `PS384` or `PS512`. No minimum key size: tests need to
-    /// sign with keys the receiver has to reject.
+    /// Signs the claims as a JWS in compact serialization with an algorithm of RFC 7518 that fits
+    /// the key: `RS256`, `RS384`, `RS512`, `PS256`, `PS384` or `PS512` for an RSA key, `ES256` or
+    /// `ES384` for an EC key of that curve. No minimum key size: tests need to sign with keys the
+    /// receiver has to reject.
     pub fn sign_with(
         key: &TestSigningKey,
         algorithm: Algorithm,
@@ -602,14 +809,23 @@ impl TestTransmitter {
     }
 
     fn handle_token(&self, request: &SsfHttpRequest, form: &str) -> SsfHttpResponse {
-        let credentials =
-            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", Self::CLIENT_ID, Self::CLIENT_SECRET));
-        let basic = request.header("Authorization") == Some(format!("Basic {credentials}").as_str());
-        let authenticated = basic
-            || (form.contains(&format!("client_id={}", Self::CLIENT_ID))
-                && form.contains(&format!("client_secret={}", Self::CLIENT_SECRET)));
-        if !authenticated || !form.contains("grant_type=client_credentials") {
-            return respond(401, Some(json!({ "error": "invalid_client" }).to_string()));
+        let form: HashMap<String, String> = url::form_urlencoded::parse(form.as_bytes())
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        *self.inner.last_client_assertion.lock().unwrap() = form.get("client_assertion").cloned();
+        if let Err(failure) = self.authenticate_client(request, &form) {
+            self.inner
+                .client_authentication_failures
+                .lock()
+                .unwrap()
+                .push(failure.clone());
+            return respond(
+                401,
+                Some(json!({ "error": "invalid_client", "error_description": failure }).to_string()),
+            );
+        }
+        if form.get("grant_type").map(String::as_str) != Some("client_credentials") {
+            return respond(400, Some(json!({ "error": "unsupported_grant_type" }).to_string()));
         }
         self.inner.token_requests.fetch_add(1, Ordering::SeqCst);
         let token = self.inner.valid_access_token.lock().unwrap().clone();
@@ -617,6 +833,112 @@ impl TestTransmitter {
             200,
             Some(json!({ "access_token": token, "token_type": "Bearer", "expires_in": 300 }).to_string()),
         )
+    }
+
+    /// Authenticates the client of a token request; the error tells why the client is refused.
+    fn authenticate_client(&self, request: &SsfHttpRequest, form: &HashMap<String, String>) -> Result<(), String> {
+        let authentication = self.inner.client_authentication.lock().unwrap().clone();
+        match authentication {
+            ClientAuthentication::ClientSecret => {
+                let posted = form.get("client_id").map(String::as_str) == Some(Self::CLIENT_ID)
+                    && form.get("client_secret").map(String::as_str) == Some(Self::CLIENT_SECRET);
+                if posted || basic_credentials(request) == Some((Self::CLIENT_ID.into(), Self::CLIENT_SECRET.into())) {
+                    Ok(())
+                } else {
+                    Err("The client secret is missing or wrong".to_owned())
+                }
+            }
+            ClientAuthentication::PrivateKeyJwt { client_keys } => {
+                self.verify_client_assertion(form, Self::CLIENT_ID, Self::CLIENT_ID, &client_keys, true)
+            }
+            ClientAuthentication::ClientAssertion {
+                issuer,
+                subject,
+                issuer_keys,
+            } => self.verify_client_assertion(form, &issuer, &subject, &issuer_keys, false),
+        }
+    }
+
+    /// Verifies the assertion of a client that authenticates with a JWT (RFC 7523, section 3):
+    /// one it signed itself, `private_key_jwt` (OpenID Connect Core, section 9), or one the
+    /// platform it runs on issued for it. `issuer` and `subject` are the expected `iss` and
+    /// `sub`: the client, or the platform and the name of the client there. `once` tells whether
+    /// an assertion is taken only once, by its `jti`; the token of a platform is presented until
+    /// the platform replaces it.
+    fn verify_client_assertion(
+        &self,
+        form: &HashMap<String, String>,
+        issuer: &str,
+        subject: &str,
+        keys: &[Value],
+        once: bool,
+    ) -> Result<(), String> {
+        const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+        let assertion = match (form.get("client_assertion_type"), form.get("client_assertion")) {
+            (Some(assertion_type), Some(assertion)) if assertion_type == JWT_BEARER => assertion,
+            _ => return Err("client_assertion_type and client_assertion are required".to_owned()),
+        };
+        if form
+            .get("client_id")
+            .is_some_and(|client_id| client_id != Self::CLIENT_ID)
+        {
+            return Err("client_id is wrong".to_owned());
+        }
+        let header =
+            jsonwebtoken::decode_header(assertion).map_err(|e| format!("The client assertion cannot be read: {e}"))?;
+        // the signature only, the claims are checked below
+        let mut validation = Validation::new(header.alg);
+        validation.required_spec_claims.clear();
+        validation.validate_exp = false;
+        validation.validate_aud = false;
+        let claims = keys
+            .iter()
+            .filter(|key| match (&header.kid, key.get("kid").and_then(Value::as_str)) {
+                (Some(kid), Some(key_id)) => kid == key_id,
+                _ => true,
+            })
+            .filter_map(|key| serde_json::from_value::<Jwk>(key.clone()).ok())
+            .filter_map(|key| DecodingKey::from_jwk(&key).ok())
+            // a key of another type than the algorithm of the assertion does not verify either
+            .find_map(|key| jsonwebtoken::decode::<Map<String, Value>>(assertion, &key, &validation).ok())
+            .map(|token| token.claims)
+            .ok_or_else(|| {
+                format!(
+                    "The client assertion is not signed with a key of {}",
+                    if once { "the client" } else { issuer }
+                )
+            })?;
+        let claim = |name: &str| claims.get(name).and_then(Value::as_str);
+        if claim("iss") != Some(issuer) || claim("sub") != Some(subject) {
+            return Err(if once {
+                "iss and sub of the client assertion must be the client id".to_owned()
+            } else {
+                format!("iss and sub of the client assertion must be {issuer} and {subject}")
+            });
+        }
+        let audiences: Vec<&str> = match claims.get("aud") {
+            Some(Value::String(audience)) => vec![audience],
+            Some(Value::Array(audiences)) => audiences.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if !audiences.contains(&self.token_uri().as_str()) && !audiences.contains(&self.issuer()) {
+            return Err("aud of the client assertion must be the token endpoint or the issuer".to_owned());
+        }
+        if claims
+            .get("exp")
+            .and_then(Value::as_u64)
+            .is_none_or(|expires_at| expires_at <= now_seconds())
+        {
+            return Err("The client assertion is expired".to_owned());
+        }
+        if once {
+            let mut used = self.inner.used_assertion_ids.lock().unwrap();
+            match claim("jti") {
+                Some(jti) if !used.iter().any(|known| known == jti) => used.push(jti.to_owned()),
+                _ => return Err("The client assertion has no jti or was used before".to_owned()),
+            }
+        }
+        Ok(())
     }
 
     fn handle_streams(&self, method: &str, stream_id: Option<&str>, request: &Map<String, Value>) -> SsfHttpResponse {
@@ -741,6 +1063,22 @@ impl SsfHttpClient for TestTransmitter {
     async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
         Ok(self.handle(request).await)
     }
+}
+
+/// The client id and secret of `client_secret_basic`, decoded as an authorization server does:
+/// Base64, then each of the two form-urlencoded (RFC 6749, section 2.3.1).
+fn basic_credentials(request: &SsfHttpRequest) -> Option<(String, String)> {
+    let encoded = request.header("Authorization")?.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (client_id, client_secret) = decoded.split_once(':')?;
+    let decode = |value: &str| {
+        url::form_urlencoded::parse(value.as_bytes())
+            .next()
+            .map(|(name, _)| name.into_owned())
+            .unwrap_or_default()
+    };
+    Some((decode(client_id), decode(client_secret)))
 }
 
 fn subject(request: &Map<String, Value>) -> Map<String, Value> {

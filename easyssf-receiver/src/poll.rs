@@ -14,7 +14,9 @@ use url::Url;
 
 use crate::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
 use crate::metrics::{NoopSsfReceiverMetrics, SsfReceiverMetrics, SsfSetOutcome};
-use crate::set::{SsfErrorCode, SsfSetProcessingError, SsfSetProcessor, SsfSetVerificationError, unverified_jti};
+use crate::set::{
+    MAX_JTI_LENGTH, SsfErrorCode, SsfSetProcessingError, SsfSetProcessor, SsfSetVerificationError, unverified_jti,
+};
 use crate::transmitter::{SsfTransmitterTokenProvider, SsfTransmitterUriPolicy};
 use crate::{BoxError, Clock, system_clock};
 
@@ -169,9 +171,20 @@ pub struct SsfPollerOptions {
     /// the request waits that long plus a margin for the response. `None`, the default, is short
     /// polling.
     pub long_polling_hold: Option<Duration>,
-    /// Whether [`SsfPoller::stop`] sends the pending acknowledgements with a last request, so
+    /// Whether [`SsfPoller::stop`] sends the pending acknowledgements with last requests, so
     /// that the transmitter does not deliver the SETs again after a restart; `true` by default.
     pub flush_on_stop: bool,
+    /// How long [`SsfPoller::stop`] goes on sending pending acknowledgements, batch after batch,
+    /// and the most one of its requests waits for the response; 5 seconds by default. The request
+    /// for a new access token, if one is needed, is not bounded by it.
+    pub flush_timeout: Duration,
+    /// Whether an answer with an empty body or a JSON object without `sets` counts as a poll
+    /// response without SETs; `false` by default. A poll response is a JSON object with a `sets`
+    /// member, which is an empty JSON object if there are no SETs (RFC 8936, section 2.3), and
+    /// any other answer fails the poll. Set it for a transmitter that answers a poll without
+    /// SETs that way, against the RFC; the first such answer is logged with a warning. A `sets`
+    /// member that is not a JSON object fails the poll all the same.
+    pub allow_empty_response: bool,
     /// The maximum number of SETs fetched with one request, 100 by default.
     pub max_events: usize,
     /// The issuer of the transmitter that is polled, for the metrics and as the key of its
@@ -203,6 +216,8 @@ impl Default for SsfPollerOptions {
             endpoint_retry: Duration::from_secs(1),
             long_polling_hold: None,
             flush_on_stop: true,
+            flush_timeout: Duration::from_secs(5),
+            allow_empty_response: false,
             max_events: 100,
             transmitter: None,
             rate_limit_fallback: None,
@@ -256,13 +271,55 @@ struct Inner {
     woken: Notify,
     /// The endpoint the URI policy last accepted, so that it is checked once, not per poll.
     checked_endpoint: Mutex<Option<Url>>,
+    /// Whether the warning about an answer that is taken for an empty poll response was logged.
+    empty_response_seen: AtomicBool,
+    /// What waits for the transmitter and is not in the store, oldest first, see
+    /// [`SsfPoller::record`].
+    unstored_acks: Mutex<Vec<SsfPendingAck>>,
 }
 
 #[derive(Clone, Copy)]
 struct PollResult {
+    /// The number of SETs the transmitter returned.
     fetched: usize,
+    /// The number of them that were acknowledged or reported as invalid.
+    settled: usize,
     skipped: bool,
     endpoint_unknown: bool,
+}
+
+impl PollResult {
+    const SKIPPED: Self = Self {
+        fetched: 0,
+        settled: 0,
+        skipped: true,
+        endpoint_unknown: false,
+    };
+    const NO_ENDPOINT: Self = Self {
+        fetched: 0,
+        settled: 0,
+        skipped: true,
+        endpoint_unknown: true,
+    };
+}
+
+/// What a round of poll requests did, see [`PollResult`]; `failure` is what kept a SET from being
+/// processed that is not one of the expected reasons, the first one.
+struct PollOutcome {
+    fetched: usize,
+    settled: usize,
+    failure: Option<String>,
+}
+
+/// What happened to a polled SET.
+enum Processed {
+    /// Acknowledged or reported as invalid: the transmitter does not deliver it again.
+    Settled,
+    /// Left for a redelivery, for an expected reason: a handler failed, another instance is on
+    /// it, the keys of the transmitter are not available.
+    Left,
+    /// Left for a redelivery for a reason nobody expected, a failing store for instance.
+    Failed(String),
 }
 
 /// Fetches SETs from the poll endpoint of the transmitter (RFC 8936).
@@ -271,7 +328,14 @@ struct PollResult {
 /// transmitter. A SET that could not be handled is neither acknowledged nor reported, the
 /// transmitter delivers it again with a later poll. Acknowledgements and error reports ride on
 /// the next poll request (section 2.4) and wait in the [`SsfPollAckStore`] until that request
-/// succeeded.
+/// succeeded. A SET that fails for a reason nobody expected, a store that fails for instance,
+/// does not fail the poll: it is left unacknowledged and shown by
+/// [`last_poll_error`](Self::last_poll_error), and the SETs that came with it are processed.
+///
+/// The answer of the poll endpoint has to be a poll response: a JSON object with a `sets` member
+/// that is a JSON object (RFC 8936, section 2.3). Anything else fails the poll, see
+/// [`allow_empty_response`](SsfPollerOptions::allow_empty_response) for the transmitters that
+/// answer a poll without SETs with less.
 ///
 /// By default the poller polls at a fixed [interval](SsfPollerOptions::interval) and asks the
 /// transmitter to answer right away (`returnImmediately: true`, short polling). With
@@ -303,14 +367,21 @@ impl SsfPoller {
     /// A long poll that comes back empty faster than this was not held: the transmitter does not
     /// support long polling, and the poller waits the interval before the next request.
     const MIN_HOLD: Duration = Duration::from_secs(1);
+    /// How many acknowledgements and error reports the poller keeps itself, for SETs whose `jti`
+    /// is longer than a store keeps, see [`record`](Self::record). A transmitter that sends such
+    /// identifiers is broken or hostile, so what is kept for it is bounded.
+    const MAX_UNSTORED_ACKS: usize = 100;
+    /// The longest `jti` that is sent back to the transmitter, in characters. A SET with a longer
+    /// one is not reported.
+    const MAX_REPORTED_JTI_LENGTH: usize = 8192;
 
     /// A poller that fetches from `endpoint` (which supplies `None` as long as the endpoint is not
     /// known), authenticates with `token_provider` and processes the SETs with `processor`.
     ///
     /// # Panics
     ///
-    /// If an option is out of range: interval, max events, max ack batch, max pause and a long
-    /// polling hold must be positive.
+    /// If an option is out of range: interval, max events, max ack batch, max pause, the flush
+    /// timeout and a long polling hold must be positive.
     pub fn new(
         http: impl SsfHttpClient,
         token_provider: impl SsfTransmitterTokenProvider,
@@ -323,6 +394,7 @@ impl SsfPoller {
         assert!(options.max_ack_batch > 0, "max_ack_batch must be positive");
         assert!(!options.max_pause.is_zero(), "max_pause must be positive");
         assert!(!options.endpoint_retry.is_zero(), "endpoint_retry must be positive");
+        assert!(!options.flush_timeout.is_zero(), "flush_timeout must be positive");
         assert!(
             options.long_polling_hold.is_none_or(|h| !h.is_zero()),
             "long_polling_hold must be positive"
@@ -345,6 +417,8 @@ impl SsfPoller {
                 wake_requested: AtomicBool::new(false),
                 woken: Notify::new(),
                 checked_endpoint: Mutex::new(None),
+                empty_response_seen: AtomicBool::new(false),
+                unstored_acks: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -371,8 +445,11 @@ impl SsfPoller {
     }
 
     /// Stops polling: ends the polling task, cancelling an outstanding long poll, and sends the
-    /// pending acknowledgements with a last request unless
-    /// [`flush_on_stop`](SsfPollerOptions::flush_on_stop) says otherwise.
+    /// pending acknowledgements, in as many requests as their number takes and for the
+    /// [flush timeout](SsfPollerOptions::flush_timeout) at most, unless
+    /// [`flush_on_stop`](SsfPollerOptions::flush_on_stop) says otherwise. Neither a transmitter
+    /// that does not answer nor an acknowledgement store that fails, a database that is shutting
+    /// down for instance, keeps the poller from stopping.
     pub async fn stop(&self) {
         let task = self.inner.task.lock().unwrap().take();
         let Some(task) = task else {
@@ -413,7 +490,9 @@ impl SsfPoller {
         self.inner.state.lock().unwrap().last_successful_poll_at
     }
 
-    /// Why the last poll failed, `None` if it succeeded or none was made yet.
+    /// Why the last poll failed or, if it succeeded, why a SET it fetched could not be processed
+    /// for a reason nobody expected, a failing store for instance; `None` if neither or no poll
+    /// was made yet.
     pub fn last_poll_error(&self) -> Option<String> {
         self.inner.state.lock().unwrap().last_poll_error.clone()
     }
@@ -427,7 +506,7 @@ impl SsfPoller {
     /// The number of acknowledgements and error reports waiting for the next poll request.
     pub async fn pending_ack_count(&self) -> usize {
         match self.ack_key() {
-            Some(key) => self.inner.options.ack_store.size(&key).await.unwrap_or(0),
+            Some(key) => self.pending_acks(&key).await,
             None => 0,
         }
     }
@@ -437,7 +516,8 @@ impl SsfPoller {
     /// runs at a time: a call while another is in progress returns right away.
     ///
     /// Returns the number of SETs fetched, `0` as well if the poll endpoint is not known yet,
-    /// the transmitter asked to slow down or a poll is in progress.
+    /// the transmitter asked to slow down or a poll is in progress. A SET that could not be
+    /// processed does not make it an error, see [`last_poll_error`](Self::last_poll_error).
     pub async fn poll_now(&self) -> Result<usize, SsfPollError> {
         let Ok(_polling) = self.inner.polling.try_lock() else {
             tracing::debug!("Not polling, a poll is in progress");
@@ -474,7 +554,11 @@ impl SsfPoller {
                 }
                 Ok(result) if result.skipped => pause = self.pause_while_skipped(),
                 Ok(result) if self.is_long_polling() => {
-                    let held = result.fetched > 0 || started.elapsed() >= Self::MIN_HOLD;
+                    // a SET that was neither acknowledged nor reported, as a handler failed on
+                    // it, is returned at once by the next request: without a pause the
+                    // transmitter and the handler would be called back to back until the handler
+                    // recovers
+                    let held = result.settled > 0 || started.elapsed() >= Self::MIN_HOLD;
                     pause = if held { Duration::ZERO } else { options.interval };
                 }
                 Ok(_) => {}
@@ -509,11 +593,7 @@ impl SsfPoller {
 
     async fn poll_locked(&self) -> Result<PollResult, SsfPollError> {
         let Ok(_polling) = self.inner.polling.try_lock() else {
-            return Ok(PollResult {
-                fetched: 0,
-                skipped: true,
-                endpoint_unknown: false,
-            });
+            return Ok(PollResult::SKIPPED);
         };
         self.poll(self.is_long_polling()).await
     }
@@ -535,70 +615,88 @@ impl SsfPoller {
         let options = &self.inner.options;
         let Some(endpoint) = (self.inner.endpoint)() else {
             tracing::debug!("Not polling, the poll endpoint of the SSF stream is not known yet");
-            return Ok(PollResult {
-                fetched: 0,
-                skipped: true,
-                endpoint_unknown: true,
-            });
+            return Ok(PollResult::NO_ENDPOINT);
         };
         if let Some(until) = self.paused_until() {
             tracing::debug!(until = ?until, "Not polling, the SSF transmitter asked to wait");
-            return Ok(PollResult {
-                fetched: 0,
-                skipped: true,
-                endpoint_unknown: false,
-            });
+            return Ok(PollResult::SKIPPED);
         }
         self.inner.state.lock().unwrap().last_poll_at = Some((options.clock)());
         let key = self.ack_key_for(&endpoint);
         let result = self.poll_requests(&endpoint, &key, hold).await;
         let mut state = self.inner.state.lock().unwrap();
-        match &result {
-            Ok(_) => {
+        match result {
+            Ok(outcome) => {
                 state.last_successful_poll_at = Some((options.clock)());
-                state.last_poll_error = None;
+                // the poll itself succeeded; a SET that could not be processed for a reason
+                // nobody expected still shows, in the health for instance
+                state.last_poll_error = outcome.failure;
+                Ok(PollResult {
+                    fetched: outcome.fetched,
+                    settled: outcome.settled,
+                    skipped: false,
+                    endpoint_unknown: false,
+                })
             }
-            Err(error) => state.last_poll_error = Some(error.to_string()),
+            Err(error) => {
+                state.last_poll_error = Some(error.to_string());
+                Err(error)
+            }
         }
-        result
     }
 
-    async fn poll_requests(&self, endpoint: &Url, key: &str, hold: bool) -> Result<PollResult, SsfPollError> {
+    async fn poll_requests(&self, endpoint: &Url, key: &str, hold: bool) -> Result<PollOutcome, SsfPollError> {
         let options = &self.inner.options;
-        let mut fetched = 0;
+        let mut outcome = PollOutcome {
+            fetched: 0,
+            settled: 0,
+            failure: None,
+        };
         let mut more_available = true;
         let mut request = 0;
         while more_available && request < Self::MAX_REQUESTS_PER_POLL {
             // only the first request of a poll is held, a backlog is fetched right away
             let response = self
-                .request(endpoint, key, options.max_events, !(hold && request == 0))
+                .request(endpoint, key, options.max_events, !(hold && request == 0), None)
                 .await?;
             let sets = sets(&response);
-            for (jti, set) in &sets {
-                self.process(key, jti, set).await;
-            }
-            fetched += sets.len();
-            more_available = response.get("moreAvailable") == Some(&Value::Bool(true)) && !sets.is_empty();
+            let settled = self.process_all(key, &sets, &mut outcome).await;
+            // more is asked for only after a response of which a SET was settled: the
+            // transmitter returns the ones that were not with the next request, and would do so
+            // request after request
+            more_available = response.get("moreAvailable") == Some(&Value::Bool(true)) && settled > 0;
             request += 1;
         }
-        if !hold && options.ack_store.size(key).await.unwrap_or(0) > 0 {
+        if !hold && self.pending_acks(key).await > 0 {
             // acknowledge right away instead of with the next poll; a long poll sends its next
             // request at once anyway
-            let response = self.request(endpoint, key, 0, true).await?;
+            let response = self.request(endpoint, key, 0, true, None).await?;
             let sets = sets(&response);
-            for (jti, set) in &sets {
-                self.process(key, jti, set).await;
-            }
-            fetched += sets.len();
+            self.process_all(key, &sets, &mut outcome).await;
         }
-        Ok(PollResult {
-            fetched,
-            skipped: false,
-            endpoint_unknown: false,
-        })
+        Ok(outcome)
     }
 
-    async fn process(&self, key: &str, jti: &str, encoded_set: &Value) {
+    /// Processes the SETs of a response and returns how many of them were settled: acknowledged
+    /// or reported as invalid, so that the transmitter does not deliver them again.
+    async fn process_all(&self, key: &str, sets: &[(String, Value)], outcome: &mut PollOutcome) -> usize {
+        let mut settled = 0;
+        for (jti, set) in sets {
+            match self.process(key, jti, set).await {
+                Processed::Settled => settled += 1,
+                Processed::Left => {}
+                Processed::Failed(failure) => {
+                    // not acknowledged, and the SETs that came with it are processed all the same
+                    outcome.failure.get_or_insert(failure);
+                }
+            }
+        }
+        outcome.fetched += sets.len();
+        outcome.settled += settled;
+        settled
+    }
+
+    async fn process(&self, key: &str, jti: &str, encoded_set: &Value) -> Processed {
         let encoded_set = match encoded_set {
             Value::String(set) => set.clone(),
             other => other.to_string(),
@@ -610,8 +708,12 @@ impl SsfPoller {
         if let Some(set_jti) = unverified_jti(&encoded_set)
             && set_jti != jti
         {
-            let description = format!("The SET has the jti '{set_jti}' but is listed under '{jti}'");
-            tracing::warn!(jti, description, "Rejecting polled SET");
+            let description = format!(
+                "The SET has the jti '{}' but is listed under '{}'",
+                abbreviate(&set_jti),
+                abbreviate(jti)
+            );
+            tracing::warn!(jti = %abbreviate(jti), description, "Rejecting polled SET");
             let options = &self.inner.options;
             options.metrics.set_received(
                 options.transmitter.as_deref(),
@@ -619,11 +721,7 @@ impl SsfPoller {
                 SsfSetOutcome::Invalid,
             );
             let ack = SsfPendingAck::error(jti, SsfErrorCode::InvalidRequest.as_str(), Some(&description));
-            if let Err(error) = options.ack_store.record(key, ack).await {
-                tracing::warn!(jti, %error, "Could not record the error report of the polled SET");
-            }
-            self.report_pending(key).await;
-            return;
+            return self.record(key, jti, ack).await;
         }
         let ack = match self
             .inner
@@ -631,36 +729,102 @@ impl SsfPoller {
             .process(&encoded_set, SsfDeliveryMethod::Poll)
             .await
         {
-            Ok(_) => Some(SsfPendingAck::ack(jti)),
+            Ok(_) => SsfPendingAck::ack(jti),
             Err(SsfSetProcessingError::Verification(SsfSetVerificationError::Rejected { code, description })) => {
-                tracing::warn!(jti, code = code.as_str(), description, "Rejecting polled SET");
-                Some(SsfPendingAck::error(jti, code.as_str(), Some(&description)))
+                tracing::warn!(jti = %abbreviate(jti), code = code.as_str(), description, "Rejecting polled SET");
+                SsfPendingAck::error(jti, code.as_str(), Some(&description))
             }
             Err(SsfSetProcessingError::InProgress) => {
                 // another instance is on it, the transmitter delivers the SET again
-                tracing::debug!(jti, "Not acknowledging polled SET, another instance is handling it");
-                None
+                tracing::debug!(jti = %abbreviate(jti), "Not acknowledging polled SET, another instance is handling it");
+                return Processed::Left;
+            }
+            Err(SsfSetProcessingError::Store(error)) => {
+                // not acknowledged, the transmitter delivers the SET again
+                tracing::warn!(jti = %abbreviate(jti), %error, "Could not process polled SET, the dedup store failed");
+                return Processed::Failed(format!(
+                    "Could not process SET {}: the dedup store failed: {error}",
+                    abbreviate(jti)
+                ));
             }
             Err(error) => {
                 // not acknowledged, the transmitter delivers the SET again
-                tracing::warn!(jti, %error, "Could not process polled SET");
-                None
+                tracing::warn!(jti = %abbreviate(jti), %error, "Could not process polled SET");
+                return Processed::Left;
             }
         };
-        if let Some(ack) = ack {
+        self.record(key, jti, ack).await
+    }
+
+    /// Keeps the acknowledgement or error report for the next request. A store that fails leaves
+    /// the SET unsettled: the transmitter delivers it again.
+    ///
+    /// One whose `jti` is longer than [`MAX_JTI_LENGTH`] is not given to the store: the database
+    /// store keeps the `jti` in a column of that length and fails on it, and a SET that is neither
+    /// acknowledged nor reported is delivered again for good. The poller keeps it itself until a
+    /// request carried it. A restart loses it: the transmitter delivers the SET once more, and it
+    /// is reported then. As a rule these are error reports, the verifier rejects such a SET; the
+    /// key of a SET in the response, under which a SET with another `jti` is reported, is
+    /// whatever the transmitter sent. A `jti` longer than
+    /// [`MAX_REPORTED_JTI_LENGTH`](Self::MAX_REPORTED_JTI_LENGTH), or one more than
+    /// [`MAX_UNSTORED_ACKS`](Self::MAX_UNSTORED_ACKS) waiting, is not kept: the SET is not
+    /// settled then, as the transmitter is not told and delivers it again.
+    async fn record(&self, key: &str, jti: &str, ack: SsfPendingAck) -> Processed {
+        let length = jti.chars().count();
+        if length <= MAX_JTI_LENGTH {
             if let Err(error) = self.inner.options.ack_store.record(key, ack).await {
                 tracing::warn!(jti, %error, "Could not record the acknowledgement of the polled SET");
+                return Processed::Failed(format!(
+                    "Could not process SET {jti}: the acknowledgement store failed: {error}"
+                ));
             }
             self.report_pending(key).await;
+            return Processed::Settled;
         }
+        {
+            let mut unstored = self.inner.unstored_acks.lock().unwrap();
+            let known = unstored.iter().position(|kept| kept.jti == jti);
+            if length > Self::MAX_REPORTED_JTI_LENGTH {
+                tracing::warn!(
+                    jti = %abbreviate(jti),
+                    "Not reporting polled SET to the transmitter, which will deliver it again: its jti has more \
+                     than {} characters",
+                    Self::MAX_REPORTED_JTI_LENGTH
+                );
+                return Processed::Left;
+            }
+            match known {
+                Some(index) => unstored[index] = ack,
+                None if unstored.len() >= Self::MAX_UNSTORED_ACKS => {
+                    tracing::warn!(
+                        jti = %abbreviate(jti),
+                        "Not reporting polled SET to the transmitter, which will deliver it again: {} SETs with \
+                         a jti of more than {MAX_JTI_LENGTH} characters wait to be reported",
+                        Self::MAX_UNSTORED_ACKS
+                    );
+                    return Processed::Left;
+                }
+                None => unstored.push(ack),
+            }
+        }
+        self.report_pending(key).await;
+        Processed::Settled
+    }
+
+    /// The number of acknowledgements and error reports waiting for the transmitter: in the
+    /// store, none if the store fails, and the ones the poller keeps itself.
+    async fn pending_acks(&self, key: &str) -> usize {
+        let stored = self.inner.options.ack_store.size(key).await.unwrap_or(0);
+        stored + self.inner.unstored_acks.lock().unwrap().len()
     }
 
     async fn report_pending(&self, key: &str) {
         let options = &self.inner.options;
         if let Ok(size) = options.ack_store.size(key).await {
+            let unstored = self.inner.unstored_acks.lock().unwrap().len();
             options
                 .metrics
-                .pending_acks_changed(options.transmitter.as_deref(), size);
+                .pending_acks_changed(options.transmitter.as_deref(), size + unstored);
         }
     }
 
@@ -691,17 +855,27 @@ impl SsfPoller {
         key: &str,
         max_events: usize,
         return_immediately: bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Map<String, Value>, SsfPollError> {
         self.check_endpoint(endpoint)?;
         let options = &self.inner.options;
-        let pending = options
-            .ack_store
-            .pending(key, options.max_ack_batch)
-            .await
-            .map_err(|e| SsfPollError::new(format!("Could not read the pending acknowledgements: {e}"), Some(e)))?;
+        // what the poller keeps itself first, as a restart loses it; both count for the batch
+        let unstored: Vec<SsfPendingAck> = {
+            let unstored = self.inner.unstored_acks.lock().unwrap();
+            unstored.iter().take(options.max_ack_batch).cloned().collect()
+        };
+        let pending = if unstored.len() < options.max_ack_batch {
+            options
+                .ack_store
+                .pending(key, options.max_ack_batch - unstored.len())
+                .await
+                .map_err(|e| SsfPollError::new(format!("Could not read the pending acknowledgements: {e}"), Some(e)))?
+        } else {
+            Vec::new()
+        };
         let mut acks = Vec::new();
         let mut errors = Map::new();
-        for ack in &pending {
+        for ack in unstored.iter().chain(&pending) {
             match &ack.error_code {
                 Some(code) => {
                     let mut error = Map::new();
@@ -726,24 +900,13 @@ impl SsfPoller {
         let started = tokio::time::Instant::now();
         let transmitter = options.transmitter.as_deref();
         let failed = |e: BoxError| SsfPollError::new(format!("Poll request to {endpoint} failed: {e}"), Some(e));
-        let mut response = match self.send(endpoint, &body, return_immediately).await {
+        let response = match self.exchange(endpoint, &body, return_immediately, deadline).await {
             Ok(response) => response,
             Err(e) => {
                 options.metrics.poll_completed(transmitter, started.elapsed(), false);
                 return Err(failed(e));
             }
         };
-        if response.status == 401 {
-            // the access token expired or was revoked: try once more with a new one
-            self.inner.token_provider.invalidate().await;
-            response = match self.send(endpoint, &body, return_immediately).await {
-                Ok(response) => response,
-                Err(e) => {
-                    options.metrics.poll_completed(transmitter, started.elapsed(), false);
-                    return Err(failed(e));
-                }
-            };
-        }
         if !response.is_successful() {
             options.metrics.poll_completed(transmitter, started.elapsed(), false);
             self.pause_if_asked(&response);
@@ -752,30 +915,106 @@ impl SsfPoller {
                 None,
             ));
         }
-        let parsed: Map<String, Value> = if response.body.trim().is_empty() {
-            Map::new()
-        } else {
-            match serde_json::from_str::<Value>(&response.body) {
-                Ok(Value::Object(parsed)) => parsed,
-                Ok(_) => Map::new(),
-                Err(e) => {
-                    options.metrics.poll_completed(transmitter, started.elapsed(), false);
-                    return Err(SsfPollError::new(
-                        format!("Poll request to {endpoint} failed: the response is not JSON"),
-                        Some(e.into()),
-                    ));
-                }
+        let parsed = match self.poll_response(&response.body) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                options.metrics.poll_completed(transmitter, started.elapsed(), false);
+                return Err(SsfPollError::new(
+                    format!("Poll request to {endpoint} failed: {reason}"),
+                    None,
+                ));
             }
         };
+        // only a poll response tells that the transmitter took the acknowledgements: after any
+        // other answer they stay pending and are sent again, which does no harm
+        if !unstored.is_empty() {
+            // forgets what the request carried, unless it was recorded anew meanwhile
+            self.inner
+                .unstored_acks
+                .lock()
+                .unwrap()
+                .retain(|kept| !unstored.contains(kept));
+        }
         if !pending.is_empty() {
             let jtis: Vec<String> = pending.iter().map(|ack| ack.jti.clone()).collect();
             if let Err(error) = options.ack_store.remove(key, &jtis).await {
                 tracing::warn!(%error, "Could not remove the delivered acknowledgements");
             }
+        }
+        if !unstored.is_empty() || !pending.is_empty() {
             self.report_pending(key).await;
         }
         options.metrics.poll_completed(transmitter, started.elapsed(), true);
         Ok(parsed)
+    }
+
+    /// RFC 8936, section 2.3: the response to a poll request is a JSON document with the member
+    /// `sets`, a JSON object that is empty if there are no SETs. Anything else is not the answer
+    /// of a poll endpoint: taken for "no SETs" it would let a transmitter that does not deliver
+    /// look like one that has nothing to deliver. An empty body and a JSON object without `sets`
+    /// are taken for that only where the receiver
+    /// [was told to](SsfPollerOptions::allow_empty_response).
+    fn poll_response(&self, body: &str) -> Result<Map<String, Value>, &'static str> {
+        let empty = body.trim().is_empty();
+        let response = if empty {
+            Map::new()
+        } else {
+            match serde_json::from_str::<Value>(body) {
+                Ok(Value::Object(response)) => response,
+                _ => return Err("the response is not a JSON object (RFC 8936, section 2.3)"),
+            }
+        };
+        match response.get("sets") {
+            Some(Value::Object(_)) => Ok(response),
+            Some(_) => Err("the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)"),
+            None if !self.inner.options.allow_empty_response => Err(if empty {
+                "the response has no body (RFC 8936, section 2.3)"
+            } else {
+                "the response has no 'sets' member (RFC 8936, section 2.3)"
+            }),
+            None => {
+                if !self.inner.empty_response_seen.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        answer = if empty {
+                            "without a body"
+                        } else {
+                            "without a 'sets' member"
+                        },
+                        "The poll endpoint answered with less than a poll response, which is taken for a response \
+                         without SETs as configured. RFC 8936, section 2.3 requires an empty 'sets' object; this is \
+                         logged once"
+                    );
+                }
+                Ok(response)
+            }
+        }
+    }
+
+    /// Sends the request, and once more if the transmitter refused the access token and the
+    /// provider has another one.
+    async fn exchange(
+        &self,
+        endpoint: &Url,
+        body: &Map<String, Value>,
+        return_immediately: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<SsfHttpResponse, BoxError> {
+        let token = self.inner.token_provider.access_token().await?;
+        let response = self
+            .send(endpoint, body, return_immediately, token.as_deref(), deadline)
+            .await?;
+        if response.status != 401 {
+            return Ok(response);
+        }
+        // the access token expired or was revoked: try once more with a new one. A provider that
+        // has no other token, a configured one for example, is not asked the same question twice
+        self.inner.token_provider.invalidate().await;
+        let new_token = self.inner.token_provider.access_token().await?;
+        if new_token == token {
+            return Ok(response);
+        }
+        self.send(endpoint, body, return_immediately, new_token.as_deref(), deadline)
+            .await
     }
 
     async fn send(
@@ -783,35 +1022,71 @@ impl SsfPoller {
         endpoint: &Url,
         body: &Map<String, Value>,
         return_immediately: bool,
+        access_token: Option<&str>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<SsfHttpResponse, BoxError> {
-        let token = self.inner.token_provider.access_token().await?;
         let mut request = SsfHttpRequest::of("POST", endpoint.clone())
             .with_header("Accept", "application/json")
-            .with_bearer_token(token.as_deref())
+            .with_bearer_token(access_token)
             .with_json_body(Value::Object(body.clone()).to_string());
-        if let (false, Some(hold)) = (return_immediately, self.inner.options.long_polling_hold) {
-            request = request.with_timeout(hold + Self::LONG_POLL_MARGIN);
+        let Some(deadline) = deadline else {
+            if let (false, Some(hold)) = (return_immediately, self.inner.options.long_polling_hold) {
+                request = request.with_timeout(hold + Self::LONG_POLL_MARGIN);
+            }
+            return self.inner.http.execute(request).await;
+        };
+        // the time the flush on stop has left, so that a transmitter that does not answer holds
+        // the shutdown up no longer than that; an HTTP client that does not take a timeout per
+        // request is cut off all the same
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("no time left for the request".into());
         }
-        self.inner.http.execute(request).await
+        match tokio::time::timeout(remaining, self.inner.http.execute(request.with_timeout(remaining))).await {
+            Ok(response) => response,
+            Err(_) => Err("the transmitter did not answer in the time left for the request".into()),
+        }
     }
 
-    /// Sends the pending acknowledgements with a request that asks for no SETs, best effort.
+    /// Sends the pending acknowledgements with requests that ask for no SETs, best effort: a
+    /// request carries [a batch](SsfPollerOptions::max_ack_batch), so there are as many as it
+    /// takes, until one fails, one leaves as many pending as there were or the
+    /// [flush timeout](SsfPollerOptions::flush_timeout) is over, which is also the most a request
+    /// waits for its response. What is left is sent with the next poll, by a store that outlives
+    /// the process, or delivered again by the transmitter.
     async fn flush_acks(&self) {
         let Some(endpoint) = (self.inner.endpoint)() else {
             return;
         };
         let key = self.ack_key_for(&endpoint);
-        if self.inner.options.ack_store.size(&key).await.unwrap_or(0) == 0 {
+        let options = &self.inner.options;
+        // a store that fails, a database that is shutting down for instance, has nothing to send
+        let mut pending = self.pending_acks(&key).await;
+        if pending == 0 {
             return;
         }
         let Ok(_polling) = self.inner.polling.try_lock() else {
             return;
         };
-        match self.request(&endpoint, &key, 0, true).await {
-            Ok(_) => tracing::debug!("Acknowledged the pending SETs before stopping"),
-            Err(error) => {
-                tracing::debug!(%error, "Could not acknowledge the pending SETs before stopping, they are sent with the next poll")
+        let deadline = tokio::time::Instant::now() + options.flush_timeout;
+        while pending > 0 && tokio::time::Instant::now() < deadline {
+            if let Err(error) = self.request(&endpoint, &key, 0, true, Some(deadline)).await {
+                tracing::debug!(%error, "Could not acknowledge the pending SETs before stopping, they are sent with the next poll");
+                return;
             }
+            let left = self.pending_acks(&key).await;
+            if left >= pending {
+                break;
+            }
+            pending = left;
+        }
+        if pending > 0 {
+            tracing::debug!(
+                pending,
+                "Stopping with pending acknowledgements, they are sent with the next poll"
+            );
+        } else {
+            tracing::debug!("Acknowledged the pending SETs before stopping");
         }
     }
 
@@ -848,6 +1123,16 @@ impl SsfPoller {
             self.inner.state.lock().unwrap().paused_until = Some((options.clock)() + pause);
         }
     }
+}
+
+/// A `jti` for a log message or an error description: the transmitter decides how long it is.
+fn abbreviate(jti: &str) -> std::borrow::Cow<'_, str> {
+    let length = jti.chars().count();
+    if length <= MAX_JTI_LENGTH {
+        return jti.into();
+    }
+    let start: String = jti.chars().take(64).collect();
+    format!("{start}... ({length} characters)").into()
 }
 
 fn sets(response: &Map<String, Value>) -> Vec<(String, Value)> {

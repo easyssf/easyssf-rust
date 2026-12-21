@@ -31,6 +31,7 @@ actix-session = ["dep:actix-session", "dep:serde"]
 easyssf-test.workspace = true
 serde_json.workspace = true
 toml = "1.1"
+async-trait.workspace = true
 actix-session = { workspace = true, features = ["cookie-session"] }
 actix-web = { workspace = true, features = ["macros", "cookies"] }
 

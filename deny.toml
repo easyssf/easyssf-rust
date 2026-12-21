@@ -4,13 +4,12 @@
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "OpenSSL", "CDLA-Permissive-2.0"]
 
 [advisories]
-# RUSTSEC-2023-0071 (rsa before 0.10, Marvin attack) and RUSTSEC-2026-0387 (crypto-bigint 0.5,
-# timing variability) no longer concern the easyssf crates: jsonwebtoken 12 builds on rsa 0.10 and
-# p256 0.14, which carry the fixes. Both remain in the workspace through openidconnect 4 of
-# example-oidc-client, which is not published and still depends on rsa 0.9 and p256 0.13. The
+# RUSTSEC-2023-0071 (rsa before 0.10, Marvin attack) no longer concerns the easyssf crates:
+# jsonwebtoken 12 builds on rsa 0.10, which carries the fix. It remains in the workspace through
+# openidconnect 4 of example-oidc-client, which is not published and still depends on rsa 0.9. The
 # example only verifies ID tokens, on public keys, signatures and digests that are not secret, so
-# neither the private-key operations of the one nor the timing variability of the other is reached.
-# Drop the ignores once openidconnect moves to rsa 0.10 and p256 0.14.
+# the private-key operations the advisory is about are not reached. Drop the ignore once
+# openidconnect moves to rsa 0.10.
 #
 # RUSTSEC-2026-0459 (bundled SQLite before 3.54.0, uninitialised page cache with a crafted -wal
 # file) reaches easyssf-receiver-sqlx through sqlx-sqlite 0.9.0, which caps libsqlite3-sys below
@@ -37,7 +36,6 @@ allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.
 # process. Drop the ignore once actix-web moves to cookie 0.18.3 or later.
 ignore = [
     "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0459",
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",

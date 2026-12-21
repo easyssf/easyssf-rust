@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime};
 
 use common::Recorder;
 use easyssf_receiver::SsfReceiver;
-use easyssf_receiver::config::{SsfDeliveryMethodConfig, SsfReceiverConfig, SsfStreamManagement};
+use easyssf_receiver::config::{
+    SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfPushEndpoints, SsfReceiverConfig, SsfStreamManagement,
+};
 use easyssf_receiver::event::for_event;
-use easyssf_receiver::receiver::SsfHealthStatus;
+use easyssf_receiver::receiver::{SsfHealthStatus, SsfPushEndpoint};
 use easyssf_receiver::revocation::{SsfTokenClaims, SsfTokenRevocationStore};
 use easyssf_test::subjects::{complex, iss_sub, opaque};
 use easyssf_test::{MetadataLocation, TestTransmitter, eventually};
@@ -492,4 +494,542 @@ async fn disabled_receiver_starts_nothing() {
         .unwrap_err();
     // a disabled receiver has no transmitters, which the assembly refuses
     assert!(error.to_string().contains("transmitters"), "{error}");
+}
+
+/// Routes requests to the transmitter whose host they name.
+struct TwoTransmitters(TestTransmitter, TestTransmitter);
+
+#[async_trait::async_trait]
+impl easyssf_receiver::http::SsfHttpClient for TwoTransmitters {
+    async fn execute(
+        &self,
+        request: easyssf_receiver::http::SsfHttpRequest,
+    ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+        if request.url.host_str() == Some("first.example") {
+            self.0.execute(request).await
+        } else {
+            self.1.execute(request).await
+        }
+    }
+}
+
+/// A receiver of two transmitters that push, `default` with `Bearer first` and `second` with
+/// `Bearer second`, and one that is polled, with the given `push.endpoints`.
+fn two_transmitters(endpoints: &str) -> (TestTransmitter, TestTransmitter, SsfReceiverConfig) {
+    let first = TestTransmitter::with_metadata(MetadataLocation::Ssf, Some("first.example"));
+    let second = TestTransmitter::with_metadata(MetadataLocation::Ssf, Some("second.example"));
+    let config = toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        expected-audience = "{aud}"
+        [push]
+        expected-auth-header = "Bearer first"
+        endpoints = "{endpoints}"
+        [transmitters.second]
+        transmitter-issuer = "{}"
+        expected-audience = "{aud}"
+        [transmitters.second.push]
+        expected-auth-header = "Bearer second"
+        [transmitters.polled]
+        transmitter-issuer = "https://polled.example"
+        expected-audience = "{aud}"
+        delivery-method = "poll"
+        [transmitters.polled.poll]
+        endpoint-url = "https://polled.example/poll"
+        auto-startup = false
+        "#,
+        first.issuer(),
+        second.issuer(),
+        aud = TestTransmitter::AUDIENCE
+    ))
+    .unwrap();
+    (first, second, config)
+}
+
+// ---- easyssf 0.9.0
+
+#[test]
+fn config_parses_the_settings_of_0_9_0() {
+    let config: SsfReceiverConfig = toml::from_str(
+        r#"
+        transmitter-issuer = "https://ssf.example"
+        expected-audience = "https://app.example"
+        subject-issuers = ["https://idp.example"]
+        [push]
+        endpoints = "per-transmitter"
+        [poll]
+        allow-empty-response = true
+        [oauth2]
+        token-uri = "https://idp.example/token"
+        client-id = "receiver"
+        client-authentication-method = "private-key-jwt"
+        [oauth2.private-key-jwt]
+        private-key = "/etc/easyssf/client-key.pem"
+        key-id = "key-1"
+        algorithm = "PS256"
+        audience = "https://idp.example"
+        [oauth2.client-assertion]
+        file = "/var/run/secrets/tokens/ssf"
+        [transmitters.okta]
+        transmitter-issuer = "https://okta.example"
+        expected-audience = "https://app.example"
+        subject-issuers = ["https://tokens.example", "https://more.example"]
+        [transmitters.okta.oauth2]
+        client-authentication-method = "tls-client-auth"
+        [transmitters.k8s.oauth2]
+        client-authentication-method = "client-assertion"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.transmitter.subject_issuers, ["https://idp.example"]);
+    assert_eq!(config.transmitter.push.endpoints, SsfPushEndpoints::PerTransmitter);
+    assert!(config.transmitter.poll.allow_empty_response);
+    let oauth2 = &config.transmitter.oauth2;
+    assert_eq!(
+        oauth2.client_authentication_method,
+        SsfClientAuthenticationMethod::PrivateKeyJwt
+    );
+    assert_eq!(
+        oauth2.private_key_jwt.private_key.as_deref(),
+        Some("/etc/easyssf/client-key.pem")
+    );
+    assert_eq!(oauth2.private_key_jwt.key_id.as_deref(), Some("key-1"));
+    assert_eq!(oauth2.private_key_jwt.algorithm.as_deref(), Some("PS256"));
+    assert_eq!(oauth2.private_key_jwt.audience.as_deref(), Some("https://idp.example"));
+    assert_eq!(
+        oauth2.client_assertion.file.as_deref(),
+        Some(std::path::Path::new("/var/run/secrets/tokens/ssf"))
+    );
+    // the key may be configured as its PEM: it does not show in the debug output
+    assert!(!format!("{config:?}").contains("client-key.pem"));
+    let okta = &config.transmitters["okta"];
+    assert_eq!(okta.subject_issuers.len(), 2);
+    assert_eq!(
+        okta.oauth2.client_authentication_method,
+        SsfClientAuthenticationMethod::TlsClientAuth
+    );
+    assert_eq!(
+        config.transmitters["k8s"].oauth2.client_authentication_method,
+        SsfClientAuthenticationMethod::ClientAssertion
+    );
+    // the defaults
+    let defaults = SsfReceiverConfig::default();
+    assert!(defaults.transmitter.subject_issuers.is_empty());
+    assert_eq!(defaults.transmitter.push.endpoints, SsfPushEndpoints::Shared);
+    assert!(!defaults.transmitter.poll.allow_empty_response);
+    assert_eq!(
+        defaults.transmitter.set_validation.effective_accepted_algorithms(),
+        ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES384"]
+    );
+}
+
+/// The credentials of the client go to the token endpoint.
+#[test]
+fn token_endpoint_without_tls_is_refused_unless_insecure_http_is_allowed() {
+    let config = |token_uri: &str, insecure: bool| -> SsfReceiverConfig {
+        toml::from_str(&format!(
+            r#"
+            transmitter-issuer = "https://idp.example"
+            expected-audience = "a"
+            allow-insecure-http = {insecure}
+            [oauth2]
+            token-uri = "{token_uri}"
+            client-id = "receiver"
+            client-secret = "secret"
+            "#
+        ))
+        .unwrap()
+    };
+    let error = config("http://idp.example/token", false).validate().unwrap_err();
+    assert!(
+        error
+            .failures()
+            .iter()
+            .any(|f| f.contains("oauth2.token-uri") && f.contains("must use https")),
+        "{error}"
+    );
+    config("https://idp.example/token", false).validate().unwrap();
+    config("http://localhost:8080/token", false).validate().unwrap();
+    config("http://idp.example/token", true).validate().unwrap();
+}
+
+#[test]
+fn client_authentication_methods_need_what_they_authenticate_with() {
+    let failures = |oauth2: &str| -> Vec<String> {
+        let config: SsfReceiverConfig = toml::from_str(&format!(
+            r#"
+            transmitter-issuer = "https://idp.example"
+            expected-audience = "a"
+            [oauth2]
+            token-uri = "https://idp.example/token"
+            {oauth2}
+            "#
+        ))
+        .unwrap();
+        match config.validate() {
+            Ok(()) => Vec::new(),
+            Err(error) => error.failures().to_vec(),
+        }
+    };
+    // a secret method needs the secret
+    assert!(failures(r#"client-id = "receiver""#)[0].contains("oauth2.client-secret"));
+    let post = failures("client-id = \"receiver\"\nclient-authentication-method = \"post\"");
+    assert!(post[0].contains("oauth2.client-secret"), "{post:?}");
+    // the certificate needs none
+    assert!(failures("client-id = \"receiver\"\nclient-authentication-method = \"tls-client-auth\"").is_empty());
+    assert!(failures(r#"client-authentication-method = "tls-client-auth""#)[0].contains("oauth2.client-id"));
+    // private_key_jwt needs the key
+    let without_key = failures("client-id = \"receiver\"\nclient-authentication-method = \"private-key-jwt\"");
+    assert!(
+        without_key[0].contains("oauth2.private-key-jwt.private-key"),
+        "{without_key:?}"
+    );
+    let with_algorithm = failures(
+        "client-id = \"receiver\"\nclient-authentication-method = \"private-key-jwt\"\n[oauth2.private-key-jwt]\nprivate-key = \"key.pem\"\nalgorithm = \"HS256\"",
+    );
+    assert!(
+        with_algorithm[0].contains("oauth2.private-key-jwt.algorithm"),
+        "{with_algorithm:?}"
+    );
+    // an assertion needs neither id nor secret; its source is checked when the receiver is built
+    assert!(failures(r#"client-authentication-method = "client-assertion""#).is_empty());
+}
+
+fn polling_config(transmitter: &TestTransmitter, oauth2: &str) -> SsfReceiverConfig {
+    toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        delivery-method = "poll"
+        [stream]
+        management = "receiver"
+        events-requested = ["CaepSessionRevoked"]
+        [poll]
+        auto-startup = false
+        [oauth2]
+        token-uri = "{}"
+        {oauth2}
+        "#,
+        transmitter.issuer(),
+        transmitter.token_uri()
+    ))
+    .unwrap()
+}
+
+async fn registers_its_stream_and_polls(transmitter: &TestTransmitter, receiver: &SsfReceiver) {
+    receiver.start();
+    let registered = receiver.transmitters().primary().unwrap().clone();
+    eventually(Duration::from_secs(2), "the stream", || {
+        registered.receiver_stream().stream_id().is_some()
+    })
+    .await;
+    let stream_id = registered.receiver_stream().stream_id().unwrap();
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert(
+        "aud".to_owned(),
+        json!(format!("{}/{stream_id}", TestTransmitter::CLIENT_ID)),
+    );
+    transmitter.queue_set(&transmitter.sign_set(&claims));
+    assert_eq!(registered.poller().unwrap().poll_now().await.unwrap(), 1);
+    assert_eq!(transmitter.acknowledged_sets().len(), 1);
+    assert_eq!(transmitter.client_authentication_failures(), Vec::<String>::new());
+    receiver.shutdown().await;
+}
+
+/// A TOML multi-line literal string with the PEM of the key.
+fn pem_literal(key: &easyssf_test::TestSigningKey) -> String {
+    let quotes = "'".repeat(3);
+    format!("{quotes}\n{}{quotes}", key.private_key_pem())
+}
+
+#[tokio::test]
+async fn receiver_authenticates_with_private_key_jwt_from_its_configuration() {
+    let transmitter = TestTransmitter::new();
+    let key = easyssf_test::TestSigningKey::generate_ec(easyssf_test::TestCurve::P384, "client-key");
+    transmitter.require_private_key_jwt(&[&key]);
+    // the key as its PEM
+    let config = polling_config(
+        &transmitter,
+        &format!(
+            "client-id = \"{}\"\nclient-authentication-method = \"private-key-jwt\"\n[oauth2.private-key-jwt]\nkey-id = \"client-key\"\nprivate-key = {}",
+            TestTransmitter::CLIENT_ID,
+            pem_literal(&key)
+        ),
+    );
+    let receiver = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, &receiver).await;
+    let assertion = transmitter.last_client_assertion().expect("an assertion");
+    assert_eq!(TestTransmitter::claims_of(&assertion)["aud"], transmitter.token_uri());
+
+    // the key as a file, with the audience and the algorithm set
+    let rsa = easyssf_test::TestSigningKey::generate(2048, "rsa-key");
+    transmitter.reset();
+    transmitter.require_private_key_jwt(&[&rsa]);
+    let directory = std::env::temp_dir().join(format!("easyssf-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("client-key.pem");
+    std::fs::write(&file, rsa.private_key_pem()).unwrap();
+    let config = polling_config(
+        &transmitter,
+        &format!(
+            "client-id = \"{}\"\nclient-authentication-method = \"private-key-jwt\"\n[oauth2.private-key-jwt]\nprivate-key = '{}'\nalgorithm = \"PS384\"\naudience = \"{}\"",
+            TestTransmitter::CLIENT_ID,
+            file.display(),
+            transmitter.issuer()
+        ),
+    );
+    let receiver = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, &receiver).await;
+    let assertion = transmitter.last_client_assertion().expect("an assertion");
+    assert_eq!(TestTransmitter::claims_of(&assertion)["aud"], transmitter.issuer());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn private_key_that_cannot_be_used_fails_the_build() {
+    let transmitter = TestTransmitter::new();
+    let build = |private_key_jwt: &str| {
+        let config = polling_config(
+            &transmitter,
+            &format!(
+                "client-id = \"receiver\"\nclient-authentication-method = \"private-key-jwt\"\n[oauth2.private-key-jwt]\n{private_key_jwt}"
+            ),
+        );
+        SsfReceiver::builder(config)
+            .http_client(transmitter.clone())
+            .build()
+            .unwrap_err()
+            .to_string()
+    };
+    let error = build("private-key = '/does/not/exist.pem'");
+    assert!(
+        error.contains("oauth2.private-key-jwt.private-key") && error.contains("/does/not/exist.pem"),
+        "{error}"
+    );
+    let error = build("private-key = \"-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----\"");
+    assert!(error.contains("oauth2.private-key-jwt.private-key"), "{error}");
+    // the key does not show in the message
+    assert!(!error.contains("AAAA"), "{error}");
+    let ec = easyssf_test::TestSigningKey::generate_ec(easyssf_test::TestCurve::P384, "k");
+    let error = build(&format!("algorithm = \"RS256\"\nprivate-key = {}", pem_literal(&ec)));
+    assert!(error.contains("oauth2.private-key-jwt.algorithm"), "{error}");
+}
+
+#[tokio::test]
+async fn receiver_authenticates_with_a_client_assertion_from_a_file_or_a_provider() {
+    const PLATFORM: &str = "https://kubernetes.default.svc";
+    const SERVICE_ACCOUNT: &str = "system:serviceaccount:apps:receiver";
+    let transmitter = TestTransmitter::new();
+    let platform = easyssf_test::TestSigningKey::generate(2048, "platform");
+    transmitter.require_client_assertion(PLATFORM, SERVICE_ACCOUNT, &[&platform]);
+    let assertion = transmitter.sign_client_assertion(
+        &platform,
+        PLATFORM,
+        SERVICE_ACCOUNT,
+        SystemTime::now() + Duration::from_secs(60),
+    );
+    // without a source the receiver is not built
+    let method = "client-authentication-method = \"client-assertion\"";
+    let error = SsfReceiver::builder(polling_config(&transmitter, method))
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("oauth2.client-assertion.file"), "{error}");
+
+    // a file
+    let directory = std::env::temp_dir().join(format!("easyssf-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("token");
+    std::fs::write(&file, &assertion).unwrap();
+    let config = polling_config(
+        &transmitter,
+        &format!("{method}\n[oauth2.client-assertion]\nfile = '{}'", file.display()),
+    );
+    let receiver = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, &receiver).await;
+    let _ = std::fs::remove_dir_all(&directory);
+
+    // a provider of the application
+    struct Platform(String);
+    #[async_trait::async_trait]
+    impl easyssf_receiver::transmitter::SsfClientAssertionProvider for Platform {
+        async fn client_assertion(&self) -> Result<String, easyssf_receiver::BoxError> {
+            Ok(self.0.clone())
+        }
+    }
+    transmitter.reset();
+    let receiver = SsfReceiver::builder(polling_config(&transmitter, method))
+        .http_client(transmitter.clone())
+        .client_assertion_provider(Platform(assertion))
+        .build()
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, &receiver).await;
+}
+
+/// An SSF service next to the identity provider: its events take effect on the tokens of the
+/// identity provider only when the receiver is told that the service is responsible for them.
+#[tokio::test]
+async fn transmitter_that_is_not_the_issuer_of_the_tokens_has_to_be_given_that_issuer() {
+    const IDP: &str = "https://idp.example";
+    let transmitter = TestTransmitter::new();
+    let revoked = |receiver: &SsfReceiver| {
+        let store = receiver.token_revocation_store();
+        async move {
+            store
+                .is_revoked(&SsfTokenClaims {
+                    issuer: Some(IDP.to_owned()),
+                    subject: Some("alice".to_owned()),
+                    session_id: Some("session-1".to_owned()),
+                    issued_at: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let set = || {
+        transmitter.set(
+            "CaepSessionRevoked",
+            Some(complex(Some(iss_sub(IDP, "alice")), Some(opaque("session-1")))),
+        )
+    };
+    let receiver = SsfReceiver::builder(push_config(&transmitter))
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        receiver.transmitters().primary().unwrap().subject_issuers(),
+        [transmitter.issuer()]
+    );
+    let push = receiver.push_handler();
+    // accepted, as the SET is valid, and ignored
+    assert_eq!(push.handle(Some("Bearer s3cr3t"), set().as_bytes()).await.status, 202);
+    assert!(!revoked(&receiver).await);
+
+    let mut config = push_config(&transmitter);
+    config.transmitter.subject_issuers = vec![IDP.to_owned()];
+    let receiver = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        receiver.transmitters().primary().unwrap().subject_issuers(),
+        [transmitter.issuer(), IDP]
+    );
+    let push = receiver.push_handler();
+    assert_eq!(push.handle(Some("Bearer s3cr3t"), set().as_bytes()).await.status, 202);
+    assert!(revoked(&receiver).await);
+}
+
+/// Two tenants with an identity provider each: the one of a tenant cannot revoke the tokens of
+/// the users of the other.
+#[tokio::test]
+async fn transmitter_of_one_tenant_cannot_revoke_the_tokens_of_another() {
+    let (first, second, config) = two_transmitters("shared");
+    let receiver = SsfReceiver::builder(config)
+        .http_client(TwoTransmitters(first.clone(), second.clone()))
+        .build()
+        .unwrap();
+    let push = receiver.push_handler();
+    let store = receiver.token_revocation_store();
+    // signed by the second, about a user of the first
+    let set = second.set("CaepSessionRevoked", Some(iss_sub(first.issuer(), "alice")));
+    assert_eq!(push.handle(Some("Bearer second"), set.as_bytes()).await.status, 202);
+    assert!(
+        store
+            .subject_revoked_at(first.issuer(), "alice")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .subject_revoked_at(second.issuer(), "alice")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // about a user of its own
+    let set = second.set("CaepSessionRevoked", Some(iss_sub(second.issuer(), "alice")));
+    assert_eq!(push.handle(Some("Bearer second"), set.as_bytes()).await.status, 202);
+    assert!(
+        store
+            .subject_revoked_at(second.issuer(), "alice")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .subject_revoked_at(first.issuer(), "alice")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn push_endpoints_are_the_shared_one_one_per_pushing_transmitter_or_both() {
+    let endpoints = |endpoints: &str| {
+        let (first, second, config) = two_transmitters(endpoints);
+        let receiver = SsfReceiver::builder(config)
+            .http_client(TwoTransmitters(first.clone(), second.clone()))
+            .build()
+            .unwrap();
+        (first, second, receiver.push_endpoints())
+    };
+    let shared = SsfPushEndpoint {
+        path: "/ssf/push".to_owned(),
+        transmitter_issuer: None,
+    };
+    let (_, _, endpoints_of_shared) = endpoints("shared");
+    assert_eq!(endpoints_of_shared, std::slice::from_ref(&shared));
+    // the transmitter that is polled has no endpoint
+    let (first, second, per_transmitter) = endpoints("per-transmitter");
+    let own = |first: &TestTransmitter, second: &TestTransmitter| {
+        [
+            SsfPushEndpoint {
+                path: "/ssf/push/default".to_owned(),
+                transmitter_issuer: Some(first.issuer().to_owned()),
+            },
+            SsfPushEndpoint {
+                path: "/ssf/push/second".to_owned(),
+                transmitter_issuer: Some(second.issuer().to_owned()),
+            },
+        ]
+    };
+    assert_eq!(per_transmitter, own(&first, &second));
+    let (first, second, both) = endpoints("both");
+    assert_eq!(both[0], shared);
+    assert_eq!(both[1..], own(&first, &second));
+}
+
+#[test]
+fn name_of_a_transmitter_with_an_endpoint_of_its_own_has_to_fit_into_a_path() {
+    let config = |endpoints: &str| -> SsfReceiverConfig {
+        toml::from_str(&format!(
+            r#"
+            [push]
+            endpoints = "{endpoints}"
+            [transmitters."tenant/a"]
+            transmitter-issuer = "https://a.example"
+            expected-audience = "a"
+            "#
+        ))
+        .unwrap()
+    };
+    config("shared").validate().unwrap();
+    let error = config("per-transmitter").validate().unwrap_err().to_string();
+    assert!(
+        error.contains("transmitters.tenant/a") && error.contains("path"),
+        "{error}"
+    );
 }

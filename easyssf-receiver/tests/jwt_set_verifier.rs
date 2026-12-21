@@ -5,13 +5,14 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use common::{TestClock, options, verifier, verifier_with};
+use common::{Scripted, TestClock, options, verifier, verifier_with};
 use easyssf_core::SubjectCompatibilityMode;
 use easyssf_receiver::set::{
-    HttpSsfJwkSetSource, JwtSsfSetVerifier, SsfErrorCode, SsfSetVerificationError, SsfSetVerifier,
+    DEFAULT_ACCEPTED_ALGORITHMS, HttpSsfJwkSetSource, JwtSsfSetVerifier, MAX_JTI_LENGTH, SsfErrorCode,
+    SsfSetVerificationError, SsfSetVerifier, SsfSetVerifierOptions,
 };
 use easyssf_test::subjects::{email, iss_sub};
-use easyssf_test::{TestSigningKey, TestTransmitter};
+use easyssf_test::{TestCurve, TestSigningKey, TestTransmitter};
 use jsonwebtoken::Algorithm;
 use serde_json::json;
 use url::Url;
@@ -91,8 +92,10 @@ async fn rejects_algorithm_that_is_not_accepted() {
         Some(TestTransmitter::SECEVENT_JWT_TYPE),
         &claims,
     );
+    let mut rs256_only = options();
+    rs256_only.accepted_algorithms = vec![Algorithm::RS256];
     assert_eq!(
-        code(verifier(&transmitter).verify(&set).await.unwrap_err()),
+        code(verifier_with(&transmitter, rs256_only).verify(&set).await.unwrap_err()),
         SsfErrorCode::InvalidKey
     );
     let mut accepting = options();
@@ -363,4 +366,157 @@ async fn jwk_set_location_is_resolved_from_the_metadata_on_first_use() {
     assert_eq!(transmitter.requests(), 2, "metadata and JWK Set");
     verifier.verify(&set).await.unwrap();
     assert_eq!(transmitter.requests(), 2, "both are cached");
+}
+
+fn signed_with(transmitter: &TestTransmitter, key: &TestSigningKey, algorithm: Algorithm) -> String {
+    let claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    TestTransmitter::sign_with(key, algorithm, Some(TestTransmitter::SECEVENT_JWT_TYPE), &claims)
+}
+
+#[tokio::test]
+async fn rejects_algorithm_on_256_bit_curve_unless_it_is_asked_for() {
+    // draft-jones-jose-update-alg-recommendations-00, section 3.1: ES256 is deprecated
+    let transmitter = TestTransmitter::new();
+    let key = TestSigningKey::generate_ec(TestCurve::P256, "p-256");
+    transmitter.publish_jwks(&[&key]);
+    let set = signed_with(&transmitter, &key, Algorithm::ES256);
+    assert_eq!(
+        code(verifier(&transmitter).verify(&set).await.unwrap_err()),
+        SsfErrorCode::InvalidKey
+    );
+    let mut accepting = options();
+    accepting.accepted_algorithms = vec![Algorithm::ES256];
+    assert!(verifier_with(&transmitter, accepting).verify(&set).await.is_ok());
+}
+
+#[test]
+fn rejects_symmetric_and_unknown_algorithms() {
+    use easyssf_receiver::set::supported_algorithm;
+    assert_eq!(supported_algorithm("HS256"), None);
+    assert_eq!(supported_algorithm("none"), None);
+    // jsonwebtoken implements neither, so the receiver cannot accept them
+    assert_eq!(supported_algorithm("ES512"), None);
+    assert_eq!(supported_algorithm("ES256K"), None);
+    for algorithms in [vec![Algorithm::HS256], Vec::new()] {
+        let transmitter = TestTransmitter::new();
+        let result = std::panic::catch_unwind(move || {
+            verifier_with(
+                &transmitter,
+                SsfSetVerifierOptions {
+                    accepted_algorithms: algorithms,
+                    ..options()
+                },
+            )
+        });
+        assert!(result.is_err());
+    }
+}
+
+#[tokio::test]
+async fn accepts_rsa_and_the_larger_curve_by_default() {
+    assert_eq!(
+        DEFAULT_ACCEPTED_ALGORITHMS,
+        [
+            Algorithm::RS256,
+            Algorithm::RS384,
+            Algorithm::RS512,
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+            Algorithm::ES384
+        ]
+    );
+    assert_eq!(
+        SsfSetVerifierOptions::default().accepted_algorithms,
+        DEFAULT_ACCEPTED_ALGORITHMS
+    );
+    let transmitter = TestTransmitter::new();
+    for algorithm in &DEFAULT_ACCEPTED_ALGORITHMS[..6] {
+        let set = signed_with(&transmitter, transmitter.key(), *algorithm);
+        assert!(verifier(&transmitter).verify(&set).await.is_ok(), "{algorithm:?}");
+    }
+    let p384 = TestSigningKey::generate_ec(TestCurve::P384, "p-384");
+    transmitter.publish_jwks(&[&p384]);
+    let set = signed_with(&transmitter, &p384, Algorithm::ES384);
+    assert!(verifier(&transmitter).verify(&set).await.is_ok());
+}
+
+/// RFC 7518, section 3.4: an ECDSA algorithm goes with its curve. A key on another curve is no
+/// key for the SET.
+#[tokio::test]
+async fn ecdsa_algorithm_is_only_verified_with_a_key_on_its_curve() {
+    let transmitter = TestTransmitter::new();
+    let p256 = TestSigningKey::generate_ec(TestCurve::P256, "ec");
+    let p384 = TestSigningKey::generate_ec(TestCurve::P384, "ec");
+    // the transmitter publishes the P-256 key under the kid the SET names
+    transmitter.publish_jwks(&[&p256]);
+    let set = signed_with(&transmitter, &p384, Algorithm::ES384);
+    assert_eq!(
+        code(verifier(&transmitter).verify(&set).await.unwrap_err()),
+        SsfErrorCode::InvalidKey
+    );
+}
+
+#[tokio::test]
+async fn rejects_set_with_a_jti_the_stores_cannot_keep() {
+    let transmitter = TestTransmitter::new();
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!("j".repeat(MAX_JTI_LENGTH + 1)));
+    assert_eq!(
+        code(
+            verifier(&transmitter)
+                .verify(&transmitter.sign_set(&claims))
+                .await
+                .unwrap_err()
+        ),
+        SsfErrorCode::InvalidRequest
+    );
+    claims.insert("jti".to_owned(), json!("j".repeat(MAX_JTI_LENGTH)));
+    assert!(
+        verifier(&transmitter)
+            .verify(&transmitter.sign_set(&claims))
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
+fn knows_its_issuer_only() {
+    let transmitter = TestTransmitter::new();
+    let verifier = verifier(&transmitter);
+    assert!(verifier.knows_issuer(transmitter.issuer()));
+    assert!(!verifier.knows_issuer("https://made-up.example"));
+    assert!(!verifier.knows_issuer(""));
+    // a handle passes it on
+    assert!(Arc::new(verifier).knows_issuer(transmitter.issuer()));
+}
+
+/// Java's fix for SETs rejected with `invalid_key` during an outage of the JWK Set needs no
+/// counterpart: a fetch that fails is never taken for a missing key. This pins it.
+#[tokio::test]
+async fn sets_are_not_rejected_while_the_jwk_set_cannot_be_retrieved() {
+    let transmitter = TestTransmitter::new();
+    let unavailable = Scripted::default().respond(503, "");
+    let keys = HttpSsfJwkSetSource::new(unavailable.clone(), Url::parse(&transmitter.jwks_uri()).unwrap());
+    let verifier = JwtSsfSetVerifier::new(transmitter.issuer(), keys, options());
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    for _ in 0..5 {
+        assert!(matches!(
+            verifier.verify(&set).await.unwrap_err(),
+            SsfSetVerificationError::TransmitterUnavailable(_)
+        ));
+    }
+}
+
+/// The counterpart: here the rate limit means the key is not in a JWK Set that was fetched a
+/// moment ago.
+#[tokio::test]
+async fn set_signed_with_unknown_key_is_still_rejected_once_the_jwk_set_was_refetched() {
+    let transmitter = TestTransmitter::new();
+    let verifier = verifier(&transmitter);
+    for i in 0..5 {
+        let other = transmitter.key().with_key_id(&format!("unknown-{i}"));
+        let set = signed_with(&transmitter, &other, Algorithm::RS256);
+        assert_eq!(code(verifier.verify(&set).await.unwrap_err()), SsfErrorCode::InvalidKey);
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{Recorder, processor};
+use common::{Recorder, Scripted, processor};
 use easyssf_core::SsfDeliveryMethod;
 use easyssf_receiver::BoxError;
 use easyssf_receiver::event::SsfEventContext;
@@ -798,4 +798,725 @@ async fn paused_poller_skips_polls_until_the_pause_is_over() {
     assert!(poller.poll_now().await.is_err());
     assert_eq!(poller.poll_now().await.unwrap(), 0, "skipped while paused");
     let _ = SsfDeliveryMethod::Poll;
+}
+
+// ---- RFC 8936, section 2.3: what a poll response is
+
+fn scripted_poller(transmitter: &TestTransmitter, http: Scripted, options: SsfPollerOptions) -> SsfPoller {
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    SsfPoller::new(
+        http,
+        FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        // the keys of the transmitter come from the transmitter, the poll responses from the script
+        Arc::new(processor(transmitter)),
+        options,
+    )
+}
+
+/// The response is a JSON document with the member `sets`, a JSON object that is empty if there
+/// are no SETs.
+#[tokio::test]
+async fn response_that_is_not_a_poll_response_fails_the_poll() {
+    let transmitter = TestTransmitter::new();
+    for (body, reason) in [
+        ("", "the response has no body"),
+        ("{}", "the response has no 'sets' member"),
+        (r#"{"moreAvailable":false}"#, "the response has no 'sets' member"),
+        (
+            r#"{"sets":[]}"#,
+            "the 'sets' member of the response is not a JSON object",
+        ),
+        (
+            r#"{"sets":"none"}"#,
+            "the 'sets' member of the response is not a JSON object",
+        ),
+        (
+            r#"{"sets":null}"#,
+            "the 'sets' member of the response is not a JSON object",
+        ),
+        ("[]", "the response is not a JSON object"),
+        ("<html>ok</html>", "the response is not a JSON object"),
+    ] {
+        let poller = scripted_poller(&transmitter, Scripted::default().respond(200, body), options());
+        let error = poller.poll_now().await.unwrap_err().to_string();
+        assert!(error.contains(reason) && error.contains("RFC 8936"), "{body}: {error}");
+        assert_eq!(poller.last_poll_error(), Some(error), "{body}");
+        assert!(poller.last_successful_poll_at().is_none(), "{body}");
+    }
+    let poller = scripted_poller(
+        &transmitter,
+        Scripted::default().respond(200, r#"{"sets":{}}"#),
+        options(),
+    );
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+    assert!(poller.last_poll_error().is_none());
+    assert!(poller.last_successful_poll_at().is_some());
+}
+
+#[tokio::test]
+async fn empty_response_counts_as_no_sets_only_where_the_receiver_was_told_so() {
+    let transmitter = TestTransmitter::new();
+    let lenient = || SsfPollerOptions {
+        allow_empty_response: true,
+        ..options()
+    };
+    for body in ["", "  ", "{}", r#"{"moreAvailable":false}"#] {
+        let poller = scripted_poller(&transmitter, Scripted::default().respond(200, body), lenient());
+        assert_eq!(poller.poll_now().await.unwrap(), 0, "{body}");
+        assert!(poller.last_poll_error().is_none(), "{body}");
+        assert!(poller.last_successful_poll_at().is_some(), "{body}");
+    }
+    // what is there has to be right all the same
+    for body in [r#"{"sets":[]}"#, "[]", "<html>ok</html>"] {
+        let poller = scripted_poller(&transmitter, Scripted::default().respond(200, body), lenient());
+        assert!(poller.poll_now().await.is_err(), "{body}");
+    }
+}
+
+/// Whether the transmitter took the acknowledgement is not known: it is sent again.
+#[tokio::test]
+async fn acknowledgements_stay_pending_when_the_response_is_not_a_poll_response() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let key = transmitter.issuer().to_owned();
+    store
+        .record(&key, easyssf_receiver::poll::SsfPendingAck::ack("owed"))
+        .await
+        .unwrap();
+    let http = Scripted::default()
+        // the answer to the request that carries the acknowledgement
+        .respond(200, "")
+        .respond(200, r#"{"sets":{}}"#);
+    let poller = scripted_poller(
+        &transmitter,
+        http.clone(),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(key.clone()),
+            ..options()
+        },
+    );
+    assert!(poller.poll_now().await.is_err());
+    assert_eq!(store.size(&key).await.unwrap(), 1);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+    assert_eq!(store.size(&key).await.unwrap(), 0);
+    let bodies: Vec<serde_json::Value> = http
+        .requests()
+        .iter()
+        .map(|request| serde_json::from_str(request.body.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["ack"], json!(["owed"]));
+    assert_eq!(bodies[1]["ack"], json!(["owed"]));
+}
+
+#[tokio::test]
+async fn rejected_access_token_is_not_sent_again_when_there_is_no_other() {
+    let transmitter = TestTransmitter::new();
+    let http = Scripted::default().respond(401, "");
+    let poller = scripted_poller(&transmitter, http.clone(), options());
+    let error = poller.poll_now().await.unwrap_err().to_string();
+    assert!(error.contains("status 401"), "{error}");
+    assert_eq!(http.requests().len(), 1);
+}
+
+// ---- stopping
+
+async fn owe(store: &InMemorySsfPollAckStore, key: &str, count: usize) {
+    for i in 0..count {
+        store
+            .record(key, easyssf_receiver::poll::SsfPendingAck::ack(format!("owed-{i}")))
+            .await
+            .unwrap();
+    }
+}
+
+/// A poller that is running, with the acknowledgements owed after its first poll.
+async fn started_with_acks_owed(
+    transmitter: &TestTransmitter,
+    http: impl SsfHttpClient,
+    store: &Arc<InMemorySsfPollAckStore>,
+    owed: usize,
+    options: SsfPollerOptions,
+) -> SsfPoller {
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        http,
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(transmitter)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(transmitter.issuer().to_owned()),
+            interval: Duration::from_secs(60),
+            ..options
+        },
+    );
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    owe(store, transmitter.issuer(), owed).await;
+    poller
+}
+
+#[tokio::test]
+async fn stop_flushes_the_pending_acknowledgements_of_several_batches() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let poller = started_with_acks_owed(
+        &transmitter,
+        transmitter.clone(),
+        &store,
+        25,
+        SsfPollerOptions {
+            max_ack_batch: 10,
+            ..SsfPollerOptions::default()
+        },
+    )
+    .await;
+    poller.stop().await;
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 0);
+    // 10, 10 and 5
+    assert_eq!(transmitter.poll_requests(), 4);
+    assert_eq!(transmitter.last_poll_request()["ack"].as_array().unwrap().len(), 5);
+    assert_eq!(transmitter.last_poll_request()["maxEvents"], 0);
+}
+
+/// The store of a database that is gone during shutdown.
+#[derive(Default)]
+struct FailingAckStore {
+    failing: std::sync::atomic::AtomicBool,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl SsfPollAckStore for FailingAckStore {
+    async fn record(&self, _issuer: &str, _ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        self.fail()
+    }
+
+    async fn pending(
+        &self,
+        _issuer: &str,
+        _limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.fail().map(|()| Vec::new())
+    }
+
+    async fn remove(&self, _issuer: &str, _jtis: &[String]) -> Result<(), BoxError> {
+        self.fail()
+    }
+
+    async fn size(&self, _issuer: &str) -> Result<usize, BoxError> {
+        self.fail().map(|()| 0)
+    }
+}
+
+impl FailingAckStore {
+    fn fail(&self) -> Result<(), BoxError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.failing.load(Ordering::SeqCst) {
+            Err("the database is shutting down".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The flush on stop is best effort: a store that cannot be asked, a database that is gone during
+/// shutdown, must not keep the poller, and what is stopped after it, from stopping.
+#[tokio::test]
+async fn stop_does_not_fail_when_the_ack_store_does() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(FailingAckStore::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            interval: Duration::from_secs(60),
+            ..SsfPollerOptions::default()
+        },
+    );
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    store.failing.store(true, Ordering::SeqCst);
+    let asked = store.asked.load(Ordering::SeqCst);
+    poller.stop().await;
+    assert!(!poller.is_running());
+    assert!(store.asked.load(Ordering::SeqCst) > asked, "the store was asked");
+    assert_eq!(transmitter.poll_requests(), 1);
+}
+
+/// Hands the requests to the transmitter and records the timeout each was given.
+#[derive(Clone)]
+struct Timeouts(TestTransmitter, Arc<Mutex<Vec<Option<Duration>>>>);
+
+#[async_trait]
+impl SsfHttpClient for Timeouts {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        self.1.lock().unwrap().push(request.timeout);
+        self.0.execute(request).await
+    }
+}
+
+/// A request of the flush on stop does not wait longer for its response than the time the flush
+/// has left.
+#[tokio::test]
+async fn requests_of_the_flush_on_stop_are_given_the_time_the_flush_has_left() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let poller = started_with_acks_owed(
+        &transmitter,
+        Timeouts(transmitter.clone(), timeouts.clone()),
+        &store,
+        1,
+        SsfPollerOptions {
+            flush_timeout: Duration::from_secs(3),
+            ..SsfPollerOptions::default()
+        },
+    )
+    .await;
+    poller.stop().await;
+    let timeouts = timeouts.lock().unwrap().clone();
+    assert_eq!(timeouts.len(), 2);
+    // a poll is not given one: the timeout of the client applies
+    assert_eq!(timeouts[0], None);
+    let flush = timeouts[1].expect("a timeout for the flush");
+    assert!(
+        flush <= Duration::from_secs(3) && flush > Duration::from_secs(2),
+        "{flush:?}"
+    );
+}
+
+/// A transmitter that does not answer the flush.
+#[derive(Clone)]
+struct Hanging(TestTransmitter, Arc<AtomicUsize>);
+
+#[async_trait]
+impl SsfHttpClient for Hanging {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+            return self.0.execute(request).await;
+        }
+        // a client that does not take the timeout of the request either
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_longer_than_the_flush_timeout_for_a_transmitter_that_does_not_answer() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let poller = started_with_acks_owed(
+        &transmitter,
+        Hanging(transmitter.clone(), requests.clone()),
+        &store,
+        1,
+        SsfPollerOptions {
+            flush_timeout: Duration::from_millis(200),
+            ..SsfPollerOptions::default()
+        },
+    )
+    .await;
+    let started = std::time::Instant::now();
+    poller.stop().await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.size(transmitter.issuer()).await.unwrap(),
+        1,
+        "sent with the next poll"
+    );
+}
+
+/// Takes the first batch of the flush and fails on the second.
+#[derive(Clone)]
+struct FailingAfter(TestTransmitter, Arc<AtomicUsize>, usize);
+
+#[async_trait]
+impl SsfHttpClient for FailingAfter {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        if self.1.fetch_add(1, Ordering::SeqCst) >= self.2 {
+            return Ok(SsfHttpResponse::new(503, ""));
+        }
+        self.0.execute(request).await
+    }
+}
+
+#[tokio::test]
+async fn stop_gives_up_flushing_when_the_transmitter_does_not_take_the_acknowledgements() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let poller = started_with_acks_owed(
+        &transmitter,
+        // the first poll and the first batch
+        FailingAfter(transmitter.clone(), requests.clone(), 2),
+        &store,
+        25,
+        SsfPollerOptions {
+            max_ack_batch: 10,
+            ..SsfPollerOptions::default()
+        },
+    )
+    .await;
+    poller.stop().await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        3,
+        "no request after the one that failed"
+    );
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 15);
+}
+
+// ---- SETs that cannot be settled
+
+/// The transmitter returns a SET that was not acknowledged at once: without a pause the failing
+/// handler and the transmitter are called back to back.
+#[tokio::test]
+async fn long_poll_waits_the_interval_when_no_set_could_be_settled() {
+    let transmitter = TestTransmitter::new();
+    transmitter.set_long_poll_hold(Duration::from_secs(10));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let processor = processor(&transmitter).handler(move |_: SsfEventContext| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { Err(BoxError::from("the handler is down")) }
+    });
+    let poller = poller_with(
+        &transmitter,
+        processor,
+        SsfPollerOptions {
+            long_polling_hold: Some(Duration::from_secs(10)),
+            interval: Duration::from_secs(60),
+            ..SsfPollerOptions::default()
+        },
+    );
+    queue(&transmitter);
+    poller.start();
+    eventually(Duration::from_secs(2), "the first attempt", || {
+        attempts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    during(Duration::from_millis(300), "no tight loop", || {
+        attempts.load(Ordering::SeqCst) == 1 && transmitter.poll_requests() == 1
+    })
+    .await;
+    poller.stop().await;
+}
+
+/// A poll goes on fetching only after a response of which a SET was acknowledged or reported: the
+/// transmitter returns the others with every request.
+#[tokio::test]
+async fn does_not_ask_for_more_after_a_response_of_which_no_set_could_be_settled() {
+    let transmitter = TestTransmitter::new();
+    let processor =
+        processor(&transmitter).handler(|_: SsfEventContext| async { Err(BoxError::from("the handler is down")) });
+    let poller = poller_with(
+        &transmitter,
+        processor,
+        SsfPollerOptions {
+            max_events: 2,
+            ..options()
+        },
+    );
+    for _ in 0..5 {
+        queue(&transmitter);
+    }
+    // moreAvailable is true, but the next request would return the same two SETs
+    assert_eq!(poller.poll_now().await.unwrap(), 2);
+    assert_eq!(transmitter.poll_requests(), 1);
+    assert!(
+        poller.last_poll_error().is_none(),
+        "a failing handler is an expected reason"
+    );
+}
+
+/// Fails for one SET, as a database does for a value it cannot keep.
+struct PickyAckStore {
+    inner: InMemorySsfPollAckStore,
+    refused: String,
+}
+
+#[async_trait]
+impl SsfPollAckStore for PickyAckStore {
+    async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        if ack.jti == self.refused {
+            return Err("value too long for the column".into());
+        }
+        self.inner.record(issuer, ack).await
+    }
+
+    async fn pending(
+        &self,
+        issuer: &str,
+        limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.inner.pending(issuer, limit).await
+    }
+
+    async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.inner.remove(issuer, jtis).await
+    }
+
+    async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.inner.size(issuer).await
+    }
+}
+
+#[tokio::test]
+async fn set_the_ack_store_fails_on_does_not_keep_the_others_from_being_handled() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let first = queue(&transmitter);
+    let second = queue(&transmitter);
+    let third = queue(&transmitter);
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter).handler(recorder.handler()),
+        SsfPollerOptions {
+            ack_store: Arc::new(PickyAckStore {
+                inner: InMemorySsfPollAckStore::default(),
+                refused: second.clone(),
+            }),
+            ..options()
+        },
+    );
+    // the poll itself succeeds
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(recorder.jtis(), [first.clone(), second.clone(), third.clone()]);
+    assert_eq!(transmitter.acknowledged_sets(), [first, third]);
+    assert_eq!(transmitter.queued_set_count(), 1);
+    // and the SET shows, in the health for instance
+    let error = poller.last_poll_error().expect("the failure of the SET");
+    assert!(error.contains(&second) && error.contains("value too long"), "{error}");
+    assert!(poller.last_successful_poll_at().is_some());
+}
+
+// ---- SETs whose jti the acknowledgement store cannot keep
+
+/// An acknowledgement store that, like the database store with its column of 255 characters on
+/// PostgreSQL and MySQL, cannot keep a longer `jti`.
+#[derive(Default)]
+struct ColumnOf255 {
+    inner: InMemorySsfPollAckStore,
+    refused: AtomicUsize,
+}
+
+#[async_trait]
+impl SsfPollAckStore for ColumnOf255 {
+    async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        if ack.jti.chars().count() > 255 {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err("value too long for type character varying(255)".into());
+        }
+        self.inner.record(issuer, ack).await
+    }
+
+    async fn pending(
+        &self,
+        issuer: &str,
+        limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.inner.pending(issuer, limit).await
+    }
+
+    async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.inner.remove(issuer, jtis).await
+    }
+
+    async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.inner.size(issuer).await
+    }
+}
+
+/// Queues a SET with a `jti` of the given length and returns the `jti`.
+fn queue_with_jti_of(transmitter: &TestTransmitter, prefix: &str, length: usize) -> String {
+    let jti = format!("{prefix}{}", "j".repeat(length - prefix.len()));
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!(jti));
+    transmitter.queue_set(&transmitter.sign_set(&claims));
+    jti
+}
+
+fn poller_with_column_of_255(
+    transmitter: &TestTransmitter,
+    recorder: &Recorder,
+    options: SsfPollerOptions,
+) -> (SsfPoller, Arc<ColumnOf255>) {
+    let store = Arc::new(ColumnOf255::default());
+    let poller = poller_with(
+        transmitter,
+        processor(transmitter).handler(recorder.handler()),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options
+        },
+    );
+    (poller, store)
+}
+
+#[tokio::test]
+async fn set_with_a_jti_the_ack_store_cannot_keep_is_reported_and_not_delivered_again() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let (poller, store) = poller_with_column_of_255(&transmitter, &recorder, options());
+    let too_long = queue_with_jti_of(&transmitter, "long-", 300);
+    // a SET listed under a key that is not its jti is reported under that key, which is as long
+    // as the transmitter likes
+    let key = "k".repeat(400);
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    transmitter.queue_set_with_jti(&key, &set);
+    let fine = queue(&transmitter);
+
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(recorder.jtis(), std::slice::from_ref(&fine));
+    assert_eq!(transmitter.acknowledged_sets(), [fine]);
+    let reported = transmitter.reported_errors();
+    assert_eq!(
+        reported.iter().map(|(jti, _)| jti.clone()).collect::<Vec<_>>(),
+        [too_long, key]
+    );
+    assert_eq!(reported[0].1["err"], "invalid_request");
+    assert_eq!(reported[1].1["err"], "invalid_request");
+    // the description does not carry the whole key back
+    let description = reported[1].1["description"].as_str().unwrap();
+    assert!(
+        description.len() < 400 && description.contains("400 characters"),
+        "{description}"
+    );
+    // the store was never given what it cannot keep, and the poll is not a failed one
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+    assert!(poller.last_poll_error().is_none());
+    assert_eq!(poller.pending_ack_count().await, 0);
+    // nothing is delivered again
+    assert_eq!(transmitter.queued_set_count(), 0);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn set_with_a_jti_too_long_to_report_is_not_settled_and_does_not_make_a_long_poll_spin() {
+    let transmitter = TestTransmitter::new();
+    transmitter.set_long_poll_hold(Duration::from_secs(10));
+    let recorder = Recorder::default();
+    let (poller, store) = poller_with_column_of_255(
+        &transmitter,
+        &recorder,
+        SsfPollerOptions {
+            long_polling_hold: Some(Duration::from_secs(10)),
+            interval: Duration::from_secs(60),
+            ..SsfPollerOptions::default()
+        },
+    );
+    queue_with_jti_of(&transmitter, "huge-", 8193);
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    // not reported, so the transmitter returns it at once with every request: the poller waits
+    // its interval instead of asking again right away
+    during(Duration::from_millis(300), "no tight loop", || {
+        transmitter.poll_requests() == 1
+    })
+    .await;
+    poller.stop().await;
+    assert!(transmitter.reported_errors().is_empty());
+    assert_eq!(transmitter.queued_set_count(), 1);
+    assert_eq!(recorder.count(), 0);
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reports_the_poller_keeps_itself_are_bounded_and_the_rest_is_reported_later() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let (poller, _store) = poller_with_column_of_255(
+        &transmitter,
+        &recorder,
+        SsfPollerOptions {
+            max_events: 200,
+            ..options()
+        },
+    );
+    for i in 0..101 {
+        queue_with_jti_of(&transmitter, &format!("long-{i:03}-"), 300);
+    }
+    // one response with all of them: 100 reports are kept and sent, the SET beyond is neither
+    // reported nor settled
+    assert_eq!(poller.poll_now().await.unwrap(), 101);
+    assert_eq!(transmitter.reported_errors().len(), 100);
+    assert_eq!(transmitter.queued_set_count(), 1);
+    // it comes back with the next poll and is reported then
+    assert_eq!(poller.poll_now().await.unwrap(), 1);
+    assert_eq!(transmitter.reported_errors().len(), 101);
+    assert_eq!(transmitter.queued_set_count(), 0);
+}
+
+#[tokio::test]
+async fn reports_the_poller_keeps_itself_count_for_the_ack_batch_and_go_first() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let (poller, store) = poller_with_column_of_255(
+        &transmitter,
+        &recorder,
+        SsfPollerOptions {
+            max_ack_batch: 2,
+            transmitter: Some(transmitter.issuer().to_owned()),
+            ..options()
+        },
+    );
+    let fine = queue(&transmitter);
+    let first = queue_with_jti_of(&transmitter, "long-1-", 300);
+    let second = queue_with_jti_of(&transmitter, "long-2-", 300);
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    // the one request that acknowledges right away carries a batch: the two reports a restart
+    // would lose
+    let request = transmitter.last_poll_request();
+    let reported: Vec<&String> = request["setErrs"].as_object().unwrap().keys().collect();
+    assert_eq!(reported, [&first, &second]);
+    assert!(request.get("ack").is_none());
+    assert_eq!(poller.pending_ack_count().await, 1);
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 1);
+    // the acknowledgement in the store goes with the next request
+    poller.poll_now().await.unwrap();
+    assert_eq!(transmitter.acknowledged_sets(), [fine]);
+    assert_eq!(poller.pending_ack_count().await, 0);
+}
+
+#[tokio::test]
+async fn stop_sends_the_reports_the_poller_keeps_itself() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let (poller, _store) = poller_with_column_of_255(
+        &transmitter,
+        &recorder,
+        SsfPollerOptions {
+            max_ack_batch: 1,
+            interval: Duration::from_secs(60),
+            ..SsfPollerOptions::default()
+        },
+    );
+    queue_with_jti_of(&transmitter, "long-1-", 300);
+    queue_with_jti_of(&transmitter, "long-2-", 300);
+    poller.start();
+    // a poll acknowledges right away with one request, which carries one batch
+    eventually(Duration::from_secs(2), "the first report", || {
+        transmitter.reported_errors().len() == 1
+    })
+    .await;
+    assert_eq!(poller.pending_ack_count().await, 1);
+    poller.stop().await;
+    assert_eq!(transmitter.reported_errors().len(), 2);
+    assert_eq!(poller.pending_ack_count().await, 0);
+    assert_eq!(transmitter.queued_set_count(), 0);
 }

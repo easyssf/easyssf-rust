@@ -13,7 +13,7 @@ name: easyssf-examples
 
 services:
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2-3
+    image: quay.io/keycloak/keycloak:26.8.4
     command:
       - start-dev
       # SSF is an experimental feature of Keycloak
