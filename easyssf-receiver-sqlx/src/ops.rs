@@ -160,6 +160,18 @@ pub trait SsfSqlOperations: Send + Sync + 'static {
     fn is_embedded_database(&self) -> bool {
         false
     }
+
+    /// The name of the database: `MySQL`, `MariaDB`, `PostgreSQL` or `SQLite` for instance.
+    /// [`SsfSqlSchema`](crate::SsfSqlSchema) takes it to choose the statements only one database
+    /// needs, see [`exact_identifier_statements`](crate::SsfSqlSchema::exact_identifier_statements).
+    /// `None`, which this default returns, if it is not known.
+    ///
+    /// # Errors
+    ///
+    /// If the database has to be asked and does not answer.
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -188,6 +200,10 @@ impl<T: SsfSqlOperations> SsfSqlOperations for Arc<T> {
     fn is_embedded_database(&self) -> bool {
         (**self).is_embedded_database()
     }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        (**self).database_product_name().await
+    }
 }
 
 #[async_trait]
@@ -215,5 +231,9 @@ impl SsfSqlOperations for Arc<dyn SsfSqlOperations> {
 
     fn is_embedded_database(&self) -> bool {
         (**self).is_embedded_database()
+    }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        (**self).database_product_name().await
     }
 }

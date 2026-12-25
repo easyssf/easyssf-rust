@@ -32,7 +32,7 @@ let app = Router::new().merge(push_router_for(&receiver)); // POST /ssf/push
 | `easyssf-receiver` | The receiver without a web framework: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; the configuration types and `SsfReceiver`, which assembles a receiver from them |
 | `easyssf-receiver-axum` | `push_router_for()`, `SsfRevocationLayer` for resource servers, `SsfSessionRevocationLayer` for tower-sessions |
 | `easyssf-receiver-actix-web` | `configure_push_for()`, `SsfRevocation` middleware, `SsfSessionRevocation` for actix-session |
-| `easyssf-receiver-sqlx` | The three tables shared with Java and .NET, on SQLite, PostgreSQL and MySQL |
+| `easyssf-receiver-sqlx` | The three tables shared with Java and .NET, on SQLite, PostgreSQL, MySQL and MariaDB |
 | `easyssf-test` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues access tokens, emulates stream management and polling, in-process through the receiver's HTTP client trait |
 
 Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and the body, call
@@ -307,6 +307,23 @@ placeholders; sqlx does not rewrite them for PostgreSQL, so the `postgres` imple
 An application on Diesel, SeaORM or tokio-postgres implements `SsfSqlOperations` over its own data
 access.
 
+The tables compare the identifiers they keep (`ISSUER`, `JTI`, `ID`) exactly: a `jti` is
+case-sensitive (RFC 7519, section 4.1.7). The default collations of MySQL and MariaDB compare
+without regard to case or accents, so that `order-A` and `order-a` would be one SET and a
+revocation could meet the wrong session. `prepare_tables` therefore gives the tables it creates
+the statements of `sql/schema-mysql.sql` or `sql/schema-mariadb.sql`
+(`SsfSqlSchema::MYSQL_SCHEMA_SQL`, `MARIADB_SCHEMA_SQL`), and refuses a table that takes two
+identifiers for one, on any database, with the statements to run. It never rebuilds a table that
+exists, also not with `data.initialize-schema = "always"`: **an installation on MySQL or MariaDB
+runs the script once before it starts 0.10.0**, with its table prefix
+(`SsfSqlSchema::exact_identifier_statements`), and a manual installation runs it after
+`schema.sql`. An application that does not call `prepare_tables` calls
+`SsfSqlSchema::require_exact_identifiers` for its tables. `SqlxSsfSqlOperations::mysql` serves
+both servers and asks which one it is.
+
+The revocation store keeps an issuer, a session id or a subject that is longer than 255 characters
+or holds U+0000 as its SHA-256, as the Java library does, so that it is revoked like any other.
+
 ## Testing your receiver
 
 `easyssf-test` contains `TestTransmitter`, a transmitter that signs SETs, serves its metadata and
@@ -372,6 +389,7 @@ cargo run -p easyssf-receiver-axum --example resource_server
 cargo run -p example-scim-provisioning            # the SCIM example, no Keycloak needed
 ```
 
-The sqlx tests run on SQLite always and on PostgreSQL and MySQL when `EASYSSF_DATABASE_TESTS=true`
-and `EASYSSF_POSTGRES_URL` / `EASYSSF_MYSQL_URL` name the databases (CI does this in the `database`
-job). The `schema` job compares the SQL files with the Java repository.
+The sqlx tests run on SQLite always and on PostgreSQL, MySQL and MariaDB when
+`EASYSSF_DATABASE_TESTS=true` and `EASYSSF_POSTGRES_URL` / `EASYSSF_MYSQL_URL` /
+`EASYSSF_MARIADB_URL` name the databases (CI does this in the `database` job). The `schema` job
+compares the SQL files with the Java repository.

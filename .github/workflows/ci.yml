@@ -43,7 +43,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   database:
-    name: Stores on PostgreSQL and MySQL
+    name: Stores on PostgreSQL, MySQL and MariaDB
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -63,6 +63,15 @@ jobs:
           MYSQL_ROOT_PASSWORD: root
         ports: ["3306:3306"]
         options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-timeout 5s --health-retries 10
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_USER: easyssf
+          MARIADB_PASSWORD: easyssf
+          MARIADB_DATABASE: easyssf
+          MARIADB_ROOT_PASSWORD: root
+        ports: ["3307:3306"]
+        options: --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -72,6 +81,7 @@ jobs:
           EASYSSF_DATABASE_TESTS: "true"
           EASYSSF_POSTGRES_URL: postgres://easyssf:easyssf@127.0.0.1:5432/easyssf
           EASYSSF_MYSQL_URL: mysql://easyssf:easyssf@127.0.0.1:3306/easyssf
+          EASYSSF_MARIADB_URL: mysql://easyssf:easyssf@127.0.0.1:3307/easyssf
 
   schema:
     name: Shared SQL files match the Java library
@@ -84,4 +94,6 @@ jobs:
           path: java
       - run: |
           diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema.sql easyssf-receiver-sqlx/sql/schema.sql
+          diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mysql.sql easyssf-receiver-sqlx/sql/schema-mysql.sql
+          diff java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/schema-mariadb.sql easyssf-receiver-sqlx/sql/schema-mariadb.sql
           diff -r java/easyssf-receiver-jdbc/src/main/resources/org/easyssf/receiver/jdbc/migration easyssf-receiver-sqlx/sql/migration

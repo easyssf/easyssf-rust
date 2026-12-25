@@ -1,7 +1,7 @@
 //! The tables of the stores: their DDL, the upgrades of older releases, and the scripts that ship
 //! for a migration tool.
 
-use crate::ops::{SsfSqlError, SsfSqlOperations};
+use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
 
 /// A column a current table has and the statement that adds it to a table of an older release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,20 @@ pub struct SsfSqlMigration {
 /// [`SCHEMA_SQL`](Self::SCHEMA_SQL) to create the tables with a migration tool, and the changes
 /// release by release are in [`MIGRATIONS`](Self::MIGRATIONS). The tables are those of the Java
 /// library easyssf, byte for byte: an application of any of the three libraries can share them.
+///
+/// The tables keep identifiers: the issuer and the `jti` of a SET, the id of a session, a
+/// subject. These are compared exactly, a `jti` is case-sensitive (RFC 7519, section 4.1.7). A
+/// database whose default collation compares without regard to case or accents, as MySQL's
+/// does, would take two of them for one, see
+/// [`compares_identifiers_exactly`](Self::compares_identifiers_exactly);
+/// [`exact_identifier_statements`](Self::exact_identifier_statements) are the statements that
+/// change that on MySQL and on MariaDB, which [`MYSQL_SCHEMA_SQL`](Self::MYSQL_SCHEMA_SQL) and
+/// [`MARIADB_SCHEMA_SQL`](Self::MARIADB_SCHEMA_SQL) hold for the default table prefix.
 pub struct SsfSqlSchema;
+
+const PROCESSED_SET: &str = "PROCESSED_SET";
+const REVOCATION: &str = "REVOCATION";
+const POLL_ACK: &str = "POLL_ACK";
 
 impl SsfSqlSchema {
     /// The default prefix of the table names.
@@ -34,6 +47,16 @@ impl SsfSqlSchema {
     /// The statements that create the tables of this release, with the default table prefix, as
     /// a script: `schema.sql` of the crate.
     pub const SCHEMA_SQL: &'static str = include_str!("../sql/schema.sql");
+
+    /// The statements that make MySQL compare the identifiers exactly, to run after those of
+    /// [`SCHEMA_SQL`](Self::SCHEMA_SQL) and on the tables of an installation that exists:
+    /// `schema-mysql.sql` of the crate.
+    pub const MYSQL_SCHEMA_SQL: &'static str = include_str!("../sql/schema-mysql.sql");
+
+    /// The statements that make MariaDB compare the identifiers exactly, to run after those of
+    /// [`SCHEMA_SQL`](Self::SCHEMA_SQL) and on the tables of an installation that exists:
+    /// `schema-mariadb.sql` of the crate.
+    pub const MARIADB_SCHEMA_SQL: &'static str = include_str!("../sql/schema-mariadb.sql");
 
     /// The migration scripts, oldest first: a fresh installation runs all of them, or
     /// [`SCHEMA_SQL`](Self::SCHEMA_SQL); an installation of an older release runs those it has
@@ -58,6 +81,14 @@ impl SsfSqlSchema {
 
     /// Where the versioned migration scripts are, for messages.
     pub const MIGRATION_LOCATION: &'static str = "sql/migration/ of easyssf-receiver-sqlx (SsfSqlSchema::MIGRATIONS)";
+
+    /// Where the statements for MySQL are, for messages.
+    pub const MYSQL_SCHEMA_LOCATION: &'static str =
+        "sql/schema-mysql.sql of easyssf-receiver-sqlx (SsfSqlSchema::MYSQL_SCHEMA_SQL)";
+
+    /// Where the statements for MariaDB are, for messages.
+    pub const MARIADB_SCHEMA_LOCATION: &'static str =
+        "sql/schema-mariadb.sql of easyssf-receiver-sqlx (SsfSqlSchema::MARIADB_SCHEMA_SQL)";
 
     /// The table prefix, checked: letters, digits, `_` and `.` only.
     pub fn valid_prefix(table_prefix: &str) -> Result<&str, String> {
@@ -84,17 +115,17 @@ impl SsfSqlSchema {
     ///
     /// If the prefix is not valid, see [`valid_prefix`](Self::valid_prefix).
     pub fn processed_set_table(table_prefix: &str) -> String {
-        Self::prefixed(table_prefix, "PROCESSED_SET")
+        Self::prefixed(table_prefix, PROCESSED_SET)
     }
 
     /// The name of the table of the [`SqlSsfTokenRevocationStore`](crate::SqlSsfTokenRevocationStore).
     pub fn revocation_table(table_prefix: &str) -> String {
-        Self::prefixed(table_prefix, "REVOCATION")
+        Self::prefixed(table_prefix, REVOCATION)
     }
 
     /// The name of the table of the [`SqlSsfPollAckStore`](crate::SqlSsfPollAckStore).
     pub fn poll_ack_table(table_prefix: &str) -> String {
-        Self::prefixed(table_prefix, "POLL_ACK")
+        Self::prefixed(table_prefix, POLL_ACK)
     }
 
     /// The statements that create the table of the dedup store.
@@ -150,14 +181,18 @@ impl SsfSqlSchema {
         ]
     }
 
-    /// Makes sure a table exists and has the columns of this release. `create` says whether to
-    /// create a missing table and to add missing columns to an existing one; `hint` is what else
-    /// the application could do, appended to the message of the error.
+    /// Makes sure a table exists, has the columns of this release and compares its identifiers
+    /// exactly. `create` says whether to create a missing table and to add missing columns to
+    /// an existing one; `hint` is what else the application could do, appended to the message
+    /// of the error. A table it creates gets the statements of
+    /// [`exact_identifier_statements`](Self::exact_identifier_statements) as well; one that
+    /// exists is not rebuilt, whatever `create` says: it is reported, see
+    /// [`require_exact_identifiers`](Self::require_exact_identifiers).
     ///
     /// # Errors
     ///
-    /// If the table does not exist or lacks a column and is not to be changed; the message
-    /// carries the statements to run.
+    /// If the table does not exist or lacks a column and is not to be changed, or if it takes
+    /// two identifiers for one; the message carries the statements to run.
     pub async fn prepare_table(
         db: &dyn SsfSqlOperations,
         table: &str,
@@ -184,11 +219,15 @@ impl SsfSqlSchema {
             for statement in create_statements {
                 db.execute(statement).await?;
             }
-            return Ok(());
+            let product = db.database_product_name().await?;
+            for statement in Self::exact_identifier_statements(table, product.as_deref()) {
+                db.execute(&statement).await?;
+            }
+            return Self::require_exact_identifiers(db, table).await;
         }
         let missing = Self::missing_upgrades(db, table, upgrades).await;
         if missing.is_empty() {
-            return Ok(());
+            return Self::require_exact_identifiers(db, table).await;
         }
         if !create {
             return Err(SsfSqlError::failed(
@@ -204,6 +243,219 @@ impl SsfSqlSchema {
                     return Err(error);
                 }
             }
+        }
+        Self::require_exact_identifiers(db, table).await
+    }
+
+    /// The statements that make a table compare its identifiers exactly, for a database that
+    /// does not by default. `table` is the name of a table of the stores, see
+    /// [`processed_set_table`](Self::processed_set_table),
+    /// [`revocation_table`](Self::revocation_table) and [`poll_ack_table`](Self::poll_ack_table);
+    /// `database_product_name` is what
+    /// [`SsfSqlOperations::database_product_name`] returns.
+    ///
+    /// The statement gives the identifier columns the character set `utf8mb4`, which keeps all
+    /// of Unicode, and a collation that compares by code point and does not ignore trailing
+    /// spaces, and the description of an error in the table of the acknowledgements the same
+    /// character set; it rebuilds the table. For `MySQL` the collation is `utf8mb4_0900_bin`
+    /// (MySQL 8.0 or newer), for `MariaDB` `utf8mb4_nopad_bin` (MariaDB 10.2 or newer). None
+    /// for any other database, and none for a table that is not one of the stores.
+    pub fn exact_identifier_statements(table: &str, database_product_name: Option<&str>) -> Vec<String> {
+        let (Some(collation), Some(id)) = (
+            Self::identifier_collation(database_product_name),
+            Self::id_column(table),
+        ) else {
+            return Vec::new();
+        };
+        let characters = format!(" CHARACTER SET utf8mb4 COLLATE {collation}");
+        let column = format!("VARCHAR(255){characters} NOT NULL");
+        // a table of an installation whose default character set is not Unicode keeps neither a
+        // jti outside of it nor a description that quotes one
+        let description = if table.ends_with(POLL_ACK) {
+            format!(", MODIFY ERROR_DESCRIPTION VARCHAR(1024){characters}")
+        } else {
+            String::new()
+        };
+        vec![format!(
+            "ALTER TABLE {table} MODIFY ISSUER {column}, MODIFY {id} {column}{description}"
+        )]
+    }
+
+    fn identifier_collation(database_product_name: Option<&str>) -> Option<&'static str> {
+        let name = database_product_name?;
+        if name.eq_ignore_ascii_case("MySQL") {
+            Some("utf8mb4_0900_bin")
+        } else if name.eq_ignore_ascii_case("MariaDB") {
+            Some("utf8mb4_nopad_bin")
+        } else {
+            None
+        }
+    }
+
+    /// The column that holds the identifier next to the issuer, `None` if the table is not one
+    /// of the stores.
+    fn id_column(table: &str) -> Option<&'static str> {
+        if table.ends_with(REVOCATION) {
+            Some("ID")
+        } else if table.ends_with(PROCESSED_SET) || table.ends_with(POLL_ACK) {
+            Some("JTI")
+        } else {
+            None
+        }
+    }
+
+    /// Checks that a table tells two identifiers apart, see
+    /// [`compares_identifiers_exactly`](Self::compares_identifiers_exactly).
+    /// [`prepare_table`](Self::prepare_table) calls it; an application that does not prepare
+    /// the tables calls it on startup for each of the three. A table is never rebuilt on the
+    /// way: an installation that exists schedules that itself.
+    ///
+    /// # Errors
+    ///
+    /// If the table treats distinct identifiers as equal, with the statements that change it
+    /// on MySQL and MariaDB, or if the probe fails, as it does on a character set that does
+    /// not keep its characters.
+    pub async fn require_exact_identifiers(db: &dyn SsfSqlOperations, table: &str) -> Result<(), SsfSqlError> {
+        match Self::compares_identifiers_exactly(db, table).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                let (message, sqlstate) = match &error {
+                    SsfSqlError::Failed { message, sqlstate, .. } => (message.clone(), sqlstate.clone()),
+                    SsfSqlError::DuplicateKey { .. } => (error.to_string(), None),
+                };
+                return Err(SsfSqlError::failed(
+                    "",
+                    format!(
+                        "Could not check Unicode support in {table}. {message} For character set errors see {} or {}.",
+                        Self::MYSQL_SCHEMA_LOCATION,
+                        Self::MARIADB_SCHEMA_LOCATION
+                    ),
+                    sqlstate,
+                ));
+            }
+        }
+        // the statements for this table, which the scripts hold for the default prefix
+        let product = db.database_product_name().await?;
+        let statements = Self::exact_identifier_statements(table, product.as_deref());
+        let run = if statements.is_empty() {
+            String::new()
+        } else {
+            format!("Run: {}; ", statements.join("; "))
+        };
+        Err(SsfSqlError::failed(
+            "",
+            format!(
+                "The table {table} must compare ISSUER and {} exactly, including case, accents and trailing spaces. {run}See {} or {}.",
+                Self::id_column(table).unwrap_or("its identifier"),
+                Self::MYSQL_SCHEMA_LOCATION,
+                Self::MARIADB_SCHEMA_LOCATION
+            ),
+            None,
+        ))
+    }
+
+    /// Inserts a temporary row to find out how the database compares both keys of a table. A
+    /// `jti` is case-sensitive (RFC 7519, section 4.1.7) and compared code point for code
+    /// point, without Unicode Normalization (section 7.1): the probe is looked for under names
+    /// that differ in case, in an accent, in the way the accent is written, in a trailing
+    /// space and in a zero-width space. It holds a character outside of the Basic Multilingual
+    /// Plane, to check that the columns keep it, the description of an error included.
+    ///
+    /// Returns whether the database tells the probe from every variant.
+    ///
+    /// # Errors
+    ///
+    /// If the table is not one of the stores, or if the probe cannot be stored or queried.
+    pub async fn compares_identifiers_exactly(db: &dyn SsfSqlOperations, table: &str) -> Result<bool, SsfSqlError> {
+        let Some(id) = Self::id_column(table) else {
+            return Err(SsfSqlError::failed(
+                "",
+                format!("Not a table of the easyssf receiver: {table}"),
+                None,
+            ));
+        };
+        // with an accent, written as one character, and a character outside of the Basic
+        // Multilingual Plane, which utf8mb3 of MySQL and MariaDB does not keep
+        let tail = format!("-\u{1F511}-{}", uuid::Uuid::new_v4());
+        let probe = format!("easyssf-prob\u{e9}{tail}");
+        let others = [
+            probe.to_uppercase(),
+            // NOCASE of SQLite folds the letters of ASCII only, and leaves the accent
+            probe.to_ascii_uppercase(),
+            format!("easyssf-probe{tail}"),
+            format!("easyssf-probe\u{301}{tail}"),
+            format!("{probe} "),
+            format!("easyssf-\u{200B}prob\u{e9}{tail}"),
+        ];
+        let result = async {
+            Self::insert_probe(db, table, &probe).await?;
+            let count = format!("SELECT COUNT(*) FROM {table} WHERE ");
+            let found = db
+                .query(
+                    &format!("{count}ISSUER = ? AND {id} = ?"),
+                    Some(1),
+                    &[probe.as_str().into(), probe.as_str().into()],
+                )
+                .await?;
+            if found.first().and_then(|row| row.i64(0)) != Some(1) {
+                return Err(SsfSqlError::failed(
+                    "",
+                    format!(
+                        "Could not tell how the table {table} of the easyssf receiver compares identifiers: the row inserted to find out is gone"
+                    ),
+                    None,
+                ));
+            }
+            let among = format!(" IN ({})", vec!["?"; others.len()].join(", "));
+            let mut args: Vec<SsfSqlValue> = vec![probe.as_str().into()];
+            args.extend(others.iter().map(|other| SsfSqlValue::from(other.as_str())));
+            args.extend(others.iter().map(|other| SsfSqlValue::from(other.as_str())));
+            args.push(probe.as_str().into());
+            let taken = db
+                .query(
+                    &format!("{count}(ISSUER = ? AND {id}{among}) OR (ISSUER{among} AND {id} = ?)"),
+                    Some(1),
+                    &args,
+                )
+                .await?;
+            Ok(taken.first().and_then(|row| row.i64(0)) == Some(0))
+        }
+        .await;
+        // the probe leaves no row behind, whatever became of it
+        let _ = db
+            .update(
+                &format!("DELETE FROM {table} WHERE ISSUER = ? AND {id} = ?"),
+                &[probe.as_str().into(), probe.as_str().into()],
+            )
+            .await;
+        result
+    }
+
+    async fn insert_probe(db: &dyn SsfSqlOperations, table: &str, probe: &str) -> Result<(), SsfSqlError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        if table.ends_with(PROCESSED_SET) {
+            db.update(
+                &format!("INSERT INTO {table} (ISSUER, JTI, STATE, STATE_CHANGED_AT) VALUES (?, ?, 'PROCESSED', ?)"),
+                &[probe.into(), probe.into(), now.into()],
+            )
+            .await?;
+        } else if table.ends_with(REVOCATION) {
+            db.update(
+                &format!("INSERT INTO {table} (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES ('PROBE', ?, ?, ?, ?)"),
+                &[probe.into(), probe.into(), now.into(), (now + 60_000).into()],
+            )
+            .await?;
+        } else {
+            db.update(
+                &format!(
+                    "INSERT INTO {table} (ISSUER, JTI, ERROR_CODE, ERROR_DESCRIPTION, RECORDED_AT) VALUES (?, ?, 'invalid_request', ?, ?)"
+                ),
+                &[probe.into(), probe.into(), probe.into(), now.into()],
+            )
+            .await?;
         }
         Ok(())
     }
@@ -278,6 +530,31 @@ mod tests {
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect();
         assert_eq!(SsfSqlSchema::statements(SsfSqlSchema::SCHEMA_SQL), expected);
+    }
+
+    #[test]
+    fn schema_files_for_mysql_and_mariadb_match_the_statements_that_make_them_compare_identifiers_exactly() {
+        let tables = [
+            SsfSqlSchema::processed_set_table(SsfSqlSchema::DEFAULT_TABLE_PREFIX),
+            SsfSqlSchema::revocation_table(SsfSqlSchema::DEFAULT_TABLE_PREFIX),
+            SsfSqlSchema::poll_ack_table(SsfSqlSchema::DEFAULT_TABLE_PREFIX),
+        ];
+        for (database, script, collation) in [
+            ("MySQL", SsfSqlSchema::MYSQL_SCHEMA_SQL, "utf8mb4_0900_bin"),
+            ("MariaDB", SsfSqlSchema::MARIADB_SCHEMA_SQL, "utf8mb4_nopad_bin"),
+        ] {
+            let expected: Vec<String> = tables
+                .iter()
+                .flat_map(|table| SsfSqlSchema::exact_identifier_statements(table, Some(database)))
+                .collect();
+            assert_eq!(expected.len(), 3, "{database}");
+            assert_eq!(SsfSqlSchema::statements(script), expected, "{database}");
+            assert!(expected.iter().all(|statement| statement.contains(collation)));
+        }
+        assert!(SsfSqlSchema::exact_identifier_statements(&tables[0], Some("PostgreSQL")).is_empty());
+        assert!(SsfSqlSchema::exact_identifier_statements(&tables[0], Some("SQLite")).is_empty());
+        assert!(SsfSqlSchema::exact_identifier_statements(&tables[0], None).is_empty());
+        assert!(SsfSqlSchema::exact_identifier_statements("SOME_TABLE", Some("MySQL")).is_empty());
     }
 
     #[test]

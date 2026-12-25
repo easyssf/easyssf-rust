@@ -58,8 +58,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   verified by hand against the compose setup in `examples/keycloak`, see `examples/AGENTS.md`
   before starting it.
 - The tests need no network and no Docker: `TestTransmitter` answers in-process and the sqlx tests
-  run on SQLite in memory. `EASYSSF_DATABASE_TESTS=true` with `EASYSSF_POSTGRES_URL` and
-  `EASYSSF_MYSQL_URL` runs the store tests on those databases as well (CI does, in the `database`
+  run on SQLite in memory. `EASYSSF_DATABASE_TESTS=true` with `EASYSSF_POSTGRES_URL`,
+  `EASYSSF_MYSQL_URL` and `EASYSSF_MARIADB_URL` runs the store tests on those databases as well (CI does, in the `database`
   job). Run them when the SQL or the schema changes, and say so.
 - `TestTransmitter::new()` shares one 2048 bit key per process: generating one takes long enough
   that the tests would crawl otherwise. `TestSigningKey::generate` always makes a fresh key, for
@@ -75,8 +75,17 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
 - Port a Java type with its tests, the negative tests (the SET that must be rejected) before the
   positive ones, and keep the test names as sentences in snake_case
   (`rejects_set_signed_with_unknown_key`) so that the three suites can be compared.
-- `schema.sql` and `migration/*.sql` of `easyssf-receiver-sqlx` are copies of the Java files, byte
-  for byte; CI compares them. Change them in the Java repository first.
+- `schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of
+  `easyssf-receiver-sqlx` are copies of the Java files, byte for byte; CI compares them with the
+  `main` branch of the Java repository, so the `schema` job fails when Java changes them: port the
+  change then. Change them in the Java repository first.
+- Identifier columns (`ISSUER`, `JTI`, `ID`) are compared exactly. `schema.sql` cannot say so in
+  standard SQL, so `SsfSqlSchema::exact_identifier_statements` holds the statements MySQL and
+  MariaDB need on top (the two scripts, checked against it by a test). `SsfSqlSchema::prepare_table`
+  runs them when it creates a table, leaves an existing one alone and ends with
+  `require_exact_identifiers` (the Java stores check in their constructor; the Rust constructors do
+  not touch the database). A new table with an identifier column gets all of it, and a row for the
+  probe in `compares_identifiers_exactly`.
 
 ## Code conventions
 

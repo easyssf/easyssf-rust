@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use easyssf_receiver::revocation::{SsfTokenClaims, SsfTokenRevocationStore};
 use easyssf_receiver::{BoxError, Clock, system_clock};
+use sha2::{Digest, Sha256};
 
 use crate::cleanup::SsfExpiringStore;
 use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
@@ -29,6 +30,9 @@ fn from_millis(millis: i64) -> SystemTime {
 /// [`SsfTokenRevocationStore`] that keeps revocations in a database table, so that all instances
 /// of a resource server reject the access tokens of a revoked session or subject, whichever
 /// instance received the event. Sessions and subjects are keyed by the issuer of their tokens.
+/// An issuer or an id a column cannot keep, one longer than 255 characters for instance, is kept
+/// as its SHA-256, so that it is revoked like any other; the column `KIND` says which of the two
+/// a row holds that way.
 ///
 /// Checking an access token takes one query on the primary key of the table. Revocations are
 /// removed after the time to live: the store deletes them when it is written to, and
@@ -41,9 +45,63 @@ pub struct SqlSsfTokenRevocationStore {
     clock: Clock,
 }
 
+/// What the table keeps for an issuer or an id: the text itself, or its SHA-256 where a column
+/// cannot keep the text, as it is longer than 255 characters or holds U+0000, which PostgreSQL
+/// takes in no text column. A revocation that could not be written would not take effect, and
+/// its SET would be delivered again for good. Neither the id of a session nor a subject has a
+/// length limit (OpenID Connect Core 1.0, section 2, limits a `sub` to 255 ASCII characters,
+/// other identifiers of a subject are not limited).
+///
+/// The Java library measures and hashes the text as UTF-16, and so does this: the applications
+/// of both find each other's rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    /// The text, or the SHA-256 in hexadecimal digits.
+    text: String,
+    /// Whether it is the SHA-256.
+    hashed: bool,
+}
+
+impl Kept {
+    /// The length of the columns `ISSUER` and `ID`, in UTF-16 code units.
+    const MAX_LENGTH: usize = 255;
+
+    fn of(value: &str) -> Self {
+        if value.encode_utf16().count() <= Self::MAX_LENGTH && !value.contains('\0') {
+            return Self {
+                text: value.to_owned(),
+                hashed: false,
+            };
+        }
+        // the UTF-16 code units, two bytes each, the high one first
+        let units: Vec<u8> = value.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        Self {
+            text: Sha256::digest(&units)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            hashed: true,
+        }
+    }
+}
+
 impl SqlSsfTokenRevocationStore {
     const SESSION: &'static str = "SESSION";
     const SUBJECT: &'static str = "SUBJECT";
+
+    /// The kind of a row, which also says what the row keeps as a SHA-256, see [`Kept`]:
+    /// `SESSION`, `SESSION/ID`, `SESSION/ISS` or `SESSION/ISS+ID`. A row with text as it is and
+    /// one with a SHA-256 are of different kinds that way, so that no text is taken for the
+    /// SHA-256 of another one, whatever it looks like, and the rows of earlier releases, which
+    /// kept all text as it is, are found as before.
+    fn kind(kind: &str, issuer: &Kept, id: &Kept) -> String {
+        match (issuer.hashed, id.hashed) {
+            (true, true) => format!("{kind}/ISS+ID"),
+            (true, false) => format!("{kind}/ISS"),
+            (false, true) => format!("{kind}/ID"),
+            (false, false) => kind.to_owned(),
+        }
+    }
 
     /// A store on the table with the given prefix that remembers a revocation for `ttl`, at
     /// least the maximum access token lifetime.
@@ -73,7 +131,8 @@ impl SqlSsfTokenRevocationStore {
         self
     }
 
-    /// Makes sure the table exists, see [`SsfSqlSchema::prepare_table`].
+    /// Makes sure the table exists and tells an identifier from one that differs in case or
+    /// accents, see [`SsfSqlSchema::prepare_table`].
     pub async fn prepare_table(&self, create: bool, hint: Option<&str>) -> Result<(), SsfSqlError> {
         SsfSqlSchema::prepare_table(
             &*self.db,
@@ -90,6 +149,9 @@ impl SqlSsfTokenRevocationStore {
         if issuer.trim().is_empty() || id.trim().is_empty() {
             return Err("issuer and id must not be empty".into());
         }
+        let (issuer, id) = (Kept::of(issuer), Kept::of(id));
+        let kind = Self::kind(kind, &issuer, &id);
+        let (kind, issuer, id) = (kind.as_str(), issuer.text.as_str(), id.text.as_str());
         let now = (self.clock)();
         self.purge_expired().await?;
         let expires_at = millis(now + self.ttl);
@@ -190,15 +252,16 @@ impl SsfTokenRevocationStore for SqlSsfTokenRevocationStore {
             "SELECT REVOKED_AT FROM {} WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?",
             self.table
         );
+        let (issuer, subject) = (Kept::of(issuer), Kept::of(subject));
         let rows = self
             .db
             .query(
                 &query,
                 Some(1),
                 &[
-                    Self::SUBJECT.into(),
-                    issuer.into(),
-                    subject.into(),
+                    Self::kind(Self::SUBJECT, &issuer, &subject).into(),
+                    issuer.text.into(),
+                    subject.text.into(),
                     millis((self.clock)()).into(),
                 ],
             )
@@ -214,16 +277,19 @@ impl SsfTokenRevocationStore for SqlSsfTokenRevocationStore {
             return Ok(false);
         }
         let mut conditions = Vec::new();
-        let mut args: Vec<SsfSqlValue> = vec![millis((self.clock)()).into(), issuer.as_str().into()];
+        let issuer = Kept::of(issuer);
+        let mut args: Vec<SsfSqlValue> = vec![millis((self.clock)()).into(), issuer.text.as_str().into()];
         if let Some(session_id) = &claims.session_id {
+            let session_id = Kept::of(session_id);
             conditions.push("(KIND = ? AND ID = ?)");
-            args.push(Self::SESSION.into());
-            args.push(session_id.as_str().into());
+            args.push(Self::kind(Self::SESSION, &issuer, &session_id).into());
+            args.push(session_id.text.into());
         }
         if let Some(subject) = &claims.subject {
+            let subject = Kept::of(subject);
             conditions.push("(KIND = ? AND ID = ?)");
-            args.push(Self::SUBJECT.into());
-            args.push(subject.as_str().into());
+            args.push(Self::kind(Self::SUBJECT, &issuer, &subject).into());
+            args.push(subject.text.into());
         }
         let query = format!(
             "SELECT KIND, REVOKED_AT FROM {} WHERE EXPIRES_AT > ? AND ISSUER = ? AND ({})",
@@ -233,7 +299,7 @@ impl SsfTokenRevocationStore for SqlSsfTokenRevocationStore {
         let rows = self.db.query(&query, None, &args).await?;
         let issued_at = claims.issued_at.map(millis);
         Ok(rows.iter().any(|row| {
-            row.string(0).as_deref() == Some(Self::SESSION)
+            row.string(0).is_some_and(|kind| kind.starts_with(Self::SESSION))
                 || issued_at.is_none_or(|iat| row.i64(1).is_some_and(|revoked_at| iat <= revoked_at))
         }))
     }
@@ -248,5 +314,39 @@ impl SsfExpiringStore for SqlSsfTokenRevocationStore {
 
     fn name(&self) -> &'static str {
         "SqlSsfTokenRevocationStore"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_a_column_cannot_keep_is_kept_as_the_sha256_of_its_utf16_code_units() {
+        assert_eq!(
+            Kept::of("session-1"),
+            Kept {
+                text: "session-1".to_owned(),
+                hashed: false
+            }
+        );
+        assert!(!Kept::of(&"k".repeat(255)).hashed);
+        // as the Java library keeps it: SHA-256 of the UTF-16 code units, high byte first
+        let long = Kept::of(&"s".repeat(300));
+        assert!(long.hashed);
+        assert_eq!(
+            long.text,
+            "d7461b444dfad14e0f5c7a27f9dda13c04df7eded2f9e1e29b20233a2df268ba"
+        );
+        let nul = Kept::of("session-\0-1");
+        assert!(nul.hashed);
+        assert_ne!(nul, Kept::of("session-\0-2"));
+        // 128 characters outside of the Basic Multilingual Plane are 256 code units
+        assert!(Kept::of(&"\u{1F600}".repeat(128)).hashed);
+        assert!(!Kept::of(&"\u{1F600}".repeat(127)).hashed);
+        assert_eq!(
+            Kept::of(&"\u{1F600}".repeat(128)).text,
+            "69788a834f164ac5a37e97a8c99f435a3f7f49a71cffcdf47a126aca41476fc0"
+        );
     }
 }
