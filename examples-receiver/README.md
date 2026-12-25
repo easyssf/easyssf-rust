@@ -27,7 +27,7 @@ creates a new one on its next start.
 ## 1. Start Keycloak
 
 ```sh
-cd examples/keycloak
+cd examples-receiver/keycloak
 docker compose up
 ```
 

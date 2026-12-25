@@ -375,10 +375,10 @@ was refused.
 
 ## Examples
 
-[`examples/`](examples) has the port of the Spring Boot examples: a resource server and an OIDC
+[`examples-receiver/`](examples-receiver) has the port of the Spring Boot examples: a resource server and an OIDC
 client on axum that receive events from a Keycloak transmitter (with the Docker Compose setup for
 Keycloak), and a SCIM provisioning example that mirrors `Users` from SCIM Events against the
-in-process `TestTransmitter`. See [`examples/README.md`](examples/README.md).
+in-process `TestTransmitter`. See [`examples-receiver/README.md`](examples-receiver/README.md).
 
 ## Build
 

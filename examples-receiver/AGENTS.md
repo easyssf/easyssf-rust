@@ -1,4 +1,4 @@
-# examples
+# examples-receiver
 
 A resource server and an OIDC client that receive events from a Keycloak transmitter, with a
 Docker Compose setup for Keycloak, and a SCIM provisioning example that runs without Keycloak
