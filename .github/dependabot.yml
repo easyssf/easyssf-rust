@@ -1,7 +1,7 @@
 # Keeps the Cargo dependencies of the workspace and the GitHub Actions current. Not covered: the
-# postgres and mysql service containers of ci.yml, and the Keycloak of examples/keycloak/compose.yaml,
-# which is the same file as in the Java and Go repositories and moves with them; check the registries
-# for a new release by hand.
+# postgres and mysql service containers of ci.yml, and the Keycloak of
+# examples-receiver/keycloak/compose.yaml, which is the same file as in the Java and Go repositories and
+# moves with them; check the registries for a new release by hand.
 version: 2
 updates:
   - package-ecosystem: cargo

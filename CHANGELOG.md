@@ -41,6 +41,11 @@ level, which is why the line starts at 0.6.0. Below 1.0 a minor version may brea
   `SsfSqlOperations::database_product_name` is a new method with a default (`None`);
   `SqlxSsfSqlOperations` answers it and tells MariaDB from MySQL by the version of the server.
 
+### Changed
+
+- The directory `examples/` is `examples-receiver/`, to make room for the examples of a
+  transmitter. The crates in it keep their names.
+
 ### Fixed
 
 - A session, a subject or an issuer that the revocation table cannot keep, longer than 255

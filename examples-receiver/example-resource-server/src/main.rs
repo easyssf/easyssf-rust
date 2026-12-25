@@ -2,7 +2,7 @@
 //! The SSF receiver adds the push endpoint and rejects the access tokens of sessions the identity
 //! provider revoked. The identity provider is both the issuer of the access tokens and the SSF
 //! transmitter: any transmitter that supports CAEP session-revoked events does; the defaults fit
-//! the Keycloak of `examples/keycloak`.
+//! the Keycloak of `examples-receiver/keycloak`.
 //!
 //! ```sh
 //! cargo run -p example-resource-server                     # PUSH stream of example-resource-server
