@@ -1,7 +1,7 @@
 //! `AbstractJdbcSsfStoresTests` and `DataSourceSsfJdbcOperationsTests` of the Java library, on
-//! SQLite always, and on PostgreSQL and MySQL when `EASYSSF_DATABASE_TESTS=true` and
-//! `EASYSSF_POSTGRES_URL` / `EASYSSF_MYSQL_URL` name the databases (features `postgres`,
-//! `mysql`).
+//! SQLite always, and on PostgreSQL, MySQL and MariaDB when `EASYSSF_DATABASE_TESTS=true` and
+//! `EASYSSF_POSTGRES_URL` / `EASYSSF_MYSQL_URL` / `EASYSSF_MARIADB_URL` name the databases
+//! (features `postgres`, `mysql`; MariaDB runs on the driver of MySQL).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -43,7 +43,7 @@ impl TestClock {
     }
 }
 
-/// Serialises the tests on PostgreSQL and MySQL: cargo runs the tests in parallel, and these two
+/// Serialises the tests on PostgreSQL, MySQL and MariaDB: cargo runs the tests in parallel, and these
 /// databases are shared by all of them, each dropping and creating the same tables. SQLite is in
 /// memory and private to the test, so the default run stays parallel.
 static SHARED_DATABASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -94,6 +94,16 @@ async fn databases() -> Databases {
             drop_tables(&SqlxSsfSqlOperations::mysql(pool.clone())).await;
             all.push(("mysql", Arc::new(SqlxSsfSqlOperations::mysql(pool))));
         }
+        #[cfg(feature = "mysql")]
+        if let Ok(url) = std::env::var("EASYSSF_MARIADB_URL") {
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(4)
+                .connect(&url)
+                .await
+                .unwrap();
+            drop_tables(&SqlxSsfSqlOperations::mysql(pool.clone())).await;
+            all.push(("mariadb", Arc::new(SqlxSsfSqlOperations::mysql(pool))));
+        }
     }
     Databases {
         databases: all.into_iter(),
@@ -113,14 +123,94 @@ async fn drop_tables(db: &dyn SsfSqlOperations) {
     }
 }
 
+const TABLES: [&str; 3] = ["EASYSSF_PROCESSED_SET", "EASYSSF_REVOCATION", "EASYSSF_POLL_ACK"];
+
+const ISSUER: &str = "https://t.example";
+
 async fn create_tables(db: &dyn SsfSqlOperations) {
     for statement in SsfSqlSchema::statements(SsfSqlSchema::SCHEMA_SQL) {
         db.execute(&statement).await.unwrap();
     }
+    // what MySQL and MariaDB need on top, schema-mysql.sql and schema-mariadb.sql
+    for table in TABLES {
+        migrate_identifiers(db, table).await;
+    }
+}
+
+async fn migrate_identifiers(db: &dyn SsfSqlOperations, table: &str) {
+    let product = db.database_product_name().await.unwrap();
+    for statement in SsfSqlSchema::exact_identifier_statements(table, product.as_deref()) {
+        db.execute(&statement).await.unwrap();
+    }
+}
+
+async fn count(db: &dyn SsfSqlOperations, table: &str) -> i64 {
+    let rows = db
+        .query(&format!("SELECT COUNT(*) FROM {table}"), Some(1), &[])
+        .await
+        .unwrap();
+    rows[0].i64(0).unwrap()
+}
+
+/// The types of a column that keeps 255 characters and takes two different texts for the same:
+/// the first without regard to case, as the default collation of MySQL does, the others in what
+/// else the database has to offer.
+async fn types_that_compare_inexactly(name: &str, db: &dyn SsfSqlOperations) -> Vec<&'static str> {
+    match name {
+        // without regard to case; without regard to trailing spaces
+        "sqlite" => vec!["VARCHAR(255) COLLATE NOCASE", "VARCHAR(255) COLLATE RTRIM"],
+        "postgres" => {
+            // PostgreSQL compares exactly unless a column is given a collation that does not
+            db.execute(
+                "CREATE COLLATION IF NOT EXISTS EASYSSF_IGNORES_CASE (provider = icu, locale = 'und-u-ks-level1', deterministic = false)",
+            )
+            .await
+            .unwrap();
+            // sensitive to case and accents, but takes the two ways to write a letter with an
+            // accent for the same
+            db.execute(
+                "CREATE COLLATION IF NOT EXISTS EASYSSF_UNICODE (provider = icu, locale = 'und', deterministic = false)",
+            )
+            .await
+            .unwrap();
+            vec![
+                "VARCHAR(255) COLLATE EASYSSF_IGNORES_CASE",
+                "VARCHAR(255) COLLATE EASYSSF_UNICODE",
+            ]
+        }
+        // the default collation of MySQL 8, named so that the test does not depend on the one of
+        // the server; the binary one of MySQL 5.7, which ignores trailing spaces; one that is
+        // sensitive to case and accents, but takes the two ways to write a letter with an accent
+        // for the same; and the character sets of an old installation, which do not keep every
+        // identifier: latin1 cannot be compared with one outside of it, ascii does not keep the
+        // accent of the probe, utf8mb3 no character outside of the Basic Multilingual Plane
+        "mysql" => vec![
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs",
+            "VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_bin",
+            "VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin",
+            "VARCHAR(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_bin",
+        ],
+        // the same on MariaDB, whose default collation before 11.5 is utf8mb4_general_ci
+        "mariadb" => vec![
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci",
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            "VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_nopad_as_cs",
+            "VARCHAR(255) CHARACTER SET latin1 COLLATE latin1_bin",
+            "VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin",
+            "VARCHAR(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_nopad_bin",
+        ],
+        other => panic!("{other}"),
+    }
 }
 
 fn token(jti: &str) -> SsfEventToken {
-    let claims = json!({ "jti": jti, "iss": "https://t.example", "iat": 1, "events": { "e": {} } });
+    token_of(ISSUER, jti)
+}
+
+fn token_of(issuer: &str, jti: &str) -> SsfEventToken {
+    let claims = json!({ "jti": jti, "iss": issuer, "iat": 1, "events": { "e": {} } });
     SsfEventToken::from_claims(claims.as_object().unwrap().clone()).unwrap()
 }
 
@@ -140,6 +230,9 @@ async fn migration_scripts_lead_to_the_current_schema() {
             for statement in SsfSqlSchema::statements(migration.sql) {
                 db.execute(&statement).await.unwrap_or_else(|e| panic!("{name}: {e}"));
             }
+        }
+        for table in TABLES {
+            migrate_identifiers(&*db, table).await;
         }
         let upgrades = SsfSqlSchema::processed_set_upgrades(PREFIX);
         assert!(
@@ -164,6 +257,7 @@ async fn missing_columns_are_added_where_tables_may_be_created_and_reported_othe
         for statement in SsfSqlSchema::statements(SsfSqlSchema::MIGRATIONS[0].sql) {
             db.execute(&statement).await.unwrap();
         }
+        migrate_identifiers(&*db, "EASYSSF_PROCESSED_SET").await;
         let store = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
         let error = store
             .prepare_table(false, Some("do something"))
@@ -197,6 +291,7 @@ async fn table_of_0dot3dot0_is_upgraded_by_renaming_the_column() {
                 db.execute(&statement).await.unwrap();
             }
         }
+        migrate_identifiers(&*db, "EASYSSF_PROCESSED_SET").await;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -800,5 +895,590 @@ async fn reports_duplicate_keys_missing_tables_and_other_failures() {
         assert_eq!(rows[0].string(0).as_deref(), Some("j"));
         assert_eq!(rows[0].i64(1), Some(1));
         assert_eq!(rows[0].columns[2], SsfSqlValue::Null);
+    }
+}
+
+async fn seen_before(store: &SqlSsfJtiDedupStore, set: &SsfEventToken) -> bool {
+    match store.claim(set).await.unwrap() {
+        SsfJtiClaim::Processed => true,
+        claim => {
+            assert!(claim.is_granted());
+            store.processed(set, claim).await.unwrap();
+            false
+        }
+    }
+}
+
+fn jtis(pending: Vec<SsfPendingAck>) -> Vec<String> {
+    let mut jtis: Vec<String> = pending.into_iter().map(|ack| ack.jti).collect();
+    jtis.sort();
+    jtis
+}
+
+#[tokio::test]
+async fn sets_whose_identifiers_differ_only_in_case_or_accents_are_different_sets() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let store = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
+        // RFC 7519, section 4.1.7: a jti is a case-sensitive string
+        assert!(!seen_before(&store, &token("order-A")).await, "{name}");
+        assert!(!seen_before(&store, &token("order-a")).await, "{name}");
+        assert!(!seen_before(&store, &token("ord\u{e9}r-a")).await, "{name}");
+        assert!(
+            !seen_before(&store, &token_of("https://T.example", "order-A")).await,
+            "{name}"
+        );
+        assert_eq!(count(&*db, "EASYSSF_PROCESSED_SET").await, 4, "{name}");
+        assert!(seen_before(&store, &token("order-a")).await, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn acknowledgements_whose_identifiers_differ_only_in_case_are_kept_and_removed_apart() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let store = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        store.record(ISSUER, SsfPendingAck::ack("order-A")).await.unwrap();
+        store.record(ISSUER, SsfPendingAck::ack("order-a")).await.unwrap();
+        store
+            .record("https://T.example", SsfPendingAck::ack("order-A"))
+            .await
+            .unwrap();
+        assert_eq!(
+            jtis(store.pending(ISSUER, 10).await.unwrap()),
+            ["order-A", "order-a"],
+            "{name}"
+        );
+        store.remove(ISSUER, &["order-A".to_owned()]).await.unwrap();
+        assert_eq!(jtis(store.pending(ISSUER, 10).await.unwrap()), ["order-a"], "{name}");
+        assert_eq!(store.size("https://T.example").await.unwrap(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn revocation_of_a_session_does_not_revoke_one_whose_id_differs_only_in_case() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let store =
+            SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600)).with_clock(clock.clock());
+        store.revoke_session(ISSUER, "session-A").await.unwrap();
+        store.revoke_subject(ISSUER, "Alice", clock.now()).await.unwrap();
+        assert!(store.is_session_revoked(ISSUER, "session-A").await.unwrap(), "{name}");
+        assert!(!store.is_session_revoked(ISSUER, "session-a").await.unwrap(), "{name}");
+        assert!(
+            !store
+                .is_session_revoked("https://T.example", "session-A")
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        assert!(
+            store.subject_revoked_at(ISSUER, "alice").await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(
+            store.subject_revoked_at(ISSUER, "Alice").await.unwrap().is_some(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn existing_tables_require_explicit_collation_changes() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let creates = [
+            SsfSqlSchema::create_processed_set_table(PREFIX),
+            SsfSqlSchema::create_revocation_table(PREFIX),
+            SsfSqlSchema::create_poll_ack_table(PREFIX),
+        ];
+        let changeable = name == "mysql" || name == "mariadb";
+        let types = types_that_compare_inexactly(name, &*db).await;
+        assert!(!types.is_empty());
+        for column_type in types {
+            for (table, create) in TABLES.iter().zip(&creates) {
+                let what = format!("{name}: {table} as {column_type}");
+                assert!(
+                    SsfSqlSchema::compares_identifiers_exactly(&*db, table).await.unwrap(),
+                    "{what}"
+                );
+                db.execute(&format!("DROP TABLE {table}")).await.unwrap();
+                // the table as a database with such a collation creates it
+                for statement in create {
+                    let mut statement = statement.clone();
+                    for column in ["ISSUER", "JTI", "ID"] {
+                        statement = statement.replace(
+                            &format!(" {column} VARCHAR(255) NOT NULL"),
+                            &format!(" {column} {column_type} NOT NULL"),
+                        );
+                    }
+                    db.execute(&statement).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+                // even where tables may be created, startup does not rebuild one that exists
+                let error = SsfSqlSchema::prepare_table(&*db, table, create, &[], true, None)
+                    .await
+                    .expect_err(&what)
+                    .to_string();
+                assert!(error.contains(table), "{what}: {error}");
+                assert!(
+                    error.contains("schema-mysql.sql") && error.contains("schema-mariadb.sql"),
+                    "{what}: {error}"
+                );
+                // the statements as they are run, not as a list is printed
+                assert!(!error.contains("[ALTER"), "{what}: {error}");
+                if changeable {
+                    assert!(
+                        error.contains("Could not check Unicode support")
+                            || error.contains(&format!("Run: ALTER TABLE {table} MODIFY ISSUER")),
+                        "{what}: {error}"
+                    );
+                }
+                assert_eq!(count(&*db, table).await, 0, "{what}");
+                if changeable {
+                    migrate_identifiers(&*db, table).await;
+                    assert!(
+                        SsfSqlSchema::compares_identifiers_exactly(&*db, table).await.unwrap(),
+                        "{what}"
+                    );
+                } else {
+                    db.execute(&format!("DROP TABLE {table}")).await.unwrap();
+                }
+                SsfSqlSchema::prepare_table(&*db, table, create, &[], true, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+        }
+    }
+}
+
+/// Fails the statements that contain a text as a database does that takes too long.
+struct TimingOut {
+    db: Arc<dyn SsfSqlOperations>,
+    failing: &'static str,
+}
+
+impl TimingOut {
+    fn fail(&self, sql: &str) -> Result<(), SsfSqlError> {
+        if sql.contains(self.failing) {
+            return Err(SsfSqlError::failed(sql, "Query timed out", Some("HYT00".to_owned())));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SsfSqlOperations for TimingOut {
+    async fn update(&self, sql: &str, args: &[SsfSqlValue]) -> Result<u64, SsfSqlError> {
+        self.fail(sql)?;
+        self.db.update(sql, args).await
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+        max_rows: Option<usize>,
+        args: &[SsfSqlValue],
+    ) -> Result<Vec<SsfSqlRow>, SsfSqlError> {
+        self.fail(sql)?;
+        self.db.query(sql, max_rows, args).await
+    }
+
+    async fn execute(&self, sql: &str) -> Result<(), SsfSqlError> {
+        panic!("The table must not be changed: {sql}");
+    }
+
+    async fn table_exists(&self, table: &str) -> Result<bool, SsfSqlError> {
+        self.db.table_exists(table).await
+    }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        Ok(Some("MySQL".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn probe_that_fails_for_another_reason_than_its_characters_does_not_pass_for_a_table_to_change() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let table = SsfSqlSchema::poll_ack_table(PREFIX);
+        for failing in ["INSERT", " IN ("] {
+            let timing_out = TimingOut {
+                db: db.clone(),
+                failing,
+            };
+            let create = SsfSqlSchema::create_poll_ack_table(PREFIX);
+            let error = SsfSqlSchema::prepare_table(&timing_out, &table, &create, &[], true, None)
+                .await
+                .expect_err(failing);
+            assert_eq!(error.sqlstate(), Some("HYT00"), "{name}: {failing}");
+            let message = error.to_string();
+            assert!(
+                message.contains("Could not check Unicode support") && message.contains("Query timed out"),
+                "{name}: {message}"
+            );
+            assert!(!message.contains("ALTER TABLE"), "{name}: {message}");
+            // the probe leaves no row behind
+            assert_eq!(count(&*db, &table).await, 0, "{name}: {failing}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn identifiers_outside_of_the_basic_multilingual_plane_are_kept() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        // "one" and U+1F600, which utf8mb3 of MySQL and MariaDB does not keep
+        let jti = "one\u{1F600}";
+        let dedup = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
+        assert!(!seen_before(&dedup, &token(jti)).await, "{name}");
+        assert!(seen_before(&dedup, &token(jti)).await, "{name}");
+        let acks = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        acks.record(ISSUER, SsfPendingAck::ack(jti)).await.unwrap();
+        assert_eq!(jtis(acks.pending(ISSUER, 10).await.unwrap()), [jti], "{name}");
+        let revocations = SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600));
+        revocations.revoke_session(ISSUER, jti).await.unwrap();
+        assert!(revocations.is_session_revoked(ISSUER, jti).await.unwrap(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn identifiers_that_differ_in_a_trailing_space_or_in_the_way_an_accent_is_written_are_different_ones() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let dedup = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
+        // a jti is compared as it is, code point for code point (RFC 7519, section 4.1.7, and
+        // section 7.1 on comparing strings: no Unicode Normalization)
+        for jti in ["order-X", "order-X ", "caf\u{e9}", "cafe\u{301}", "ca\u{200B}f\u{e9}"] {
+            assert!(!seen_before(&dedup, &token(jti)).await, "{name}: {jti:?}");
+        }
+        assert!(
+            !seen_before(&dedup, &token_of(&format!("{ISSUER} "), "order-X")).await,
+            "{name}"
+        );
+        assert_eq!(count(&*db, "EASYSSF_PROCESSED_SET").await, 6, "{name}");
+        assert!(seen_before(&dedup, &token("order-X ")).await, "{name}");
+
+        let acks = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        for jti in ["order-X", "order-X ", "caf\u{e9}", "cafe\u{301}"] {
+            acks.record(ISSUER, SsfPendingAck::ack(jti)).await.unwrap();
+        }
+        acks.remove(ISSUER, &["order-X".to_owned(), "caf\u{e9}".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            jtis(acks.pending(ISSUER, 10).await.unwrap()),
+            ["cafe\u{301}", "order-X "],
+            "{name}"
+        );
+
+        let revocations = SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600));
+        revocations.revoke_session(ISSUER, "session-X").await.unwrap();
+        revocations.revoke_session(ISSUER, "caf\u{e9}").await.unwrap();
+        assert!(
+            !revocations.is_session_revoked(ISSUER, "session-X ").await.unwrap(),
+            "{name}"
+        );
+        assert!(
+            !revocations.is_session_revoked(ISSUER, "cafe\u{301}").await.unwrap(),
+            "{name}"
+        );
+        assert!(
+            revocations.is_session_revoked(ISSUER, "caf\u{e9}").await.unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn error_description_a_database_does_not_keep_is_stored_with_the_characters_replaced() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let store = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        // U+0000, which PostgreSQL takes in no text column
+        store
+            .record(
+                ISSUER,
+                SsfPendingAck::error("jti-1", "invalid_request", Some("The SET has the jti 'a\0b'")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // 1024 characters, the last one outside of the Basic Multilingual Plane
+        let long = format!("{}\u{1F600}", "x".repeat(1023));
+        store
+            .record(ISSUER, SsfPendingAck::error("jti-2", "invalid_request", Some(&long)))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut pending = store.pending(ISSUER, 10).await.unwrap();
+        pending.sort_by(|a, b| a.jti.cmp(&b.jti));
+        assert_eq!(
+            pending[0].error_description.as_deref(),
+            Some("The SET has the jti 'a\u{FFFD}b'"),
+            "{name}"
+        );
+        assert_eq!(pending[1].error_description.as_deref(), Some(long.as_str()), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn legacy_error_description_requires_explicit_migration() {
+    for (name, db) in databases().await {
+        if name != "mysql" && name != "mariadb" {
+            continue;
+        }
+        create_tables(&*db).await;
+        let table = SsfSqlSchema::poll_ack_table(PREFIX);
+        let description = "The SET has the jti 'a\u{FFFD}b \u{436} \u{1F600}'";
+        // the identifiers are exact, the description is as the installation created it
+        db.execute(&format!(
+            "ALTER TABLE {table} MODIFY ERROR_DESCRIPTION VARCHAR(1024) CHARACTER SET latin1"
+        ))
+        .await
+        .unwrap();
+        let store = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        let error = store.prepare_table(false, None).await.unwrap_err().to_string();
+        assert!(error.contains(&table), "{name}: {error}");
+        migrate_identifiers(&*db, &table).await;
+        store.prepare_table(false, None).await.unwrap();
+        store
+            .record(
+                ISSUER,
+                SsfPendingAck::error("jti-\u{436}", "invalid_request", Some(description)),
+            )
+            .await
+            .unwrap();
+        let pending = store.pending(ISSUER, 10).await.unwrap();
+        assert_eq!(pending.len(), 1, "{name}");
+        assert_eq!(pending[0].jti, "jti-\u{436}", "{name}");
+        assert_eq!(pending[0].error_description.as_deref(), Some(description), "{name}");
+    }
+}
+
+/// The SHA-256 the store keeps for 300 times `s`, as the Java library computes it.
+const HASH_OF_LONG_SESSION: &str = "d7461b444dfad14e0f5c7a27f9dda13c04df7eded2f9e1e29b20233a2df268ba";
+
+async fn kinds(db: &dyn SsfSqlOperations, column: &str, value: &str) -> Vec<String> {
+    let mut kinds: Vec<String> = db
+        .query(
+            &format!("SELECT KIND FROM EASYSSF_REVOCATION WHERE {column} = ?"),
+            None,
+            &[value.into()],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|row| row.string(0))
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+#[tokio::test]
+async fn sessions_and_subjects_whose_id_a_column_cannot_keep_are_revoked_like_any_other() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let store =
+            SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600)).with_clock(clock.clock());
+        let now = clock.now();
+        // longer than the column, and U+0000, which PostgreSQL keeps in no text column
+        let long_session = "s".repeat(300);
+        let nul_session = "session-\0-1";
+        let long_subject = format!("https://idp.example/users/{}", "u".repeat(300));
+        store
+            .revoke_session(ISSUER, &long_session)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        store
+            .revoke_session(ISSUER, nul_session)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        store.revoke_subject(ISSUER, &long_subject, now).await.unwrap();
+        // revoked again: the same row
+        store.revoke_session(ISSUER, &long_session).await.unwrap();
+        assert_eq!(count(&*db, "EASYSSF_REVOCATION").await, 3, "{name}");
+        assert!(store.is_session_revoked(ISSUER, &long_session).await.unwrap(), "{name}");
+        assert!(store.is_session_revoked(ISSUER, nul_session).await.unwrap(), "{name}");
+        assert!(
+            store.subject_revoked_at(ISSUER, &long_subject).await.unwrap().is_some(),
+            "{name}"
+        );
+        assert!(
+            store
+                .is_revoked(&claims(
+                    ISSUER,
+                    Some(&long_subject),
+                    None,
+                    Some(now - Duration::from_secs(1))
+                ))
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // not the ones that share what a column would have kept of them
+        for other in [
+            "s".repeat(301),
+            "s".repeat(255),
+            "session-\0-2".to_owned(),
+            "session-".to_owned(),
+        ] {
+            assert!(!store.is_session_revoked(ISSUER, &other).await.unwrap(), "{name}");
+        }
+        assert!(
+            store
+                .subject_revoked_at(ISSUER, &format!("{long_subject}x"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        // an issuer is kept the same way
+        let long_issuer = format!("https://idp.example/{}", "t".repeat(300));
+        store.revoke_session(&long_issuer, "session-1").await.unwrap();
+        assert!(
+            store.is_session_revoked(&long_issuer, "session-1").await.unwrap(),
+            "{name}"
+        );
+        assert!(
+            !store
+                .is_session_revoked(&format!("{long_issuer}x"), "session-1")
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // an id of 255 characters is kept as it is
+        let fits = "k".repeat(255);
+        store.revoke_session(ISSUER, &fits).await.unwrap();
+        assert_eq!(kinds(&*db, "ID", &fits).await, ["SESSION"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn session_whose_id_looks_like_the_hash_of_another_is_not_revoked_with_it() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let store =
+            SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600)).with_clock(clock.clock());
+        let now = clock.now();
+        let long_session = "s".repeat(300);
+        let hash = HASH_OF_LONG_SESSION;
+        store.revoke_session(ISSUER, &long_session).await.unwrap();
+        store.revoke_subject(ISSUER, &long_session, now).await.unwrap();
+        assert_eq!(kinds(&*db, "ID", hash).await, ["SESSION/ID", "SUBJECT/ID"], "{name}");
+        // the text the row of the long id holds is the id of another session
+        assert!(!store.is_session_revoked(ISSUER, hash).await.unwrap(), "{name}");
+        assert!(
+            store.subject_revoked_at(ISSUER, hash).await.unwrap().is_none(),
+            "{name}"
+        );
+        let before = Some(now - Duration::from_secs(1));
+        let after = Some(now + Duration::from_secs(60));
+        assert!(
+            !store
+                .is_revoked(&claims(ISSUER, Some(hash), Some(hash), before))
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        assert!(store.is_session_revoked(ISSUER, &long_session).await.unwrap(), "{name}");
+        assert!(
+            store
+                .is_revoked(&claims(ISSUER, None, Some(&long_session), after))
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        assert!(
+            !store
+                .is_revoked(&claims(ISSUER, Some(&long_session), None, after))
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // which can be revoked on its own
+        store.revoke_session(ISSUER, hash).await.unwrap();
+        assert!(store.is_session_revoked(ISSUER, hash).await.unwrap(), "{name}");
+        assert_eq!(count(&*db, "EASYSSF_REVOCATION").await, 3, "{name}");
+        // an issuer is kept the same way
+        let long_issuer = format!("https://idp.example/{}", "t".repeat(300));
+        store.revoke_session(&long_issuer, "session-1").await.unwrap();
+        store.revoke_session(&long_issuer, &long_session).await.unwrap();
+        assert!(!store.is_session_revoked(&long_issuer, hash).await.unwrap(), "{name}");
+        assert!(
+            store.is_session_revoked(&long_issuer, &long_session).await.unwrap(),
+            "{name}"
+        );
+        let rows = db
+            .query(
+                "SELECT KIND, ISSUER FROM EASYSSF_REVOCATION WHERE KIND LIKE 'SESSION/ISS%' ORDER BY KIND",
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let found: Vec<String> = rows.iter().filter_map(|row| row.string(0)).collect();
+        assert_eq!(found, ["SESSION/ISS", "SESSION/ISS+ID"], "{name}");
+        // the text the rows hold for the issuer is not that issuer
+        let kept_issuer = rows[0].string(1).unwrap();
+        assert_eq!(kept_issuer.len(), 64, "{name}");
+        assert!(
+            !store.is_session_revoked(&kept_issuer, "session-1").await.unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revocations_of_earlier_releases_stay_in_effect_whatever_the_id_looks_like() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let now = clock.now();
+        let millis = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64;
+        // 0.9.0 kept every id as it is, under the kinds SESSION and SUBJECT
+        let ids = [
+            "ordinary".to_owned(),
+            "easyssf:sha256:abc".to_owned(),
+            format!("easyssf:sha256:{}", "0".repeat(64)),
+            "0".repeat(64),
+            "SESSION/ID".to_owned(),
+        ];
+        for id in &ids {
+            for kind in ["SESSION", "SUBJECT"] {
+                db.update(
+                    "INSERT INTO EASYSSF_REVOCATION (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        kind.into(),
+                        ISSUER.into(),
+                        id.as_str().into(),
+                        millis(now).into(),
+                        millis(now + Duration::from_secs(3600)).into(),
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let store =
+            SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, Duration::from_secs(3600)).with_clock(clock.clock());
+        store.prepare_table(false, None).await.unwrap();
+        for id in &ids {
+            assert!(store.is_session_revoked(ISSUER, id).await.unwrap(), "{name}: {id}");
+            assert!(
+                store.subject_revoked_at(ISSUER, id).await.unwrap().is_some(),
+                "{name}: {id}"
+            );
+            assert!(
+                store
+                    .is_revoked(&claims(ISSUER, Some(id), None, Some(now - Duration::from_secs(1))))
+                    .await
+                    .unwrap(),
+                "{name}: {id}"
+            );
+        }
+        // and are renewed in their row
+        store.revoke_session(ISSUER, "easyssf:sha256:abc").await.unwrap();
+        assert_eq!(count(&*db, "EASYSSF_REVOCATION").await, 2 * ids.len() as i64, "{name}");
     }
 }

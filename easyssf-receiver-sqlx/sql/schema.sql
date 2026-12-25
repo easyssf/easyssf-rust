@@ -2,6 +2,8 @@
 -- Timestamps are milliseconds since the epoch. On Oracle use NUMBER(19) instead of BIGINT.
 -- Installations that migrate from release to release use the scripts in migration/ instead, one per release
 -- that changed the schema, named for Flyway.
+-- On MySQL run schema-mysql.sql after this file, on MariaDB schema-mariadb.sql: their default collations compare the
+-- identifiers (ISSUER, JTI, ID) without regard to case or accents, and the stores refuse to start on such a table.
 
 -- SETs that were processed or are being processed (STATE 'PROCESSED' / 'IN_PROGRESS', STATE_CHANGED_AT the time
 -- of the last state change, which also fences the claim), see JdbcSsfJtiDedupStore.

@@ -98,7 +98,8 @@ impl SqlSsfPollAckStore {
         self
     }
 
-    /// Makes sure the table exists, see [`SsfSqlSchema::prepare_table`].
+    /// Makes sure the table exists and tells a `jti` from one that differs in case or accents,
+    /// see [`SsfSqlSchema::prepare_table`].
     pub async fn prepare_table(&self, create: bool, hint: Option<&str>) -> Result<(), SsfSqlError> {
         SsfSqlSchema::prepare_table(
             &*self.db,
@@ -128,7 +129,14 @@ impl SsfPollAckStore for SqlSsfPollAckStore {
         let description = ack
             .error_description
             .as_deref()
-            .map(|d| d.chars().take(Self::MAX_DESCRIPTION_LENGTH).collect::<String>());
+            // text for a person, which may quote what the transmitter sent: without U+0000,
+            // which PostgreSQL takes in no text column
+            .map(|d| {
+                d.chars()
+                    .take(Self::MAX_DESCRIPTION_LENGTH)
+                    .map(|c| if c == '\0' { '\u{FFFD}' } else { c })
+                    .collect::<String>()
+            });
         let args = [
             issuer.into(),
             ack.jti.as_str().into(),

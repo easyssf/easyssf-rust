@@ -10,6 +10,47 @@ level, which is why the line starts at 0.6.0. Below 1.0 a minor version may brea
 
 ## [Unreleased]
 
+### Security
+
+- **MySQL and MariaDB can treat distinct event IDs as duplicates.** Their default collations match
+  `order-A` and `order-a`, so that the receiver acknowledged the second event without running its
+  handlers, and a revocation could apply to the wrong session. `SsfSqlSchema::prepare_table`, and
+  with it `prepare_table` of the three stores and `SsfSqlStores::prepare_tables`, now checks how a
+  table compares identifiers and whether it keeps all of Unicode, and refuses a table that does
+  not, on any database. As in easyssf for Java after 0.9.0. The stores are now tested on MariaDB as
+  well.
+
+### Breaking changes
+
+- **Existing MySQL and MariaDB installations** need a one-time migration before startup, also with
+  `data.initialize-schema = "always"`: run
+  [`schema-mysql.sql`](easyssf-receiver-sqlx/sql/schema-mysql.sql) or
+  [`schema-mariadb.sql`](easyssf-receiver-sqlx/sql/schema-mariadb.sql) with your table prefix; the
+  error of a refused table names the statements for it. The scripts rebuild the tables. Tables the
+  receiver creates get the settings by themselves; a manual installation runs the script after
+  `schema.sql`.
+- **Revocations of 0.9.0 and earlier on SQLite** no longer match if the issuer or the id is longer
+  than 255 UTF-16 code units or holds U+0000: such text is now kept as its SHA-256. Revoke again
+  where that matters. PostgreSQL, MySQL and MariaDB never kept such a row.
+
+### Added
+
+- `SsfSqlSchema::compares_identifiers_exactly` and `require_exact_identifiers` check a table,
+  `exact_identifier_statements` gives the migration statements of MySQL and MariaDB for a table
+  prefix, `MYSQL_SCHEMA_SQL` and `MARIADB_SCHEMA_SQL` are the two scripts.
+  `SsfSqlOperations::database_product_name` is a new method with a default (`None`);
+  `SqlxSsfSqlOperations` answers it and tells MariaDB from MySQL by the version of the server.
+
+### Fixed
+
+- A session, a subject or an issuer that the revocation table cannot keep, longer than 255
+  characters or with U+0000, is revoked like any other: the store keeps its SHA-256, in rows of a
+  kind of their own (`SESSION/ID`, `SUBJECT/ISS`, ...) that the Java library reads and writes the
+  same way. Before, the revocation failed on PostgreSQL and MySQL and its SET was delivered again
+  and again.
+- U+0000 in the description of an error no longer keeps an acknowledgement out of the table on
+  PostgreSQL; it is stored as U+FFFD.
+
 ## [0.9.0] - 2026-12-21
 
 A release for receivers with several transmitters, and for authorization servers that take no

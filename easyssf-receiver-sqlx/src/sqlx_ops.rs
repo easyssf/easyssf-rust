@@ -128,7 +128,8 @@ impl SqlxSsfSqlOperations {
         }
     }
 
-    /// Runs the statements on MySQL or MariaDB.
+    /// Runs the statements on MySQL or MariaDB; [`database_product_name`](SsfSqlOperations::database_product_name)
+    /// asks the server which of the two it is.
     #[cfg(feature = "mysql")]
     pub fn mysql(pool: sqlx::MySqlPool) -> Self {
         Self {
@@ -267,6 +268,28 @@ impl SsfSqlOperations for SqlxSsfSqlOperations {
             Inner::Sqlite(_) => true,
             #[allow(unreachable_patterns)]
             _ => false,
+        }
+    }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        match &self.inner {
+            #[cfg(feature = "sqlite")]
+            Inner::Sqlite(_) => Ok(Some("SQLite".to_owned())),
+            #[cfg(feature = "postgres")]
+            Inner::Postgres(_) => Ok(Some("PostgreSQL".to_owned())),
+            // one driver for both, and MariaDB does not know the collation of MySQL: the
+            // version of a MariaDB server names it, "11.8.2-MariaDB-ubu2404"
+            #[cfg(feature = "mysql")]
+            Inner::MySql(_) => {
+                let rows = self.query("SELECT VERSION()", Some(1), &[]).await?;
+                let version = rows.first().and_then(|row| row.string(0)).unwrap_or_default();
+                let name = if version.to_ascii_lowercase().contains("mariadb") {
+                    "MariaDB"
+                } else {
+                    "MySQL"
+                };
+                Ok(Some(name.to_owned()))
+            }
         }
     }
 }
