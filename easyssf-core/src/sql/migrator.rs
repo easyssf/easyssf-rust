@@ -6,9 +6,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use easyssf_receiver::{Clock, system_clock};
+use crate::{Clock, system_clock};
 
-use crate::ops::{SsfSqlError, SsfSqlOperations};
+use super::ops::{SsfSqlError, SsfSqlOperations};
 
 /// A step from one version of a schema to the next.
 #[derive(Debug, Clone, PartialEq, Eq)]

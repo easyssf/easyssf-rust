@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlRow, SsfSqlValue};
+use super::ops::{SsfSqlError, SsfSqlOperations, SsfSqlRow, SsfSqlValue};
 
 /// SQLSTATE classes of a statement the database did not understand, among them a missing table:
 /// standard class 42, and the classes some databases use instead.

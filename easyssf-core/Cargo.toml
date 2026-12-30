@@ -13,6 +13,12 @@ categories.workspace = true
 [features]
 # an HTTP client on reqwest, `http::ReqwestSsfHttpClient`
 reqwest = ["dep:reqwest", "dep:encoding_rs"]
+# what a store on a database runs its SQL with, `sql`: the operations, the migrator, the scripts
+sql = ["dep:tokio", "dep:sha2"]
+# `sql::SqlxSsfSqlOperations` on a pool of sqlx
+sqlite = ["sql", "dep:sqlx", "dep:futures-util", "sqlx/sqlite"]
+postgres = ["sql", "dep:sqlx", "dep:futures-util", "sqlx/postgres", "sqlx/tls-rustls-ring"]
+mysql = ["sql", "dep:sqlx", "dep:futures-util", "sqlx/mysql", "sqlx/tls-rustls-ring"]
 
 [dependencies]
 serde_json.workspace = true
@@ -20,6 +26,10 @@ url.workspace = true
 async-trait.workspace = true
 reqwest = { workspace = true, optional = true, features = ["rustls", "charset", "http2"] }
 encoding_rs = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["runtime-tokio"] }
+futures-util = { workspace = true, optional = true }
 
 [lints]
 workspace = true

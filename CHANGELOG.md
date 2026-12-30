@@ -183,7 +183,16 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   not the one of the private key is refused. In the configuration:
   `oauth2.private-key-jwt.certificate`, the certificate in PEM format as a path or as content.
   Not yet tried against an Entra tenant.
-- `SsfSqlMigrator` in `easyssf-receiver-sqlx` applies numbered schema migrations and notes them in
+- **What a store runs its SQL with is in `easyssf-core`**, `easyssf_core::sql`, behind the feature
+  `sql`, as the Java library has it in `org.easyssf.core.jdbc`: `SsfSqlOperations` with
+  `SsfSqlValue`, `SsfSqlRow` and `SsfSqlError`, `SsfSqlMigrator`, and new `SsfSqlScripts`, which
+  reads the scripts of a schema, and `SsfSqlKeys`, the SHA-256 keys rows are looked up by.
+  `SqlxSsfSqlOperations` is there as well, with the features `sqlite`, `postgres` and `mysql`,
+  which `easyssf-receiver-sqlx` forwards. So the stores of a transmitter need no crate of the
+  receiver. `easyssf-receiver-sqlx` exports all of them under the names they had; only its
+  modules moved, and `SsfSqlError` is no `thiserror` type any more. `Clock` and `system_clock`
+  are in `easyssf-core` too, and `easyssf-receiver` exports them as before.
+- `SsfSqlMigrator` applies numbered schema migrations and notes them in
   a version table, by component (`receiver`, `transmitter`, `common`): each once, in order, with
   one of several instances that start together doing the work. `SsfSqlSchema::migrate` applies the
   ones of the receiver, `mismatch` says whether the tables are behind, and `migrations` lists them.

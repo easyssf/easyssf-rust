@@ -11,15 +11,13 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-easyssf-core.workspace = true
+easyssf-core = { workspace = true, features = ["sql"] }
 easyssf-receiver.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio"] }
-futures-util.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
@@ -29,11 +27,13 @@ default = ["sqlite", "rust-crypto"]
 # to use aws-lc-rs, turn the default features off on every easyssf crate and name it on each
 rust-crypto = ["easyssf-receiver/rust-crypto"]
 aws-lc-rs = ["easyssf-receiver/aws-lc-rs"]
-sqlite = ["sqlx/sqlite"]
-postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring"]
-mysql = ["sqlx/mysql", "sqlx/tls-rustls-ring"]
+sqlite = ["easyssf-core/sqlite"]
+postgres = ["easyssf-core/postgres"]
+mysql = ["easyssf-core/mysql"]
 
 [dev-dependencies]
+sqlx = { workspace = true, features = ["runtime-tokio"] }
+futures-util.workspace = true
 easyssf-test.workspace = true
 serde_json.workspace = true
 url.workspace = true

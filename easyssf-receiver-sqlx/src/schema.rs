@@ -4,8 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::migrator::{SsfSqlMigrationStep, SsfSqlMigrator};
-use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
+use easyssf_core::sql::{
+    SsfSqlError, SsfSqlMigrationStep, SsfSqlMigrator, SsfSqlOperations, SsfSqlScripts, SsfSqlValue,
+};
 
 /// A column a current table has and the statement that adds it to a table of an older release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +44,6 @@ pub struct SsfSqlSchema;
 const PROCESSED_SET: &str = "PROCESSED_SET";
 const REVOCATION: &str = "REVOCATION";
 const POLL_ACK: &str = "POLL_ACK";
-const SCHEMA_VERSION: &str = "SCHEMA_VERSION";
 
 /// The numbered migrations of the schema, each with the script for all databases and the
 /// variants for the ones whose SQL differs, as Flyway names them.
@@ -120,14 +120,7 @@ impl SsfSqlSchema {
 
     /// The table prefix, checked: letters, digits, `_` and `.` only.
     pub fn valid_prefix(table_prefix: &str) -> Result<&str, String> {
-        if table_prefix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-        {
-            Ok(table_prefix)
-        } else {
-            Err("The table prefix may only consist of letters, digits, '_' and '.'".to_owned())
-        }
+        SsfSqlScripts::valid_prefix(table_prefix)
     }
 
     fn prefixed(table_prefix: &str, table: &str) -> String {
@@ -300,7 +293,7 @@ impl SsfSqlSchema {
     /// transmitter in the same database, under the same prefix, has its own rows there, and
     /// neither applies a migration of the other.
     pub fn schema_version_table(table_prefix: &str) -> String {
-        Self::prefixed(table_prefix, SCHEMA_VERSION)
+        SsfSqlScripts::schema_version_table(table_prefix)
     }
 
     /// The migrations of this release in their order, read from the numbered scripts in
@@ -345,38 +338,13 @@ impl SsfSqlSchema {
     /// `oracle`, `sqlserver` or `h2` by what the name of the database holds; `unknown` for any
     /// other, SQLite among them.
     pub fn database(database_product_name: Option<&str>) -> &'static str {
-        let name = database_product_name.unwrap_or_default().to_lowercase();
-        if name.contains("sql server") {
-            return "sqlserver";
-        }
-        ["oracle", "postgresql", "mariadb", "mysql", "h2"]
-            .into_iter()
-            .find(|known| name.contains(known))
-            .unwrap_or("unknown")
+        SsfSqlScripts::database(database_product_name)
     }
 
     /// How long other instances wait for a script that takes long: its comment line
     /// `-- patience: PT30M`, an ISO 8601 duration of hours, minutes and seconds.
     fn patience(script: &str) -> Option<Duration> {
-        let value = script
-            .lines()
-            .find_map(|line| line.strip_prefix("--")?.trim().strip_prefix("patience:"))?
-            .trim();
-        let mut rest = value.strip_prefix("PT")?;
-        let mut seconds = 0u64;
-        while !rest.is_empty() {
-            let digits = rest.find(|c: char| !c.is_ascii_digit())?;
-            let amount: u64 = rest[..digits].parse().ok()?;
-            seconds += amount
-                * match rest.as_bytes()[digits] {
-                    b'H' => 3600,
-                    b'M' => 60,
-                    b'S' => 1,
-                    _ => return None,
-                };
-            rest = &rest[digits + 1..];
-        }
-        Some(Duration::from_secs(seconds))
+        SsfSqlScripts::patience(script)
     }
 
     /// Gives the names in a statement of a script the prefix of an installation. A script names
@@ -386,35 +354,7 @@ impl SsfSqlSchema {
     /// name gets the prefix with `_` in place of the dot, which keeps it apart from the same
     /// name in another schema where the database wants that.
     pub fn with_prefix(statement: &str, default_prefix: &str, table_prefix: &str) -> String {
-        if default_prefix.is_empty() {
-            return statement.to_owned();
-        }
-        let name_prefix = table_prefix.replace('.', "_");
-        let upper = statement.to_ascii_uppercase();
-        let default_upper = default_prefix.to_ascii_uppercase();
-        let mut prefixed = String::with_capacity(statement.len());
-        let mut from = 0;
-        while let Some(found) = upper[from..].find(&default_upper) {
-            let at = from + found;
-            prefixed.push_str(&statement[from..at]);
-            // the name of a constraint or an index: CONSTRAINT <name>, INDEX [IF [NOT] EXISTS] <name>
-            let before = &upper[..at];
-            let mut words = before.split_whitespace().rev().peekable();
-            if words.peek() == Some(&"EXISTS") {
-                words.next();
-                if words.peek() == Some(&"NOT") {
-                    words.next();
-                }
-                if words.peek() == Some(&"IF") {
-                    words.next();
-                }
-            }
-            let names = before.ends_with(char::is_whitespace) && matches!(words.next(), Some("CONSTRAINT" | "INDEX"));
-            prefixed.push_str(if names { &name_prefix } else { table_prefix });
-            from = at + default_prefix.len();
-        }
-        prefixed.push_str(&statement[from..]);
-        prefixed
+        SsfSqlScripts::with_prefix(statement, default_prefix, table_prefix)
     }
 
     /// Brings the tables of the stores to the schema of this release: creates them in a
@@ -809,16 +749,7 @@ impl SsfSqlSchema {
     /// Splits a script ([`SCHEMA_SQL`](Self::SCHEMA_SQL), a migration) into its statements:
     /// comments removed, separated at `;`, whitespace normalised.
     pub fn statements(script: &str) -> Vec<String> {
-        let without_comments: String = script
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("--"))
-            .map(|line| format!("{line}\n"))
-            .collect();
-        without_comments
-            .split(';')
-            .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|statement| !statement.is_empty())
-            .collect()
+        SsfSqlScripts::statements(script)
     }
 
     async fn column_exists(db: &dyn SsfSqlOperations, table: &str, column: &str) -> bool {

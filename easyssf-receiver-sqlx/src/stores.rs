@@ -9,10 +9,10 @@ use easyssf_receiver::receiver::SsfReceiverBuilder;
 
 use crate::cleanup::{SqlSsfStoreCleanup, SsfExpiringStore};
 use crate::dedup::SqlSsfJtiDedupStore;
-use crate::ops::{SsfSqlError, SsfSqlOperations};
 use crate::poll_ack::SqlSsfPollAckStore;
 use crate::revocation::SqlSsfTokenRevocationStore;
 use crate::schema::SsfSqlSchema;
+use easyssf_core::sql::{SsfSqlError, SsfSqlOperations};
 
 /// The database stores of the receiver, built from `easyssf.receiver.data`, `dedup` and
 /// `revocation` of its configuration: the counterpart of `AddDatabaseStores()` in .NET and of

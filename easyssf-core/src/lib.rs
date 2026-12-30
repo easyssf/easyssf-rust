@@ -19,10 +19,20 @@ pub mod protocol;
 pub mod risc;
 pub mod scim;
 pub mod settings;
+#[cfg(feature = "sql")]
+pub mod sql;
 pub mod stream;
 pub(crate) mod support;
 pub mod unicode;
 pub mod uris;
+
+/// A clock: the time now. Tests replace it.
+pub type Clock = std::sync::Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>;
+
+/// The system clock.
+pub fn system_clock() -> Clock {
+    std::sync::Arc::new(std::time::SystemTime::now)
+}
 
 /// The error a handler, a store or an HTTP client returns.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;

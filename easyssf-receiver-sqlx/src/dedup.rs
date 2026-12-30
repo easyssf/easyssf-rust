@@ -9,8 +9,8 @@ use easyssf_receiver::set::{SsfJtiClaim, SsfJtiDedupStore};
 use easyssf_receiver::{BoxError, Clock, system_clock};
 
 use crate::cleanup::SsfExpiringStore;
-use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
 use crate::schema::SsfSqlSchema;
+use easyssf_core::sql::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
 
 fn millis(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
