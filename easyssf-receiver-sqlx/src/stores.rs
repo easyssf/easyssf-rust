@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use easyssf_receiver::config::{CONFIGURATION_SECTION, SsfReceiverConfig, SsfSchemaInitialization};
+use easyssf_receiver::config::{
+    CONFIGURATION_SECTION, SsfDeliveryMethodConfig, SsfReceiverConfig, SsfSchemaInitialization,
+};
 use easyssf_receiver::receiver::SsfReceiverBuilder;
 
 use crate::cleanup::{SqlSsfStoreCleanup, SsfExpiringStore};
@@ -10,6 +12,7 @@ use crate::dedup::SqlSsfJtiDedupStore;
 use crate::ops::{SsfSqlError, SsfSqlOperations};
 use crate::poll_ack::SqlSsfPollAckStore;
 use crate::revocation::SqlSsfTokenRevocationStore;
+use crate::schema::SsfSqlSchema;
 
 /// The database stores of the receiver, built from `easyssf.receiver.data`, `dedup` and
 /// `revocation` of its configuration: the counterpart of `AddDatabaseStores()` in .NET and of
@@ -22,6 +25,10 @@ pub struct SsfSqlStores {
     dedup_store: Arc<SqlSsfJtiDedupStore>,
     revocation_store: Arc<SqlSsfTokenRevocationStore>,
     ack_store: Arc<SqlSsfPollAckStore>,
+    table_prefix: String,
+    /// The issuers of the configured transmitters, and of those that are polled.
+    issuers: Vec<String>,
+    polled_issuers: Vec<String>,
 }
 
 impl SsfSqlStores {
@@ -31,7 +38,20 @@ impl SsfSqlStores {
     pub fn from_config(db: impl SsfSqlOperations, config: &SsfReceiverConfig) -> Self {
         let db: Arc<dyn SsfSqlOperations> = Arc::new(db);
         let data = &config.data;
+        let mut issuers = Vec::new();
+        let mut polled_issuers = Vec::new();
+        for (_, transmitter) in config.configured_transmitters().unwrap_or_default() {
+            if let Some(issuer) = transmitter.issuer() {
+                issuers.push(issuer.to_owned());
+                if transmitter.delivery_method == SsfDeliveryMethodConfig::Poll {
+                    polled_issuers.push(issuer.to_owned());
+                }
+            }
+        }
         Self {
+            table_prefix: data.table_prefix.clone(),
+            issuers,
+            polled_issuers,
             dedup_store: Arc::new(
                 SqlSsfJtiDedupStore::new(db.clone(), &data.table_prefix)
                     .with_retention(config.dedup.retention)
@@ -88,21 +108,60 @@ impl SsfSqlStores {
         }
     }
 
-    /// Checks or creates the three tables, per `easyssf.receiver.data.initialize-schema`. Does
-    /// nothing if the stores are disabled.
+    /// Brings the three tables to the schema of this release or checks them, per
+    /// `easyssf.receiver.data.initialize-schema`, and makes sure that they compare identifiers
+    /// exactly and can keep the issuers of the configured transmitters. Does nothing if the
+    /// stores are disabled.
+    ///
+    /// Where the receiver may change the tables it applies the numbered migrations of
+    /// [`SsfSqlSchema::migrate`] and notes them in the table `EASYSSF_SCHEMA_VERSION` (with the
+    /// table prefix): it creates all three tables, also the one of a store the application does
+    /// not use, brings tables of an earlier release to the schema of 0.9.0 first, and on MySQL
+    /// and MariaDB rebuilds tables that do not compare identifiers exactly, which takes as long
+    /// as they are large. Where it may not, nothing is changed, and the receiver refuses to
+    /// start if the version table says that the tables are behind.
     ///
     /// # Errors
     ///
-    /// If a table is missing or outdated and is not to be changed, with the statements to run:
-    /// better at startup than on the first event.
+    /// If a table is missing or outdated and is not to be changed, with the statements to run,
+    /// if a migration fails, if a table takes two identifiers for one, or if an issuer is longer
+    /// than its column: better at startup than on the first event.
     pub async fn prepare_tables(&self) -> Result<(), SsfSqlError> {
         if !self.enabled {
             return Ok(());
         }
-        let create = self.creates_tables();
-        self.dedup_store.prepare_table(create, Some(Self::HINT)).await?;
-        self.revocation_store.prepare_table(create, Some(Self::HINT)).await?;
-        self.ack_store.prepare_table(create, Some(Self::HINT)).await?;
+        if self.creates_tables() {
+            let applied = SsfSqlSchema::migrate(self.db.clone(), &self.table_prefix).await?;
+            for migration in &applied {
+                tracing::info!(
+                    version = migration.version,
+                    description = migration.description,
+                    "Applied a migration of the schema of the SSF receiver"
+                );
+            }
+        } else if let Some(mismatch) = SsfSqlSchema::mismatch(self.db.clone(), &self.table_prefix).await? {
+            return Err(SsfSqlError::failed(
+                "",
+                format!(
+                    "The tables of the easyssf receiver are not at the schema of this release: {mismatch}. Run the \
+                     numbered scripts in {}, {}",
+                    SsfSqlSchema::MIGRATION_LOCATION,
+                    Self::HINT
+                ),
+                None,
+            ));
+        }
+        // nothing is created or changed here any more: the tables are looked at
+        self.dedup_store.prepare_table(false, Some(Self::HINT)).await?;
+        self.revocation_store.prepare_table(false, Some(Self::HINT)).await?;
+        self.ack_store.prepare_table(false, Some(Self::HINT)).await?;
+        for issuer in &self.issuers {
+            self.dedup_store.require_storable_issuer(issuer).await?;
+        }
+        // a poller of the configured receiver keeps its acknowledgements under its issuer
+        for issuer in &self.polled_issuers {
+            self.ack_store.require_storable_issuer(issuer).await?;
+        }
         tracing::info!(
             section = CONFIGURATION_SECTION,
             "The SSF receiver keeps its state in the database"

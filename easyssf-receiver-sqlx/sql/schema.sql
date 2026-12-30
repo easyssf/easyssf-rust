@@ -1,7 +1,7 @@
 -- Tables of the JDBC stores of the easyssf receiver, as this release expects them (a fresh installation).
 -- Timestamps are milliseconds since the epoch. On Oracle use NUMBER(19) instead of BIGINT.
--- Installations that migrate from release to release use the scripts in migration/ instead, one per release
--- that changed the schema, named for Flyway.
+-- Installations that migrate from release to release use the numbered scripts in migration/ instead, named for
+-- Flyway: V1 is the schema of 0.9.0 and each later number one change. JdbcSsfSchema.migrate applies them.
 -- On MySQL run schema-mysql.sql after this file, on MariaDB schema-mariadb.sql: their default collations compare the
 -- identifiers (ISSUER, JTI, ID) without regard to case or accents, and the stores refuse to start on such a table.
 

@@ -24,6 +24,7 @@
 
 mod cleanup;
 mod dedup;
+mod migrator;
 mod ops;
 mod poll_ack;
 mod revocation;
@@ -33,6 +34,7 @@ mod stores;
 
 pub use cleanup::{SqlSsfStoreCleanup, SsfExpiringStore};
 pub use dedup::SqlSsfJtiDedupStore;
+pub use migrator::{SsfSqlMigrationApplier, SsfSqlMigrationStep, SsfSqlMigrator};
 pub use ops::{SsfSqlError, SsfSqlOperations, SsfSqlRow, SsfSqlValue};
 pub use poll_ack::SqlSsfPollAckStore;
 pub use revocation::SqlSsfTokenRevocationStore;

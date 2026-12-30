@@ -15,7 +15,8 @@ use easyssf_receiver::set::{SsfJtiClaim, SsfJtiDedupStore};
 use easyssf_receiver_sqlx::SsfSqlRow;
 use easyssf_receiver_sqlx::{
     SqlSsfJtiDedupStore, SqlSsfPollAckStore, SqlSsfStoreCleanup, SqlSsfTokenRevocationStore, SqlxSsfSqlOperations,
-    SsfExpiringStore, SsfSqlError, SsfSqlOperations, SsfSqlSchema, SsfSqlValue,
+    SsfExpiringStore, SsfSqlError, SsfSqlMigrationStep, SsfSqlMigrator, SsfSqlOperations, SsfSqlSchema, SsfSqlStores,
+    SsfSqlValue,
 };
 use serde_json::json;
 
@@ -117,7 +118,14 @@ async fn drop_tables(db: &dyn SsfSqlOperations) {
         "EASYSSF_PROCESSED_SET",
         "EASYSSF_REVOCATION",
         "EASYSSF_POLL_ACK",
+        "EASYSSF_SCHEMA_VERSION",
         "X_PROCESSED_SET",
+        "X_REVOCATION",
+        "X_POLL_ACK",
+        "X_SCHEMA_VERSION",
+        "MIGRATOR_TEST_VERSION",
+        "MIGRATOR_TEST_ONE",
+        "MIGRATOR_TEST_TWO",
     ] {
         let _ = db.execute(&format!("DROP TABLE {table}")).await;
     }
@@ -1480,5 +1488,357 @@ async fn revocations_of_earlier_releases_stay_in_effect_whatever_the_id_looks_li
         // and are renewed in their row
         store.revoke_session(ISSUER, "easyssf:sha256:abc").await.unwrap();
         assert_eq!(count(&*db, "EASYSSF_REVOCATION").await, 2 * ids.len() as i64, "{name}");
+    }
+}
+
+// ---- schema versions
+
+async fn versions(db: &dyn SsfSqlOperations, table: &str, component: &str) -> Vec<(i64, bool)> {
+    let rows = db
+        .query(
+            &format!("SELECT VERSION, FINISHED_AT FROM {table} WHERE COMPONENT = ? ORDER BY VERSION"),
+            None,
+            &[component.into()],
+        )
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| (row.i64(0).unwrap(), row.i64(1).is_some()))
+        .collect()
+}
+
+#[tokio::test]
+async fn new_database_gets_all_tables_and_the_versions_of_the_schema() {
+    for (name, db) in databases().await {
+        let applied = SsfSqlSchema::migrate(db.clone(), PREFIX).await.unwrap();
+        assert_eq!(applied.iter().map(|m| m.version).collect::<Vec<_>>(), [1, 2], "{name}");
+        assert_eq!(applied[0].description, "baseline");
+        assert_eq!(applied[1].description, "exact identifiers");
+        for table in TABLES {
+            assert!(db.table_exists(table).await.unwrap(), "{name}: {table}");
+            // and each compares identifiers exactly, on any database
+            SsfSqlSchema::require_exact_identifiers(&*db, table)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {table}: {e}"));
+        }
+        assert_eq!(
+            versions(&*db, "EASYSSF_SCHEMA_VERSION", "receiver").await,
+            [(1, true), (2, true)],
+            "{name}"
+        );
+        assert_eq!(
+            SsfSqlSchema::mismatch(db.clone(), PREFIX).await.unwrap(),
+            None,
+            "{name}"
+        );
+        // once more does nothing
+        assert!(
+            SsfSqlSchema::migrate(db.clone(), PREFIX).await.unwrap().is_empty(),
+            "{name}"
+        );
+        // the stores work on what the migrations made
+        let store = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
+        store.prepare_table(false, None).await.unwrap();
+        assert!(store.claim(&token("1")).await.unwrap().is_granted());
+        drop_tables(&*db).await;
+    }
+}
+
+/// Tables without rows in the version table are from a release before the schema had versions.
+#[tokio::test]
+async fn tables_of_an_earlier_release_are_brought_to_the_baseline_first() {
+    for (name, db) in databases().await {
+        // the dedup table as 0.1.0 created it, and nothing else
+        for statement in SsfSqlSchema::statements(SsfSqlSchema::MIGRATIONS[0].sql) {
+            db.execute(&statement).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        db.execute("DROP TABLE EASYSSF_REVOCATION").await.unwrap();
+        let upgrades = SsfSqlSchema::processed_set_upgrades(PREFIX);
+        assert!(
+            !SsfSqlSchema::missing_upgrades(&*db, "EASYSSF_PROCESSED_SET", &upgrades)
+                .await
+                .is_empty()
+        );
+        let applied = SsfSqlSchema::migrate(db.clone(), PREFIX).await.unwrap();
+        // the baseline was reached without its statements, which would have failed on the table
+        // that is there; what came after it is applied
+        assert_eq!(applied.iter().map(|m| m.version).collect::<Vec<_>>(), [2], "{name}");
+        assert!(
+            SsfSqlSchema::missing_upgrades(&*db, "EASYSSF_PROCESSED_SET", &upgrades)
+                .await
+                .is_empty(),
+            "{name}"
+        );
+        for table in TABLES {
+            assert!(db.table_exists(table).await.unwrap(), "{name}: {table}");
+            SsfSqlSchema::require_exact_identifiers(&*db, table)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {table}: {e}"));
+        }
+        assert_eq!(
+            versions(&*db, "EASYSSF_SCHEMA_VERSION", "receiver").await,
+            [(1, true), (2, true)],
+            "{name}"
+        );
+        drop_tables(&*db).await;
+    }
+}
+
+fn data_config(initialize_schema: &str, issuer: &str) -> easyssf_receiver::config::SsfReceiverConfig {
+    toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{issuer}"
+        expected-audience = "app"
+        delivery-method = "poll"
+        [poll]
+        endpoint-url = "https://t.example/poll"
+        [data]
+        initialize-schema = "{initialize_schema}"
+        "#
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn receiver_that_may_not_change_the_tables_stops_when_they_are_behind() {
+    for (name, db) in databases().await {
+        // tables kept by other means, without a version table: nothing to compare with
+        create_tables(&*db).await;
+        let stores = SsfSqlStores::from_config(db.clone(), &data_config("never", ISSUER));
+        stores.prepare_tables().await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!db.table_exists("EASYSSF_SCHEMA_VERSION").await.unwrap(), "{name}");
+        drop_tables(&*db).await;
+
+        // a database the receiver migrated, at version 1 only
+        let migrator = SsfSqlMigrator::new(db.clone(), "EASYSSF_SCHEMA_VERSION", SsfSqlSchema::COMPONENT).unwrap();
+        let product = db.database_product_name().await.unwrap();
+        let migrations = SsfSqlSchema::migrations(PREFIX, product.as_deref());
+        migrator.migrate(&migrations[..1]).await.unwrap();
+        for table in TABLES {
+            migrate_identifiers(&*db, table).await;
+        }
+        let error = stores.prepare_tables().await.unwrap_err().to_string();
+        assert!(
+            error.contains("migration 2 (exact identifiers) was not applied"),
+            "{name}: {error}"
+        );
+        assert!(error.contains("initialize-schema"), "{name}: {error}");
+        // and where it may, it brings them there
+        let stores = SsfSqlStores::from_config(db.clone(), &data_config("always", ISSUER));
+        stores.prepare_tables().await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(
+            SsfSqlSchema::mismatch(db.clone(), PREFIX).await.unwrap(),
+            None,
+            "{name}"
+        );
+        drop_tables(&*db).await;
+    }
+}
+
+#[tokio::test]
+async fn migrations_of_a_prefix_name_its_tables_and_constraints() {
+    let migrations = SsfSqlSchema::migrations("ssf.X_", Some("PostgreSQL"));
+    let baseline = &migrations[0].statements;
+    assert!(
+        baseline[0].starts_with("CREATE TABLE ssf.X_PROCESSED_SET"),
+        "{}",
+        baseline[0]
+    );
+    // a constraint and an index are not qualified with the schema
+    assert!(
+        baseline[0].contains("CONSTRAINT ssf_X_PROCESSED_SET_PK"),
+        "{}",
+        baseline[0]
+    );
+    assert_eq!(
+        baseline[1],
+        "CREATE INDEX ssf_X_PROCESSED_SET_IX1 ON ssf.X_PROCESSED_SET (STATE_CHANGED_AT)"
+    );
+    assert!(migrations[1].statements.is_empty());
+    assert_eq!(migrations[1].patience, None);
+    // the variant of a database, with how long the others wait for it
+    for (product, collation) in [("MySQL", "utf8mb4_0900_bin"), ("MariaDB", "utf8mb4_nopad_bin")] {
+        let exact = &SsfSqlSchema::migrations(PREFIX, Some(product))[1];
+        assert_eq!(exact.statements.len(), 3, "{product}");
+        assert!(exact.statements.iter().all(|s| s.contains(collation)), "{product}");
+        assert_eq!(exact.patience, Some(Duration::from_secs(30 * 60)), "{product}");
+        // what the store names for a table that is refused is what the migration runs
+        let named = SsfSqlSchema::exact_identifier_statements("EASYSSF_POLL_ACK", Some(product));
+        let squeezed = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(squeezed(&named[0]), squeezed(&exact.statements[2]), "{product}");
+    }
+    assert_eq!(
+        SsfSqlSchema::with_prefix(
+            "DROP INDEX IF EXISTS EASYSSF_A_IX1; create index if not exists easyssf_b on EASYSSF_B",
+            "EASYSSF_",
+            "s.P_"
+        ),
+        "DROP INDEX IF EXISTS s_P_A_IX1; create index if not exists s_P_b on s.P_B"
+    );
+    assert_eq!(SsfSqlSchema::database(Some("Microsoft SQL Server")), "sqlserver");
+    assert_eq!(SsfSqlSchema::database(Some("SQLite")), "unknown");
+    assert_eq!(SsfSqlSchema::database(None), "unknown");
+}
+
+fn step(version: u32, statements: &[&str]) -> SsfSqlMigrationStep {
+    SsfSqlMigrationStep {
+        version,
+        description: format!("step {version}"),
+        statements: statements.iter().map(|s| (*s).to_owned()).collect(),
+        patience: Some(Duration::from_millis(300)),
+    }
+}
+
+#[tokio::test]
+async fn migration_that_fails_stays_started_and_refuses_every_later_start() {
+    const VERSION: &str = "MIGRATOR_TEST_VERSION";
+    for (name, db) in databases().await {
+        let migrator = SsfSqlMigrator::new(db.clone(), VERSION, "receiver").unwrap();
+        assert_eq!(migrator.version().await.unwrap(), None);
+        assert!(!migrator.started().await.unwrap());
+        let one = step(1, &["CREATE TABLE MIGRATOR_TEST_ONE (ID INTEGER NOT NULL)"]);
+        let broken = step(
+            2,
+            &["CREATE TABLE MIGRATOR_TEST_TWO (ID INTEGER NOT NULL)", "THIS IS NO SQL"],
+        );
+        let three = step(3, &["DROP TABLE MIGRATOR_TEST_ONE"]);
+        let all = [three.clone(), one.clone(), broken.clone()];
+        let error = migrator.migrate(&all).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Migration 2 (step 2) failed at: THIS IS NO SQL"),
+            "{name}: {error}"
+        );
+        assert!(
+            error.contains("remove the row of version 2 of the component 'receiver'"),
+            "{name}: {error}"
+        );
+        // in the order of their numbers: the first ran, nothing after the one that failed
+        assert_eq!(
+            versions(&*db, VERSION, "receiver").await,
+            [(1, true), (2, false)],
+            "{name}"
+        );
+        assert_eq!(migrator.version().await.unwrap(), Some(1), "{name}");
+        assert!(db.table_exists("MIGRATOR_TEST_ONE").await.unwrap(), "{name}");
+        assert_eq!(
+            migrator.mismatch(&all).await.unwrap().as_deref(),
+            Some("migration 2 (step 2) was started and did not finish"),
+            "{name}"
+        );
+        // every later start waits its patience for the instance that started it, and refuses
+        let error = migrator.migrate(&all).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Migration 2 (step 2) was started and did not finish"),
+            "{name}: {error}"
+        );
+        assert!(db.table_exists("MIGRATOR_TEST_ONE").await.unwrap(), "{name}");
+
+        // somebody finished it by hand and says so
+        db.update(
+            &format!("UPDATE {VERSION} SET FINISHED_AT = 1 WHERE COMPONENT = 'receiver' AND VERSION = 2"),
+            &[],
+        )
+        .await
+        .unwrap();
+        let applied = migrator.migrate(&all).await.unwrap();
+        assert_eq!(applied, [three], "{name}");
+        assert_eq!(migrator.mismatch(&all).await.unwrap(), None, "{name}");
+
+        // another component has version numbers of its own in the same table
+        let transmitter = SsfSqlMigrator::new(db.clone(), VERSION, SsfSqlMigrator::TRANSMITTER).unwrap();
+        assert!(!transmitter.started().await.unwrap(), "{name}");
+        transmitter.baseline(&[step(1, &["NOT RUN"])]).await.unwrap();
+        assert_eq!(transmitter.version().await.unwrap(), Some(1), "{name}");
+        assert_eq!(versions(&*db, VERSION, "receiver").await.len(), 3, "{name}");
+        // two migrations with one number are refused, and names that are none
+        assert!(migrator.migrate(&[one.clone(), one.clone()]).await.is_err());
+        assert!(SsfSqlMigrator::new(db.clone(), "A B", "receiver").is_err());
+        assert!(SsfSqlMigrator::new(db.clone(), VERSION, "Receiver").is_err());
+        drop_tables(&*db).await;
+    }
+}
+
+/// Of several instances that start together one applies a migration and the others wait for it.
+#[tokio::test]
+async fn instances_that_start_together_apply_a_migration_once() {
+    for (name, db) in databases().await {
+        let starts = (0..4).map(|_| SsfSqlSchema::migrate(db.clone(), PREFIX));
+        let results = futures_util::future::join_all(starts).await;
+        let mut applied = 0;
+        for result in results {
+            applied += result.unwrap_or_else(|e| panic!("{name}: {e}")).len();
+        }
+        assert_eq!(applied, 2, "{name}");
+        assert_eq!(
+            versions(&*db, "EASYSSF_SCHEMA_VERSION", "receiver").await,
+            [(1, true), (2, true)],
+            "{name}"
+        );
+        drop_tables(&*db).await;
+    }
+}
+
+// ---- an issuer the column cannot keep
+
+#[tokio::test]
+async fn issuer_longer_than_its_column_is_refused_with_a_message_that_says_so() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let dedup = SqlSsfJtiDedupStore::new(db.clone(), PREFIX);
+        let acks = SqlSsfPollAckStore::new(db.clone(), PREFIX);
+        let long = format!("https://t.example/{}", "i".repeat(255));
+        let error = dedup.claim(&token_of(&long, "1")).await.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "An issuer of 273 characters cannot be kept in the table EASYSSF_PROCESSED_SET, which keeps 255"
+            ),
+            "{name}: {error}"
+        );
+        // the issuer may be a poll endpoint with a secret in its query: it is not quoted
+        assert!(!error.contains("iiii"), "{name}: {error}");
+        let claim = SsfJtiClaim::Granted(1);
+        assert!(dedup.processed(&token_of(&long, "1"), claim).await.is_err(), "{name}");
+        assert!(dedup.forget(&token_of(&long, "1"), claim).await.is_err(), "{name}");
+        assert!(dedup.renew(&token_of(&long, "1"), claim).await.is_err(), "{name}");
+        let error = acks
+            .record(&long, SsfPendingAck::ack("1"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("EASYSSF_POLL_ACK"), "{name}: {error}");
+        assert!(acks.pending(&long, 1).await.is_err(), "{name}");
+        assert!(acks.size(&long).await.is_err(), "{name}");
+        assert!(acks.remove(&long, &["1".to_owned()]).await.is_err(), "{name}");
+        assert_eq!(count(&*db, "EASYSSF_PROCESSED_SET").await, 0, "{name}");
+        assert_eq!(count(&*db, "EASYSSF_POLL_ACK").await, 0, "{name}");
+
+        // as long as the column
+        let fits = format!("https://t.example/{}", "i".repeat(255 - 18));
+        assert_eq!(fits.len(), 255);
+        assert!(dedup.claim(&token_of(&fits, "1")).await.unwrap().is_granted(), "{name}");
+        acks.record(&fits, SsfPendingAck::ack("1")).await.unwrap();
+        assert_eq!(acks.size(&fits).await.unwrap(), 1, "{name}");
+
+        // 255 characters of which one is outside of the Basic Multilingual Plane: kept by the
+        // databases that count characters, refused where the count is the one of UTF-16
+        let between = format!("https://t.example/{}{}", '\u{1F511}', "i".repeat(255 - 19));
+        assert_eq!(between.chars().count(), 255);
+        let counts_characters = matches!(name, "postgres" | "mysql" | "mariadb");
+        let claimed = dedup.claim(&token_of(&between, "1")).await;
+        if counts_characters {
+            assert!(claimed.unwrap().is_granted(), "{name}");
+        } else {
+            let error = claimed.unwrap_err().to_string();
+            assert!(
+                error.contains("An issuer of 255 characters, 256 in UTF-16 code units,"),
+                "{name}: {error}"
+            );
+        }
+
+        // the receiver asks when it starts, for the issuers of its transmitters
+        let stores = SsfSqlStores::from_config(db.clone(), &data_config("never", &long));
+        let error = stores.prepare_tables().await.unwrap_err().to_string();
+        assert!(error.contains("An issuer of 273 characters"), "{name}: {error}");
+        drop_tables(&*db).await;
     }
 }

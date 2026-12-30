@@ -134,6 +134,18 @@ impl SqlSsfJtiDedupStore {
         .await
     }
 
+    /// Refuses an issuer the table cannot keep, see [`SsfSqlSchema::require_storable_issuer`].
+    /// The store asks with every access; an application asks when it starts, for the issuers of
+    /// its transmitters, as [`SsfSqlStores::prepare_tables`](crate::SsfSqlStores::prepare_tables)
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// If the issuer has more than 255 characters as the database counts them.
+    pub async fn require_storable_issuer(&self, issuer: &str) -> Result<(), SsfSqlError> {
+        SsfSqlSchema::require_storable_issuer(&*self.db, issuer, &self.table).await
+    }
+
     async fn select(&self, token: &SsfEventToken) -> Result<Option<(String, i64)>, SsfSqlError> {
         let rows = self
             .db
@@ -154,6 +166,7 @@ impl SqlSsfJtiDedupStore {
 #[async_trait]
 impl SsfJtiDedupStore for SqlSsfJtiDedupStore {
     async fn claim(&self, token: &SsfEventToken) -> Result<SsfJtiClaim, BoxError> {
+        self.require_storable_issuer(token.issuer()).await?;
         let now = (self.clock)();
         self.remove_expired(now).await?;
         let claim_token = millis(now);
@@ -202,6 +215,7 @@ impl SsfJtiDedupStore for SqlSsfJtiDedupStore {
     }
 
     async fn processed(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<(), BoxError> {
+        self.require_storable_issuer(token.issuer()).await?;
         let now = millis((self.clock)());
         let updated = self
             .db
@@ -235,6 +249,7 @@ impl SsfJtiDedupStore for SqlSsfJtiDedupStore {
     }
 
     async fn forget(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<(), BoxError> {
+        self.require_storable_issuer(token.issuer()).await?;
         self.db
             .update(
                 &self.delete,
@@ -245,6 +260,7 @@ impl SsfJtiDedupStore for SqlSsfJtiDedupStore {
     }
 
     async fn renew(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<Option<SsfJtiClaim>, BoxError> {
+        self.require_storable_issuer(token.issuer()).await?;
         // the new STATE_CHANGED_AT is the token of the renewed claim: later than the old one even
         // within the same millisecond, so that the row is seen as changed
         let renewed_token = millis((self.clock)()).max(claim.token() + 1);
