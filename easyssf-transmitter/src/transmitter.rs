@@ -1249,7 +1249,7 @@ impl SsfTransmitter {
             let code = error
                 .get(protocol::ERR)
                 .and_then(Value::as_str)
-                .unwrap_or(protocol::INVALID_REQUEST);
+                .unwrap_or(protocol::ERROR_INVALID_REQUEST);
             // what the receiver sent is text of another party: its length is the transmitter's
             let description: String = error
                 .get(protocol::DESCRIPTION)

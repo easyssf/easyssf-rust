@@ -28,14 +28,14 @@ pub const ERR: &str = "err";
 pub const DESCRIPTION: &str = "description";
 
 /// RFC 8935, section 2.4: the request or the SET could not be read.
-pub const INVALID_REQUEST: &str = "invalid_request";
+pub const ERROR_INVALID_REQUEST: &str = "invalid_request";
 /// RFC 8935, section 2.4: the SET is signed or encrypted with a key the receiver does not accept.
-pub const INVALID_KEY: &str = "invalid_key";
+pub const ERROR_INVALID_KEY: &str = "invalid_key";
 /// RFC 8935, section 2.4: the issuer of the SET is not one of the receiver.
-pub const INVALID_ISSUER: &str = "invalid_issuer";
+pub const ERROR_INVALID_ISSUER: &str = "invalid_issuer";
 /// RFC 8935, section 2.4: the SET is not addressed to the receiver.
-pub const INVALID_AUDIENCE: &str = "invalid_audience";
+pub const ERROR_INVALID_AUDIENCE: &str = "invalid_audience";
 /// RFC 8935, section 2.4: the receiver could not authenticate the transmitter.
-pub const AUTHENTICATION_FAILED: &str = "authentication_failed";
+pub const ERROR_AUTHENTICATION_FAILED: &str = "authentication_failed";
 /// RFC 8935, section 2.4: the transmitter is not authorized to deliver to the receiver.
-pub const ACCESS_DENIED: &str = "access_denied";
+pub const ERROR_ACCESS_DENIED: &str = "access_denied";

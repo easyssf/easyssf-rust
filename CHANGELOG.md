@@ -146,7 +146,7 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   writes the metadata of a transmitter and `from_claims` reads it.
 - `easyssf_core::protocol` holds the names of the delivery methods as constants: the media type
   and the `typ` of a SET, the members of a poll request and response (RFC 8936), the members of an
-  error and the error codes (RFC 8935). `easyssf_core::uris::is_loopback` is the loopback check
+  error and the error codes (RFC 8935), named `ERROR_INVALID_REQUEST` and so on. `easyssf_core::uris::is_loopback` is the loopback check
   of `SsfTransmitterUriPolicy`, which still has it. `easyssf_core::unicode` tells a JSON document
   with text that is not Unicode from one that is malformed otherwise.
 - `private_key_jwt` for an authorization server that finds the key of the client by its
