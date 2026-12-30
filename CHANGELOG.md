@@ -222,6 +222,9 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   [`easyssf-transmitter-sqlx`](easyssf-transmitter-sqlx), not published either, has them on
   SQLite, PostgreSQL, MySQL and MariaDB, with the schema and the numbered migrations of
   `easyssf-transmitter-jdbc` of the Java library.
+  Its metadata and its JWK Set can be read from a page of another origin (CORS), and its signer
+  refuses a key that is for encryption or whose `key_ops` lack `sign`, and publishes a key that
+  signs as one that verifies.
 - **Examples of a transmitter**, in [`examples-transmitter/`](examples-transmitter), not
   published: an application that is a transmitter and nothing else, a transmitter for the
   workload identity events of the OpenID WISE profile (a draft), whose event types are a family

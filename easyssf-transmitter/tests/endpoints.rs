@@ -657,3 +657,104 @@ async fn receiver_may_ask_for_a_verification_once_in_the_interval() {
     assert_eq!(sets[0]["sub_id"], json!({ "format": "opaque", "id": stream_id }));
     assert_eq!(sets[0]["iss"], ISSUER);
 }
+
+// ---- a page of another origin (CORS)
+
+async fn preflight(endpoints: &SsfTransmitterEndpoints, url: &str) -> easyssf_transmitter::SsfEndpointResponse {
+    let request = easyssf_transmitter::SsfEndpointRequest::new("OPTIONS", url::Url::parse(url).unwrap())
+        .with_header("origin", "https://console.example")
+        .with_header("Access-Control-Request-Method", "GET")
+        .with_header("Access-Control-Request-Headers", "x-requested-with");
+    endpoints.handle(request).await
+}
+
+fn cors_headers(response: &easyssf_transmitter::SsfEndpointResponse) -> Vec<&str> {
+    response
+        .headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| name.starts_with("Access-Control-"))
+        .collect()
+}
+
+const METADATA: &str = "https://tx.example/.well-known/ssf-configuration/tenants/a";
+
+#[tokio::test]
+async fn endpoints_that_need_credentials_permit_no_other_origin() {
+    let endpoints = endpoints(&transmitter());
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    for path in [
+        "/streams".to_owned(),
+        "/status".to_owned(),
+        "/verify".to_owned(),
+        "/subjects/add".to_owned(),
+        "/subjects/remove".to_owned(),
+        format!("/poll/{stream_id}"),
+    ] {
+        let preflight = preflight(&endpoints, &format!("{ISSUER}{path}")).await;
+        assert!([401, 405].contains(&preflight.status), "{path}: {}", preflight.status);
+        assert!(cors_headers(&preflight).is_empty(), "{path}");
+        let url = url::Url::parse(&format!("{ISSUER}{path}")).unwrap();
+        assert!(!endpoints.permits_cross_origin(&url), "{path}");
+    }
+    let read = call(&endpoints, "GET", "/streams", None).await;
+    assert_eq!(read.status, 200);
+    assert!(cors_headers(&read).is_empty());
+    // of another transmitter
+    let other = url::Url::parse("https://other.example/jwks").unwrap();
+    assert!(!endpoints.permits_cross_origin(&other));
+}
+
+#[tokio::test]
+async fn metadata_and_keys_are_not_read_from_another_origin_when_that_is_turned_off() {
+    let endpoints = endpoints(&transmitter()).with_cors_enabled(false);
+    for url in [METADATA.to_owned(), format!("{ISSUER}/jwks")] {
+        assert!(
+            !endpoints.permits_cross_origin(&url::Url::parse(&url).unwrap()),
+            "{url}"
+        );
+        let preflight = preflight(&endpoints, &url).await;
+        assert_eq!(preflight.status, 405, "{url}");
+        assert!(cors_headers(&preflight).is_empty(), "{url}");
+        let read = endpoints
+            .handle(easyssf_transmitter::SsfEndpointRequest::new(
+                "GET",
+                url::Url::parse(&url).unwrap(),
+            ))
+            .await;
+        assert_eq!(read.status, 200, "{url}");
+        assert!(cors_headers(&read).is_empty(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn metadata_and_keys_are_read_from_any_origin() {
+    let endpoints = endpoints(&transmitter());
+    for url in [METADATA.to_owned(), format!("{ISSUER}/jwks")] {
+        let parsed = url::Url::parse(&url).unwrap();
+        assert!(endpoints.permits_cross_origin(&parsed), "{url}");
+        let read = endpoints
+            .handle(easyssf_transmitter::SsfEndpointRequest::new("GET", parsed.clone()))
+            .await;
+        assert_eq!(read.status, 200, "{url}");
+        assert_eq!(header(&read, "Access-Control-Allow-Origin"), Some("*"), "{url}");
+        assert_eq!(header(&read, "Access-Control-Allow-Credentials"), None, "{url}");
+
+        let preflight = preflight(&endpoints, &url).await;
+        assert_eq!(preflight.status, 204, "{url}");
+        assert_eq!(preflight.body, None, "{url}");
+        assert_eq!(header(&preflight, "Access-Control-Allow-Origin"), Some("*"), "{url}");
+        assert_eq!(header(&preflight, "Access-Control-Allow-Methods"), Some("GET"), "{url}");
+        assert_eq!(
+            header(&preflight, "Access-Control-Allow-Headers"),
+            Some("x-requested-with"),
+            "{url}"
+        );
+        assert_eq!(header(&preflight, "Access-Control-Allow-Credentials"), None, "{url}");
+        // OPTIONS that is no preflight request is a method the document does not have
+        let options = endpoints
+            .handle(easyssf_transmitter::SsfEndpointRequest::new("OPTIONS", parsed))
+            .await;
+        assert_eq!(options.status, 405, "{url}");
+    }
+}

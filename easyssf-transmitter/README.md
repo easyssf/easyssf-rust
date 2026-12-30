@@ -114,6 +114,21 @@ a receiver that added `wimse://trust.example.com` gets the events of
 `wimse://trust.example.com/workload/payment`. A closure names other subjects, a tenant for its
 users for instance.
 
+**Pages of another origin.** The metadata and the JWK Set are public documents, and a page of
+another origin may read them: they are answered with `Access-Control-Allow-Origin: *`, and a
+preflight request for them is answered (CORS). OpenID Connect Discovery recommends that, and so
+does the draft of SSF 1.1 (section 7.2), so that a client in a browser can find a transmitter and
+verify a SET. `SsfTransmitterEndpoints::with_cors_enabled(false)` turns it off. The other
+endpoints need a token and never permit a request of another origin. Whatever serves HTTP passes
+the headers `Origin`, `Access-Control-Request-Method` and `Access-Control-Request-Headers` on
+with the request (`SsfEndpointRequest::with_header`), and a framework that answers preflight
+requests itself can ask `permits_cross_origin(url)`.
+
+**The signing key.** `JwtSsfSetSigner::new` takes a key with its JWK and refuses one that says it
+is for encryption (`use`), or whose `key_ops` have neither `sign` nor `verify`. A key that signs
+is published as one that verifies, and without its private part: a receiver that goes by
+`key_ops`, Web Crypto for instance, refuses to verify with a key that says `sign`.
+
 ## Delivery
 
 A signed SET is written into the outbox for its stream, and an entry is in one of four states:

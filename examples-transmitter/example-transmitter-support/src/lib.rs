@@ -233,7 +233,18 @@ async fn handle(State(endpoints): State<SsfTransmitterEndpoints>, request: Reque
         .filter_map(|value| value.to_str().ok())
         .collect();
     let proof = (!proofs.is_empty()).then(|| proofs.join(","));
-    let request = SsfEndpointRequest::new(parts.method.as_str(), url)
+    let mut request = SsfEndpointRequest::new(parts.method.as_str(), url);
+    // for the metadata and the JWK Set, which a page of another origin may read (CORS)
+    for name in [
+        "Origin",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers",
+    ] {
+        if let Some(value) = parts.headers.get(name).and_then(|value| value.to_str().ok()) {
+            request = request.with_header(name, value);
+        }
+    }
+    let request = request
         .with_authorization(authorization)
         .with_dpop(proof.as_deref())
         .with_body((!body.is_empty()).then_some(body.as_str()));

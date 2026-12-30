@@ -49,6 +49,10 @@ pub struct SsfEndpointRequest {
     /// hands one over: for a token that is bound to it (RFC 8705). Only from where the
     /// application trusts it, not from a header any caller can send.
     pub client_certificate: Option<Vec<u8>>,
+    /// Other headers of the request, by their names. The ones that are looked at are `Origin`,
+    /// `Access-Control-Request-Method` and `Access-Control-Request-Headers`, for a request of a
+    /// page of another origin (CORS).
+    pub headers: Vec<(String, String)>,
     /// The body, if any.
     pub body: Option<String>,
 }
@@ -62,8 +66,23 @@ impl SsfEndpointRequest {
             authorization: None,
             dpop: None,
             client_certificate: None,
+            headers: Vec::new(),
             body: None,
         }
+    }
+
+    /// The request with one more header.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// The first header of that name, whatever its case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
 
     /// The request with a `DPoP` header.
@@ -159,6 +178,7 @@ enum Target {
 pub struct SsfTransmitterEndpoints {
     transmitter: SsfTransmitter,
     authenticator: Arc<dyn SsfReceiverAuthenticator>,
+    cors_enabled: bool,
 }
 
 impl SsfTransmitterEndpoints {
@@ -167,7 +187,57 @@ impl SsfTransmitterEndpoints {
         Self {
             transmitter,
             authenticator: Arc::new(authenticator),
+            cors_enabled: true,
         }
+    }
+
+    /// Whether the metadata and the JWK Set may be read from a page of another origin with
+    /// Cross-Origin Resource Sharing (Fetch Standard, "CORS protocol"); on by default. Both are
+    /// public documents, and OpenID Connect Discovery 1.0, sections 3 and 4, and the draft of
+    /// SSF 1.1, section 7.2, recommend it, so that a client in a browser can read them: they are
+    /// answered with `Access-Control-Allow-Origin: *`, and a preflight request for them is
+    /// answered. The endpoints a receiver has to authenticate for never permit it, whatever is
+    /// set here.
+    pub fn with_cors_enabled(mut self, cors_enabled: bool) -> Self {
+        self.cors_enabled = cors_enabled;
+        self
+    }
+
+    /// Whether a request from a page of another origin to the URL is permitted
+    /// ([`with_cors_enabled`](Self::with_cors_enabled)): it is the metadata or the JWK Set of
+    /// this transmitter. For whatever serves HTTP and answers preflight requests itself.
+    pub fn permits_cross_origin(&self, url: &Url) -> bool {
+        self.cors_enabled && matches!(self.target(url), Some(Target::Metadata | Target::Jwks))
+    }
+
+    /// The metadata or the JWK Set, which anyone may read, also a page of another origin unless
+    /// [`with_cors_enabled`](Self::with_cors_enabled) says otherwise: the response permits
+    /// every origin, as it is the same for all and no credentials are involved, and a preflight
+    /// request (Fetch Standard, "CORS-preflight request": `OPTIONS` with `Origin` and
+    /// `Access-Control-Request-Method`) is answered for `GET`, with the headers it asks for.
+    fn public_document(&self, request: &SsfEndpointRequest, document: impl FnOnce() -> Value) -> SsfEndpointResponse {
+        let read = |request: &SsfEndpointRequest| match request.method.as_str() {
+            "GET" => SsfEndpointResponse::json(200, &document()),
+            _ => SsfEndpointResponse::method_not_allowed("GET"),
+        };
+        if !self.cors_enabled {
+            return read(request);
+        }
+        if request.method == "OPTIONS"
+            && request.header("Origin").is_some()
+            && request.header("Access-Control-Request-Method").is_some()
+        {
+            let mut preflight = SsfEndpointResponse::empty(204)
+                .with_header("Access-Control-Allow-Origin", "*")
+                .with_header("Access-Control-Allow-Methods", "GET");
+            if let Some(requested) = request.header("Access-Control-Request-Headers") {
+                preflight = preflight
+                    .with_header("Access-Control-Allow-Headers", requested)
+                    .with_header("Vary", "Access-Control-Request-Headers");
+            }
+            return preflight.with_header("Access-Control-Max-Age", "86400");
+        }
+        read(request).with_header("Access-Control-Allow-Origin", "*")
     }
 
     /// The transmitter.
@@ -241,11 +311,10 @@ impl SsfTransmitterEndpoints {
         }
         let method = request.method.as_str();
         match target {
-            Target::Metadata if method == "GET" => {
-                return SsfEndpointResponse::json(200, &Value::Object(transmitter.metadata().claims().clone()));
+            Target::Metadata => {
+                return self.public_document(&request, || Value::Object(transmitter.metadata().claims().clone()));
             }
-            Target::Jwks if method == "GET" => return SsfEndpointResponse::json(200, &transmitter.jwk_set()),
-            Target::Metadata | Target::Jwks => return SsfEndpointResponse::method_not_allowed("GET"),
+            Target::Jwks => return self.public_document(&request, || transmitter.jwk_set()),
             _ => {}
         }
         // RFC 6750, section 2.3: a token in the query is not looked at
@@ -447,6 +516,7 @@ impl SsfHttpClient for SsfTransmitterEndpoints {
                 authorization: request.header("Authorization").map(str::to_owned),
                 dpop: request.header("DPoP").map(str::to_owned),
                 client_certificate: None,
+                headers: Vec::new(),
                 url: request.url,
                 body: request.body,
             })
