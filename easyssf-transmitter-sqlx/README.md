@@ -49,13 +49,15 @@ stands for: an issuer is a URL of any length, and the default collations of MySQ
 
 - The rows are written for this transmitter. The tables are the ones of the Java library, but a
   Java transmitter and this one do not share an outbox.
-- The `Authorization` header a receiver wants its pushes to carry is kept as it was sent, in the
-  `REQUEST` column of a stream: the database is to be protected as a secret is. The Java library
-  has a `SsfSecretStore` for it.
+- The `Authorization` header a receiver wants its pushes to carry is kept in the `REQUEST` column
+  of a stream as the transmitter hands it over: as it was sent, unless the transmitter has an
+  `SsfSecretStore`, which puts a reference in its place. There is no secret store on a database
+  here.
 - The signing key is not kept.
 - A SET that is due is handed to one of the instances that share the tables: it is claimed for a
-  while, and given back with what became of the push, or by not doing so in time. Nothing keeps
-  two instances from changing the same stream at the same moment, or from creating two streams
-  for one receiver: the table `EASYSSF_LOCK` is created and not used.
+  while, and given back with what became of the push, or by not doing so in time. Streams are
+  changed under `SqlSsfTransmitterLock`, a row of the table `EASYSSF_LOCK` with a holder and a
+  lease, which `apply` gives the transmitter: a receiver has one stream whichever instance it
+  asks.
 - A time of a stream is kept in seconds, as the schema has it.
 - A store does not take part in a transaction of the application.

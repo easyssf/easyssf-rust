@@ -723,6 +723,101 @@ async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgo
     }
 }
 
+// ---- the lock
+
+#[tokio::test]
+async fn lock_is_one_instances_at_a_time_and_free_again_after_its_lease() {
+    use easyssf_transmitter::SsfTransmitterLock;
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let clock = TestClock::new();
+        let (lock, other_instance) = (
+            stores.lock().with_clock(clock.clock()),
+            stores.lock().with_clock(clock.clock()),
+        );
+        let lease = Duration::from_secs(30);
+        assert!(
+            lock.try_acquire("easyssf-streams:tx", "a", lease).await.unwrap(),
+            "{name}"
+        );
+        // the same holder may take a lock again that it has
+        assert!(
+            lock.try_acquire("easyssf-streams:tx", "a", lease).await.unwrap(),
+            "{name}"
+        );
+        assert!(
+            !other_instance
+                .try_acquire("easyssf-streams:tx", "b", lease)
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // a name in another case is another lock
+        assert!(
+            other_instance
+                .try_acquire("easyssf-streams:TX", "b", lease)
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // given back by its holder only
+        other_instance.release("easyssf-streams:tx", "b").await.unwrap();
+        assert!(
+            !other_instance
+                .try_acquire("easyssf-streams:tx", "b", lease)
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        lock.release("easyssf-streams:tx", "a").await.unwrap();
+        assert!(
+            other_instance
+                .try_acquire("easyssf-streams:tx", "b", lease)
+                .await
+                .unwrap(),
+            "{name}"
+        );
+        // an instance that went away lets the others go on when its lease is over
+        clock.advance(Duration::from_secs(29));
+        assert!(
+            !lock.try_acquire("easyssf-streams:tx", "a", lease).await.unwrap(),
+            "{name}"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            lock.try_acquire("easyssf-streams:tx", "a", lease).await.unwrap(),
+            "{name}"
+        );
+        assert!(lock.try_acquire("", "a", lease).await.is_err(), "{name}");
+    }
+}
+
+/// Two instances of an application on the same tables: a receiver has one stream, whichever of
+/// them it asks, also when it asks both at the same moment.
+#[tokio::test]
+async fn receiver_has_one_stream_whichever_instance_it_asks() {
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let clock = TestClock::new();
+        let receiver = Accepting::default();
+        let instances = [
+            transmitter(&stores, &receiver, &clock),
+            transmitter(&stores, &receiver, &clock),
+        ];
+        let request = SsfStreamRequest::builder().delivery(SsfStreamDelivery::poll());
+        let (one, other) = tokio::join!(
+            instances[0].create_stream("acme", &request),
+            instances[1].create_stream("acme", &request)
+        );
+        assert_eq!(one.is_ok() as usize + other.is_ok() as usize, 1, "{name}");
+        assert_eq!(instances[0].event_streams().await.unwrap().len(), 1, "{name}");
+        // and each sees what the other did
+        let stream = one.or(other).unwrap();
+        instances[1].delete_stream("acme", stream.stream_id()).await.unwrap();
+        assert!(instances[0].event_streams().await.unwrap().is_empty(), "{name}");
+    }
+}
+
 // ---- registrations of receivers
 
 #[tokio::test]

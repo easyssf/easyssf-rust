@@ -13,7 +13,7 @@ use easyssf_core::{BoxError, SsfDeliveryMethod};
 use easyssf_transmitter::{
     SsfDeadLetterCause, SsfEventStream, SsfOutboxEntry, SsfOutboxSettings, SsfOutboxStatus, SsfOutboxStore,
     SsfOutboxUpdate, SsfReceiverRegistration, SsfReceiverRegistrationStore, SsfStreamStore, SsfStreamSubjectStore,
-    SsfTransmitterBuilder, subject_key,
+    SsfTransmitterBuilder, SsfTransmitterLock, subject_key,
 };
 use serde_json::{Map, Value, json};
 
@@ -131,13 +131,92 @@ impl SsfTransmitterSqlStores {
         }
     }
 
-    /// Gives a transmitter these stores in place of its stores in memory.
+    /// The lock the instances that share the tables change their streams under.
+    pub fn lock(&self) -> SqlSsfTransmitterLock {
+        SqlSsfTransmitterLock {
+            db: self.db.clone(),
+            table: SsfTransmitterSqlSchema::table(&self.table_prefix, "LOCK"),
+            clock: easyssf_core::system_clock(),
+        }
+    }
+
+    /// Gives a transmitter these stores in place of its stores in memory, and the lock of the
+    /// database in place of the one of its process.
     pub fn apply(&self, builder: SsfTransmitterBuilder) -> SsfTransmitterBuilder {
         builder
+            .lock(self.lock())
             .stream_store(self.streams())
             .stream_subject_store(self.stream_subjects())
             .outbox_store(self.outbox())
             .receiver_registration_store(self.receiver_registrations())
+    }
+}
+
+// ---- the lock
+
+/// [`SsfTransmitterLock`] on a database table: a row with a holder and a lease, which one of the
+/// instances that ask at the same moment gets.
+#[derive(Clone)]
+pub struct SqlSsfTransmitterLock {
+    db: Arc<dyn SsfSqlOperations>,
+    table: String,
+    clock: easyssf_core::Clock,
+}
+
+impl SqlSsfTransmitterLock {
+    /// The lock with another clock, for tests of a lease.
+    pub fn with_clock(mut self, clock: easyssf_core::Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+#[async_trait]
+impl SsfTransmitterLock for SqlSsfTransmitterLock {
+    async fn try_acquire(&self, name: &str, holder: &str, lease: Duration) -> Result<bool, BoxError> {
+        if name.trim().is_empty() || holder.trim().is_empty() || lease.is_zero() {
+            return Err("A lock has a name, a holder and a lease".into());
+        }
+        let now = millis((self.clock)());
+        let until = now.saturating_add(lease.as_millis().min(i64::MAX as u128) as i64);
+        let name_key = key(&[name]);
+        // free, run out, or the holder's own: one statement, which only one instance wins
+        let acquire = format!(
+            "UPDATE {} SET HOLDER = ?, LOCKED_UNTIL = ? WHERE NAME_KEY = ? AND (HOLDER = ? OR LOCKED_UNTIL <= ?)",
+            self.table
+        );
+        let args = [
+            holder.into(),
+            until.into(),
+            name_key.as_str().into(),
+            holder.into(),
+            now.into(),
+        ];
+        if self.db.update(&acquire, &args).await? == 1 {
+            return Ok(true);
+        }
+        // nobody ever had it
+        let insert = format!(
+            "INSERT INTO {} (NAME_KEY, NAME, HOLDER, LOCKED_UNTIL) VALUES (?, ?, ?, ?)",
+            self.table
+        );
+        let args = [name_key.into(), bounded(name, 2048).into(), holder.into(), until.into()];
+        match self.db.update(&insert, &args).await {
+            Ok(inserted) => Ok(inserted == 1),
+            // another instance was faster
+            Err(error) if error.is_duplicate_key() => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn release(&self, name: &str, holder: &str) -> Result<(), BoxError> {
+        // run out from now on, for the holder that still has it
+        let sql = format!(
+            "UPDATE {} SET LOCKED_UNTIL = 0 WHERE NAME_KEY = ? AND HOLDER = ?",
+            self.table
+        );
+        self.db.update(&sql, &[key(&[name]).into(), holder.into()]).await?;
+        Ok(())
     }
 }
 

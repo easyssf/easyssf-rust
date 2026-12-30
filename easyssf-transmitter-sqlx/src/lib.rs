@@ -29,11 +29,10 @@
 //!
 //! What it does not do: the signing key is not kept, so a transmitter that is to keep its key
 //! over a restart is given one ([`JwtSsfSetSigner::new`](easyssf_transmitter::JwtSsfSetSigner::new));
-//! the `Authorization` header a receiver wants its pushes to carry is kept as it was sent, in the
-//! `REQUEST` column, so the database is to be protected as a secret is; and instances that share
-//! the tables hand each SET that is due to one of them, but do not keep each other from changing
-//! the same stream at the same moment (the table `EASYSSF_LOCK` of the Java library is created
-//! and not used).
+//! and the `Authorization` header a receiver wants its pushes to carry is kept as the transmitter
+//! hands it over, in the `REQUEST` column: as it was sent, unless the transmitter has a secret
+//! store. Instances that share the tables hand each SET that is due to one of them, and change
+//! their streams under [`SqlSsfTransmitterLock`], a row of the table `EASYSSF_LOCK`.
 
 mod schema;
 mod stores;
@@ -41,5 +40,5 @@ mod stores;
 pub use schema::SsfTransmitterSqlSchema;
 pub use stores::{
     SqlSsfOutboxStore, SqlSsfReceiverRegistrationStore, SqlSsfStreamStore, SqlSsfStreamSubjectStore,
-    SsfTransmitterSqlStores,
+    SqlSsfTransmitterLock, SsfTransmitterSqlStores,
 };
