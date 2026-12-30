@@ -400,7 +400,8 @@ impl SsfTransmitter {
             .stream_id(stream_id)
             .issuer(self.issuer())
             .audience(&audience)
-            .events_supported(&settings.events_supported_uris())
+            // validated with the settings
+            .events_supported(&settings.events_supported_uris().unwrap_or_default())
             .min_verification_interval((!interval.is_zero()).then_some(interval))
             .delivery(delivery)
             .build()
@@ -772,8 +773,15 @@ impl SsfTransmitter {
     /// several streams is not published to all or none; publishing it again under an
     /// [idempotency key](SsfPublication::idempotency_key) reaches the streams that were missed
     /// and passes over the ones that have it.
-    pub async fn publish(&self, event: &dyn SsfEvent, subject: &SsfSubject) -> Result<Vec<String>, SsfPublishError> {
-        self.publish_with(SsfPublication::of(event, subject)).await
+    ///
+    /// The event and the subject are read before the future is returned, which holds neither:
+    /// it is `Send` whatever the event is, for a handler of a web framework or a spawned task.
+    pub fn publish(
+        &self,
+        event: &dyn SsfEvent,
+        subject: &SsfSubject,
+    ) -> impl Future<Output = Result<Vec<String>, SsfPublishError>> + Send + use<'_> {
+        self.publish_with(SsfPublication::of(event, subject))
     }
 
     /// Publishes an event with what makes it the same event when it is published again, see

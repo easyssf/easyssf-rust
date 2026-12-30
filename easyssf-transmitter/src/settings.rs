@@ -195,6 +195,7 @@ impl SsfTransmitterSettings {
             return Err("The issuer must not have a query or fragment".to_owned());
         }
         patterns::validate(&self.insecure_push_endpoint_patterns)?;
+        self.events_supported_uris()?;
         if self
             .insecure_push_endpoint_patterns
             .iter()
@@ -214,16 +215,19 @@ impl SsfTransmitterSettings {
         Ok(issuer)
     }
 
-    /// The event types the transmitter can send, as URIs, each once.
-    pub fn events_supported_uris(&self) -> Vec<String> {
-        let mut uris: Vec<String> = Vec::new();
-        for event_type in &self.events_supported {
-            let uri = event_types::resolve(event_type);
-            if !uris.contains(&uri) {
-                uris.push(uri);
-            }
+    /// The event types the transmitter can send, as URIs, each once: an alias or a URI of
+    /// [`events_supported`](Self::events_supported) is its event type, and the name of an event
+    /// family (`caep`, or one an application registered) is all its event types that are known
+    /// by name, see [`event_types::resolve_all`].
+    ///
+    /// # Errors
+    ///
+    /// If a family is named that has no event types known by name, or no event type is named.
+    pub fn events_supported_uris(&self) -> Result<Vec<String>, String> {
+        if self.events_supported.is_empty() {
+            return Err("The transmitter must support an event type".to_owned());
         }
-        uris
+        event_types::resolve_all(&self.events_supported).map_err(|e| e.to_string())
     }
 
     /// Whether the transmitter pushes to the URL: an https URL, or an http URL its
@@ -331,5 +335,33 @@ mod tests {
             .sum();
         assert_eq!(waited, outbox.backoff.iter().sum::<Duration>());
         assert!(waited > Duration::from_secs(31 * 3600) && waited < Duration::from_secs(32 * 3600));
+    }
+
+    #[test]
+    fn family_stands_for_its_event_types_among_the_supported_ones() {
+        use easyssf_core::event_types::SsfEventFamily;
+        let namespace = "https://events.acme.example/transmitter-fleet/";
+        let family = SsfEventFamily::register("acme-tx-fleet", namespace).unwrap();
+        let mut settings = SsfTransmitterSettings::new("https://tx.example");
+        settings.events_supported = vec!["acme-tx-fleet".to_owned(), "CaepSessionRevoked".to_owned()];
+        // a family nobody named event types of would be a list of nothing
+        let error = settings.validate().unwrap_err();
+        assert!(error.contains("acme-tx-fleet"), "{error}");
+        settings.events_supported.clear();
+        assert!(settings.validate().is_err());
+
+        family
+            .register_event_types(&["vehicle-parked", "vehicle-moved"])
+            .unwrap();
+        settings.events_supported = vec!["acme-tx-fleet".to_owned(), "CaepSessionRevoked".to_owned()];
+        settings.validate().unwrap();
+        assert_eq!(
+            settings.events_supported_uris().unwrap(),
+            [
+                format!("{namespace}vehicle-moved"),
+                format!("{namespace}vehicle-parked"),
+                event_types::CAEP_SESSION_REVOKED.to_owned()
+            ]
+        );
     }
 }

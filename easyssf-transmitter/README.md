@@ -37,13 +37,13 @@ let endpoints = SsfTransmitterEndpoints::new(
 transmitter.start();                         // delivers in the background
 
 // when a session ends
-let event = SsfGenericEvent::of("CaepSessionRevoked", None).unwrap();
+let event = SsfGenericEvent::builder("CaepSessionRevoked").build();
 let subject = SsfSubject::from(Some(&subjects::iss_sub("https://idp.example", user_id)));
 transmitter.publish(&event, &subject).await?;
 ```
 
 `SsfTransmitterSettings` is what makes one transmitter differ from another: its issuer, the events
-it supports, the delivery methods it offers, which subjects a stream gets by default, the audience
+it supports (by alias, by URI, or by the name of an event family for all its event types), the delivery methods it offers, which subjects a stream gets by default, the audience
 of its SETs. Both the metadata it publishes and how it behaves follow from them.
 
 `SsfTransmitterEndpoints::handle` takes a request (method, URL, `Authorization`, body) and returns
@@ -131,7 +131,9 @@ is made in the background. `start()` does the same for all streams (`reconcile_s
   http URL of a loopback address: where it pushes without TLS is not concluded from its issuer.
   `insecure_push_endpoint_patterns` names the http URLs it pushes to, none by default:
   `http://localhost:9001/ssf/*` for one receiver, `http://*` for any, for development. A URL with
-  user information, a fragment, dot segments or an encoded dot fits no pattern.
+  user information, a fragment, dot segments or an encoded dot fits no pattern. A pattern no URL
+  fits is refused with the settings: one with a query before its `*`, as it is the path that is
+  compared with such a beginning, and one whose path no URL may have.
 - `push_endpoint_policy` on the builder is a rule of the application on top: asked with the URL
   and the receiver when a stream is created or its delivery changed, and again right before
   every push. A SET for an endpoint that is refused at that point is given up at once.

@@ -1,5 +1,7 @@
-//! The URLs a transmitter may call without TLS, as patterns: a URL, a URL with `*` at its end,
-//! or a scheme followed by `://*` for any URL of that scheme.
+//! The URLs a transmitter may call without TLS, as patterns: a URL, a URL without a query with
+//! `*` at its end, which a URL has to begin with, or a scheme followed by `://*` for any URL of
+//! that scheme. It is the path that is compared with such a beginning, so the query of the URL
+//! is whatever the receiver chose.
 
 use url::Url;
 
@@ -8,7 +10,8 @@ use url::Url;
 ///
 /// # Errors
 ///
-/// Names the pattern that is none.
+/// Names the pattern that is none, and the one that no URL fits: one with a query before its
+/// `*`, and one whose path a URL may not have, see [`matches()`].
 pub fn validate<S: AsRef<str>>(patterns: &[S]) -> Result<(), String> {
     for pattern in patterns {
         let pattern = pattern.as_ref();
@@ -29,35 +32,64 @@ pub fn validate<S: AsRef<str>>(patterns: &[S]) -> Result<(), String> {
                  by ://*: {pattern}"
             ));
         }
+        // what a prefix is compared with is the path of a URL, which has no query: a prefix
+        // with one would fit no URL
+        if pattern.ends_with('*') && pattern.contains('?') {
+            return Err(format!(
+                "A URL pattern that ends with * has no query, as it is the path a URL has to begin with: {pattern}"
+            ));
+        }
+        // a prefix that ends with a dot still stands for a name such as .well-known
+        let path = path_as_written(url);
+        let names_another_place = if pattern.ends_with('*') {
+            names_another_place(&format!("{path}x"))
+        } else {
+            names_another_place(path)
+        };
+        if names_another_place {
+            return Err(format!("The URL pattern has a path that no URL may use: {pattern}"));
+        }
     }
     Ok(())
+}
+
+/// The path of a URL as it was written: the url crate removes dot segments, which would let
+/// `/allowed/../other` pass for `/other` or the other way round.
+fn path_as_written(url: &str) -> &str {
+    let path = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|slash| &rest[slash..]))
+        .unwrap_or("/");
+    path.split(['?', '#']).next().unwrap_or("/")
+}
+
+/// Whether a path has a segment that a server or a client may read as another place than the
+/// path looks like (RFC 3986, section 5.2.4): `.` and `..`, wherever they are and also at the
+/// end, a dot that is percent-encoded, and a backslash, which some take for a slash, as it is or
+/// percent-encoded.
+fn names_another_place(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.contains("/../")
+        || path.ends_with("/..")
+        || path.contains("/./")
+        || path.ends_with("/.")
+        || lower.contains("%2e")
+        || path.contains('\\')
+        || lower.contains("%5c")
 }
 
 /// Whether the URL fits one of the patterns. A URL that names another place than it looks like
 /// fits none: one with user information or a fragment, with dot segments, an encoded dot or a
 /// backslash in its path.
 pub fn matches<S: AsRef<str>>(patterns: &[S], url: &Url, as_sent: &str) -> bool {
-    // the path as it was sent: the url crate removes dot segments, which would let
-    // `/allowed/../other` pass for `/other` or the other way round
-    let sent_path = as_sent
-        .split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|slash| &rest[slash..]))
-        .unwrap_or("/");
-    let sent_path = sent_path.split(['?', '#']).next().unwrap_or("/");
-    let lower = sent_path.to_ascii_lowercase();
+    let sent_path = path_as_written(as_sent);
     if !url.has_host()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
         || as_sent.contains('#')
         || as_sent.contains('@')
-        || sent_path.contains("/../")
-        || sent_path.ends_with("/..")
-        || sent_path.contains("/./")
-        || sent_path.ends_with("/.")
-        || lower.contains("%2e")
-        || sent_path.contains('\\')
-        || lower.contains("%5c")
+        || names_another_place(sent_path)
     {
         return false;
     }
@@ -130,6 +162,27 @@ mod tests {
         ] {
             assert!(!fits(&patterns, url), "{url}");
         }
+    }
+
+    #[test]
+    fn refuses_patterns_that_cannot_match_a_url() {
+        for pattern in [
+            // a prefix is the path a URL begins with, which has no query
+            "http://receiver.example/push?tenant=*",
+            "http://receiver.example/push?*",
+            "http://receiver.example/ssf/.",
+            "http://receiver.example/ssf/../admin/*",
+            "http://receiver.example/ssf/a%5Cb",
+            "http://receiver.example/ssf/a%5cb*",
+        ] {
+            assert!(validate(&[pattern]).is_err(), "{pattern}");
+        }
+        // an exact URL may have a query, and a dot before the star stands for a name
+        validate(&["http://receiver.example/push?tenant=1", "http://receiver.example/.*"]).unwrap();
+        assert!(fits(
+            &["http://receiver.example/.*"],
+            "http://receiver.example/.well-known/push"
+        ));
     }
 
     #[test]

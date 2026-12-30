@@ -992,3 +992,17 @@ fn transmitter_that_offers_push_needs_something_to_push_with() {
             .is_ok()
     );
 }
+
+/// A handler of a web framework and a spawned task need a future that is `Send`: publishing
+/// holds no `&dyn SsfEvent` while it waits.
+#[tokio::test]
+async fn event_is_published_from_a_spawned_task() {
+    fn spawnable<F: Future + Send>(future: F) -> F {
+        future
+    }
+    let transmitter = common::transmitter();
+    let event = SsfGenericEvent::builder("CaepSessionRevoked").build();
+    let subject = SsfSubject::from(Some(&subjects::iss_sub(transmitter.issuer(), "alice")));
+    let published = spawnable(transmitter.publish(&event, &subject)).await.unwrap();
+    assert!(published.is_empty(), "no stream asked for it: {published:?}");
+}
