@@ -82,7 +82,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
 - `schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of
   `easyssf-receiver-sqlx` are copies of the Java files, byte for byte, the numbered migrations
   among them (`V1__baseline.sql`, `V2__...sql` with a variant per database), which
-  `SsfSqlSchema::migrations` embeds by name: a new one in Java is a new entry there; CI compares them with the
+  `SsfSqlSchema::migrations` embeds by name: a new one in Java is a new entry there. The variants for
+  Oracle Database and Microsoft SQL Server (`V1__baseline.oracle.sql`, `.sqlserver.sql`) are copied
+  and not embedded, as sqlx has no driver for either. CI compares them with the
   `main` branch of the Java repository, so the `schema` job fails when Java changes them: port the
   change then. Change them in the Java repository first.
 - Identifier columns (`ISSUER`, `JTI`, `ID`) are compared exactly. `schema.sql` cannot say so in

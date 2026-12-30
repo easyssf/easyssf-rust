@@ -229,6 +229,10 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
 - A SET with an event whose name in `events` is empty or blank is rejected as `invalid_request`
   (RFC 8417, section 2.2: the name of an event is a URI). It was accepted before, and the event
   without a type was handed to the handlers next to the real ones.
+- `sql/migration` of `easyssf-receiver-sqlx` holds the baseline migrations of the Java library
+  for Oracle Database and Microsoft SQL Server (`V1__baseline.oracle.sql`,
+  `V1__baseline.sqlserver.sql`) as copies, so that the directory stays the one of the Java
+  library. They are not embedded and not run: sqlx has no driver for either database.
 - The directory `examples/` is `examples-receiver/`, to make room for the examples of a
   transmitter. The crates in it keep their names.
 
@@ -239,6 +243,10 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
 - A polled SET whose `jti` holds U+0000 was delivered again for good with the stores on
   PostgreSQL, which keeps that character in no text column. It is rejected now, see Changed, and
   the poller keeps the report in memory like the one of a `jti` that is too long.
+- A polled SET listed under an empty key is reported from memory as well and never given to the
+  acknowledgement store: Oracle Database takes an empty string for NULL, which the column of the
+  `jti` does not allow, and the Java stores took that refusal for an entry that is there already.
+  The stores on sqlx keep an empty key; the poller is the same on every database.
 - A poll response that listed a SET under a `jti` that is not Unicode failed as a whole, with
   every SET next to it, poll after poll. The response is read all the same now, the SET is
   rejected, and the poller reports it under the `jti` it came with, escaped in the request, from

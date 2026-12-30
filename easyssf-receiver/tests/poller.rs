@@ -1716,7 +1716,7 @@ async fn report_the_poller_keeps_itself_is_not_sent_to_another_endpoint() {
 // ---- what a store cannot keep: U+0000, text that is not Unicode
 
 /// An acknowledgement store like the database store on PostgreSQL, which keeps U+0000 in no text
-/// column.
+/// column, and on Oracle Database, which takes an empty string for NULL.
 #[derive(Default)]
 struct NoNul {
     inner: InMemorySsfPollAckStore,
@@ -1727,6 +1727,10 @@ struct NoNul {
 impl SsfPollAckStore for NoNul {
     async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
         let description = ack.error_description.as_deref().unwrap_or_default();
+        if ack.jti.is_empty() {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err("ORA-01400: cannot insert NULL into (JTI)".into());
+        }
         if ack.jti.contains('\0') || description.contains('\0') {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return Err("invalid byte sequence for encoding \"UTF8\": 0x00".into());
@@ -1786,6 +1790,31 @@ async fn set_with_a_jti_that_holds_nul_is_reported_and_not_delivered_again() {
     assert_eq!(store.refused.load(Ordering::SeqCst), 0);
     assert!(poller.last_poll_error().is_none());
     assert_eq!(transmitter.queued_set_count(), 0);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+}
+
+/// Oracle Database takes an empty string for NULL, which the column of the `jti` does not allow:
+/// the poller keeps the report for an empty key itself, on any database.
+#[tokio::test]
+async fn set_listed_under_an_empty_key_is_reported_and_not_delivered_again() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(NoNul::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    transmitter.queue_set_with_jti("", "not-a-set");
+
+    assert_eq!(poller.poll_now().await.unwrap(), 1);
+    let reported = transmitter.reported_errors();
+    assert_eq!(reported.iter().map(|(jti, _)| jti.as_str()).collect::<Vec<_>>(), [""]);
+    // the store is not asked
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 0);
     assert_eq!(poller.poll_now().await.unwrap(), 0);
 }
 

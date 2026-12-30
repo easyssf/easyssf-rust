@@ -823,9 +823,10 @@ impl SsfPoller {
             ack.error_description = Some(storable);
         }
         let length = jti_length(jti);
-        // what a store can keep: PostgreSQL takes U+0000 in no text column, and text that is
-        // not Unicode is no text for a database at all
-        if length <= MAX_JTI_LENGTH && !jti.contains('\0') && !not_unicode {
+        // what a store can keep: PostgreSQL takes U+0000 in no text column, text that is not
+        // Unicode is no text for a database at all, and Oracle Database takes an empty string
+        // for NULL, which the column of the jti does not allow
+        if !jti.is_empty() && length <= MAX_JTI_LENGTH && !jti.contains('\0') && !not_unicode {
             if let Err(error) = self.inner.options.ack_store.record(key, ack).await {
                 tracing::warn!(jti, %error, "Could not record the acknowledgement of the polled SET");
                 return Processed::Failed(format!(
