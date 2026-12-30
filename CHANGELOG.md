@@ -10,6 +10,9 @@ level, which is why the line starts at 0.6.0. Below 1.0 a minor version may brea
 
 ## [Unreleased]
 
+Brings the port to easyssf for Java 0.10.0, which is not released yet (its branch
+`poc/transmitter`).
+
 ### Security
 
 - **MySQL and MariaDB can treat distinct event IDs as duplicates.** Their default collations match
@@ -19,42 +22,210 @@ level, which is why the line starts at 0.6.0. Below 1.0 a minor version may brea
   table compares identifiers and whether it keeps all of Unicode, and refuses a table that does
   not, on any database. As in easyssf for Java after 0.9.0. The stores are now tested on MariaDB as
   well.
+- `InMemorySsfJtiDedupStore` kept a SET under the issuer and the `jti` joined with `::`, which is
+  the same text for the issuer `https://a` with the `jti` `b::c` and the issuer `https://a::b`
+  with the `jti` `c`: with both as transmitters of one receiver the second SET was skipped as a
+  duplicate. The store keeps the two apart now, as the database store does.
+  `SsfEventToken::idempotency_key` is unchanged, its documentation says what it cannot tell apart.
 
 ### Breaking changes
 
-- **Existing MySQL and MariaDB installations** need a one-time migration before startup, also with
-  `data.initialize-schema = "always"`: run
-  [`schema-mysql.sql`](easyssf-receiver-sqlx/sql/schema-mysql.sql) or
-  [`schema-mariadb.sql`](easyssf-receiver-sqlx/sql/schema-mariadb.sql) with your table prefix; the
-  error of a refused table names the statements for it. The scripts rebuild the tables. Tables the
-  receiver creates get the settings by themselves; a manual installation runs the script after
-  `schema.sql`.
+- **What a receiver asks of a stream is a type of its own, `SsfStreamRequest`.** Until now
+  `SsfStreamConfiguration` was both the request of a receiver and the answer of a transmitter.
+  `SsfStreamClient::create_stream` and `replace_stream` and `SsfStreamRegistrar::for_managed_stream`
+  take an `SsfStreamRequest` (`SsfStreamRequest::push(...)` and `poll(...)`, with the arguments
+  `SsfStreamConfiguration::push` and `poll` had), and `update_stream` takes one in place of a map:
+  `SsfStreamRequest::builder().description("...")`. `SsfStreamConfiguration::push` and `poll` are
+  deprecated and removed in a release after this one. `SsfStreamConfiguration` no longer derives
+  `Debug` with all its members: the `Authorization` header of a push delivery is left out.
+- **The HTTP types are in `easyssf-core`** (`easyssf_core::http`), so that a transmitter can push
+  with them without depending on the receiver: `SsfHttpClient`, `SsfHttpRequest`,
+  `SsfHttpResponse` and `ReqwestSsfHttpClient`. `easyssf_receiver::http` re-exports them, and
+  `easyssf_receiver::BoxError` is `easyssf_core::BoxError`, so code written for 0.9.0 compiles as
+  it is. The feature `reqwest` of `easyssf-receiver` turns on the one of `easyssf-core`.
+- The `jti` of a SET may have 255 UTF-16 code units, as in the Java library, where it had 255
+  characters: a `jti` with characters outside of the Basic Multilingual Plane is refused sooner.
+- **Existing MySQL and MariaDB installations** need a migration that rebuilds the tables of the
+  receiver, so that identifiers are compared exactly. With `data.initialize-schema = "always"` the
+  receiver applies it on startup, as migration 2 of its schema, which takes as long as the tables
+  are large and fails on rows that are the same once compared exactly. Otherwise, and to choose
+  the moment, run [`schema-mysql.sql`](easyssf-receiver-sqlx/sql/schema-mysql.sql) or
+  [`schema-mariadb.sql`](easyssf-receiver-sqlx/sql/schema-mariadb.sql) with your table prefix
+  before startup; the error of a refused table names the statements for it. A manual installation
+  runs the script after `schema.sql`.
+- **The schema of the database stores has versions.** Where the receiver may change the tables
+  (`data.initialize-schema` `embedded` or `always`) `SsfSqlStores::prepare_tables` creates a table
+  `EASYSSF_SCHEMA_VERSION` (with your table prefix), creates all three tables of the stores, also
+  the one of a store the application does not use, and applies numbered migrations:
+  `V1__baseline.sql` is the schema of 0.9.0 and `V2__exact_identifiers` the change above. Tables of
+  an earlier release are brought to the baseline first. With `initialize-schema = "never"` nothing
+  changes, unless the version table says the tables are behind: then `prepare_tables` fails. An
+  installation with its own migration tool runs the numbered scripts from `V2` on.
 - **Revocations of 0.9.0 and earlier on SQLite** no longer match if the issuer or the id is longer
   than 255 UTF-16 code units or holds U+0000: such text is now kept as its SHA-256. Revoke again
   where that matters. PostgreSQL, MySQL and MariaDB never kept such a row.
+- `SsfSessionTerminationEventHandler`: an event that logs the user out and names a session ends
+  that session by itself, and then the sessions of the user if it names one. Until now the
+  session stayed open where the event named no user, or where the receiver did not find the user
+  in it. An `SsfSessionTerminator` is called twice for such an event. An event type of both lists
+  is handled as one that logs the user out.
 
 ### Added
 
+- **Families of event types can be registered.** `SsfEventFamily` names the event types of a
+  specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`, `RISC` and
+  `SCIM` are its constants, and `SsfEventFamily::register(name, namespace)` adds one, which is then
+  found like the others (`of(uri)`, `named(name)`, `event_types::family_of`) and named where a
+  configuration names a family. That is how the event types of a profile that is still a draft
+  are named together, the Workload Identity Shared Events profile (OpenID WISE) for instance,
+  whose namespace may still change and which easyssf therefore has no constant for. A name or a
+  namespace that another family has is refused, and a name is a family or an alias of an event
+  type and never both, whatever its case: both are compared in the same way, character by
+  character as `String.equalsIgnoreCase` of Java does, for which the dotted capital I (U+0130) is
+  an `i`. In the configuration: `event-families`.
+- `SsfSetPolicy` is what a receiver demands of a SET beyond what makes it a valid SET of its
+  transmitter: `JwtSsfSetVerifier::add_policy` adds one, it is asked about every SET that is
+  verified, in order, and a SET it refuses is answered like one that is not valid. A closure is a
+  policy. `SsfErrorCode` has `AccessDenied` and `AuthenticationFailed` of RFC 8935, section 2.4 for
+  them. `SsfSetMaxAgePolicy` is the one for the age of a SET (`iat`): for all events, by family, by
+  what the URIs of the event types of an application start with, and by event type; of several
+  events the strictest limit applies, and no clock skew is added. Its builder reads the names a
+  configuration has with `max_age_of(name, max_age)`: an alias is found whatever its case is, and
+  a name that is no event type, family or start of URIs is refused, so that a limit is never one
+  for nothing. In the configuration: `set-validation.max-age` and `set-validation.event-max-age`,
+  per transmitter; nothing is refused by default. `SsfReceiverBuilder::set_policy` adds the
+  policies of the application.
+- `set::apply_policies(verifier, policies)` gives the verifier a transmitter ends up with the
+  policies of the configuration and of the application: a verifier that takes policies itself
+  (`SsfSetVerifier::take_policies`, which `JwtSsfSetVerifier` does) each policy it does not have
+  yet, and any other verifier around it (`set::with_policies`). No verifier loses a policy by it.
+  Two `SsfSetMaxAgePolicy` with the same limits are the same (`SsfSetPolicy::same_as`). The
+  receiver calls it after the customizers.
+- `event_types::resolve_name` finds the event type a configuration names: a URI, an alias, or an
+  alias in another case if exactly one alias is written that way, as an environment variable has
+  it, and `None` for a name that is no event type. Also `event_types::family_of`,
+  `event_types_of(family)` and `deliverable_event_types()`.
+- **`event-actions` maps an event type to what it does.** To the local sessions of an application
+  that gives the receiver an `SsfSessionTerminator`: `terminate-session`, `logout-user` or
+  `require-authentication` (`SsfSessionTerminator::require_authentication`, which ends the session
+  for a terminator that does not implement it). In any application: `log`
+  (`SsfLoggingEventAction`), `ignore`, or the name of an action of the application
+  (`SsfEventAction`, `SsfReceiverBuilder::event_action`). A key that is no event type stops the
+  start, and so does the name of an action nobody has. It replaces
+  `session-termination.session-event-types` and `user-event-types`, which are deprecated, still
+  work, and are removed in 0.11.0: a list that is set replaces the events mapped to its action.
+  `SsfEventActionHandler::resolve_action_names` reads such a map of a configuration, and
+  `SsfSessionTerminationEventHandler` has `reauthentication_event_types` and `logged_event_types`.
+- `SsfEvent` in `easyssf-core` is what the events of all families have in common: type, alias and
+  payload, with `initiator()` as `SsfInitiatingEntity`. `SsfCaepEvent`, `SsfRiscEvent` and
+  `SsfScimEvent` implement it, and there are two new ones: `SsfStreamEvent` for the verification
+  and the stream updated event, and `SsfGenericEvent` for event types easyssf has no model of.
+  `SsfAnyEvent` is one of them, and `SsfEventContext::events()` gives the events of a SET that
+  way, `events_of::<SsfCaepEvent>()` those of one type; `event::for_events` makes a handler that
+  is called for each event of a type.
+- `SsfStreamRequest`, `SsfStreamDelivery` and a builder for `SsfStreamConfiguration` in
+  `easyssf-core`, for both sides of the stream management API (SSF 1.0, section 8.1.1): a receiver
+  builds a request, a transmitter reads one strictly with `SsfStreamRequest::parse`, which names
+  the member it refuses (`SsfStreamRequestError`), and completes it to a configuration with
+  `SsfStreamConfiguration::builder`. A member a transmitter defines for itself is said with
+  `SsfStreamRequest::property(name, value)` and `SsfStreamDelivery::with_property`, sent as it is
+  with a create, an update and a replace, and compared by `SsfStreamConfiguration::satisfies`,
+  numbers as JSON numbers, so the registrar updates a stream whose transmitter has another value,
+  or returns none, for one that is asked for. A property whose value is `null` is one that is not
+  there, of a stream and of a delivery alike. `SsfStreamConfiguration` gained `delivery()`,
+  `request()`, `min_verification_interval()`, `inactivity_timeout()`, `satisfies(request)` and
+  `mismatch_of_transmitter_supplied`.
+- `SsfStreamState`, the three values of a stream status in SSF 1.0, section 8.1.2, and on
+  `SsfStreamStatus` `state()`, `is_enabled()`, `is_paused()`, `is_disabled()`, `from_claims` and
+  `claims()`. `status` stays text, so that a status that is none of the three can still be read.
+- `SsfProfile` names the version of the protocol two sides speak, and `SsfDeliveryMethod::legacy_uri`
+  and `from_uri` know the names the SSE drafts had for push and poll: a stream configuration with
+  a legacy name was neither push nor poll before.
+- `SsfVersion` names the versions of the specification, and `SsfTransmitterMetadata::version()`
+  reads the `spec_version` of a transmitter as one of them. `SsfTransmitterMetadata::builder(issuer)`
+  writes the metadata of a transmitter and `from_claims` reads it.
+- `easyssf_core::protocol` holds the names of the delivery methods as constants: the media type
+  and the `typ` of a SET, the members of a poll request and response (RFC 8936), the members of an
+  error and the error codes (RFC 8935). `easyssf_core::uris::is_loopback` is the loopback check
+  of `SsfTransmitterUriPolicy`, which still has it. `easyssf_core::unicode` tells a JSON document
+  with text that is not Unicode from one that is malformed otherwise.
+- `private_key_jwt` for an authorization server that finds the key of the client by its
+  certificate, Microsoft Entra ID for instance: with `SsfClientAssertionKey::with_certificate` the
+  client assertion names the certificate in its `x5t#S256` header, the SHA-256 thumbprint of its
+  DER encoding (RFC 7515, section 4.1.8), next to the `kid` if one is set. A certificate that is
+  not the one of the private key is refused. In the configuration:
+  `oauth2.private-key-jwt.certificate`, the certificate in PEM format as a path or as content.
+  Not yet tried against an Entra tenant.
+- `SsfSqlMigrator` in `easyssf-receiver-sqlx` applies numbered schema migrations and notes them in
+  a version table, by component (`receiver`, `transmitter`, `common`): each once, in order, with
+  one of several instances that start together doing the work. `SsfSqlSchema::migrate` applies the
+  ones of the receiver, `mismatch` says whether the tables are behind, and `migrations` lists them.
 - `SsfSqlSchema::compares_identifiers_exactly` and `require_exact_identifiers` check a table,
   `exact_identifier_statements` gives the migration statements of MySQL and MariaDB for a table
   prefix, `MYSQL_SCHEMA_SQL` and `MARIADB_SCHEMA_SQL` are the two scripts.
   `SsfSqlOperations::database_product_name` is a new method with a default (`None`);
   `SqlxSsfSqlOperations` answers it and tells MariaDB from MySQL by the version of the server.
+- `TestTransmitter::sign_set_json` signs the claims of a SET given as JSON text as they are, for a
+  SET no JSON writer produces, and `sign_json` a header as well.
+  `require_private_key_jwt_with_certificates` authenticates a client like a server that finds its
+  key by the certificate: the assertion has to name one of the certificates in `x5t#S256` and to
+  be signed with its key. `TestSigningKey::certificate_der`, `certificate_pem` and
+  `certificate_thumbprint` give a self-signed certificate of a key.
+- **A minimal transmitter, not published.** The crate
+  [`easyssf-transmitter`](easyssf-transmitter) is a proof of concept: transmitter metadata, stream
+  management, verification, receivers with a fixed token or a JWT access token, and poll and push
+  delivery of signed SETs through an outbox, everything in memory. It exists to use the types of
+  `easyssf-core` from the producing side before 1.0, and the receiver is tested against it. It is
+  built with the workspace and not released to crates.io; nothing published changes. The
+  transmitter plans of the OpenID conformance suite were not run.
 
 ### Changed
 
+- The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at, and
+  names its `typ` header `JWT` itself. An authorization server that validates `nbf` and whose
+  clock is behind the receiver's by more than it tolerates refuses the assertion as not yet valid,
+  where it took it before.
+- A SET that holds text that is not Unicode, an escaped surrogate without its pair such as
+  `"\uD800"` (RFC 8259, section 8.2), in its header or anywhere in its claims, is rejected as
+  `invalid_request`, as before: `serde_json` reads no such document. The rejection now says why,
+  and tests pin it for the header and for claims the verifier does not read.
+- A SET whose `jti` holds the character U+0000 is rejected as `invalid_request`. It is Unicode and
+  JSON writes it as `\u0000` (RFC 8259, section 7), so this is a limit of the receiver like the
+  255 characters of a `jti`, not a rule of a specification.
+- A SET with an event whose name in `events` is empty or blank is rejected as `invalid_request`
+  (RFC 8417, section 2.2: the name of an event is a URI). It was accepted before, and the event
+  without a type was handed to the handlers next to the real ones.
 - The directory `examples/` is `examples-receiver/`, to make room for the examples of a
   transmitter. The crates in it keep their names.
 
 ### Fixed
 
+- A poller that stops does not send its pending acknowledgements while the transmitter asked it
+  to wait with `Retry-After`; they stay pending, as after any flush that does not get through.
+- A polled SET whose `jti` holds U+0000 was delivered again for good with the stores on
+  PostgreSQL, which keeps that character in no text column. It is rejected now, see Changed, and
+  the poller keeps the report in memory like the one of a `jti` that is too long.
+- A poll response that listed a SET under a `jti` that is not Unicode failed as a whole, with
+  every SET next to it, poll after poll. The response is read all the same now, the SET is
+  rejected, and the poller reports it under the `jti` it came with, escaped in the request, from
+  memory.
+- The reports the poller keeps in memory are bounded for all transmitters and endpoints together:
+  when the bound of 100 is reached, a report for the endpoint polled now takes the place of the
+  oldest one that waits for another.
+- The stores for processed SETs and for poll acknowledgements refuse an issuer, or a poll
+  endpoint a poller is known by, of more than 255 characters with a message that says so and does
+  not quote it, where the database refused the row with an error of its own or kept the start of
+  it only. `SsfSqlStores::prepare_tables` asks for the issuers of the configuration at the start.
+  `SsfSqlSchema::require_storable_issuer` is the check itself.
+- `SsfSqlSchema::compares_identifiers_exactly` compares its probe with one more text, the one with
+  only its accented letter in upper case.
 - A session, a subject or an issuer that the revocation table cannot keep, longer than 255
   characters or with U+0000, is revoked like any other: the store keeps its SHA-256, in rows of a
   kind of their own (`SESSION/ID`, `SUBJECT/ISS`, ...) that the Java library reads and writes the
   same way. Before, the revocation failed on PostgreSQL and MySQL and its SET was delivered again
   and again.
 - U+0000 in the description of an error no longer keeps an acknowledgement out of the table on
-  PostgreSQL; it is stored as U+FFFD.
+  PostgreSQL; it is stored as U+FFFD, in the poller as well as in the store.
 
 ## [0.9.0] - 2026-12-21
 

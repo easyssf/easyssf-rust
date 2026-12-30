@@ -9,8 +9,10 @@ not obvious from the code: what the repository is, how it relates to the Java or
 Rust building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CAEP, RISC and SCIM
 Events (RFC 9967): a framework independent **receiver** library, crates for axum and actix-web, and
 database stores on sqlx. The code sits in the authentication path of its users, so correctness of
-verification beats convenience everywhere. Receiver only, no transmitter. Apache-2.0. Status:
-experimental, pre-1.0, breaking changes are acceptable when the CHANGELOG says so.
+verification beats convenience everywhere. What is published is the receiver; `easyssf-transmitter`
+is a proof of concept that is built and tested here and not published (`publish = false`), as its
+Java model is. Apache-2.0. Status: experimental, pre-1.0, breaking changes are acceptable when the
+CHANGELOG says so.
 
 This is a port of [easyssf for Java](https://github.com/easyssf/easyssf), following the playbook of
 [easyssf-dotnet](https://github.com/easyssf/easyssf-dotnet). The Java code is the reference for
@@ -23,16 +25,18 @@ Cargo workspace, edition 2024. Crates, in dependency order:
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `easyssf-core` | The vocabulary: SETs, subjects, event types, the typed CAEP, RISC and SCIM events, stream configuration, transmitter metadata, over `serde_json::Value` | `serde_json`, `url` |
-| `easyssf-receiver` | The receiver without a framework: verification, de-duplication, push and poll, stream management, handlers, revocation and session termination, metrics; `config` and `receiver` (the .NET Hosting project) | core, `jsonwebtoken`, `tokio`, `tracing`; `reqwest` and `metrics` behind features |
+| `easyssf-core` | The vocabulary: SETs, subjects, event types and families, the typed CAEP, RISC and SCIM events, stream request, configuration and status, transmitter metadata, over `serde_json::Value`; the HTTP client trait and types both sides call with (`http`), the names of the delivery methods (`protocol`) | `serde_json`, `url`, `async-trait`; `reqwest` behind a feature |
+| `easyssf-receiver` | The receiver without a framework: verification and policies, de-duplication, push and poll, stream management, handlers and event actions, revocation and session termination, metrics; `config` and `receiver` (the .NET Hosting project) | core, `jsonwebtoken`, `tokio`, `tracing`; `reqwest` (of core) and `metrics` behind features |
 | `easyssf-test` | `TestTransmitter`, in-process over `SsfHttpClient` | core, receiver (and receiver dev-depends on it: cargo allows the cycle) |
 | `easyssf-receiver-sqlx` | The three database stores, the schema and migrations, `SsfSqlStores` | receiver, `sqlx` |
 | `easyssf-receiver-axum` | Push route, `SsfRevocationLayer`, the tower-sessions layer | receiver, `axum`, `tower` |
 | `easyssf-receiver-actix-web` | `configure_push`, `SsfRevocation`, the actix-session middleware | receiver, `actix-web` |
+| `easyssf-transmitter` | **Not published.** A minimal transmitter in memory: metadata, stream management, receiver authentication, signing, outbox with push and poll; its README says what it leaves out | core, `jsonwebtoken`, `tokio` (dev-depends on receiver and test, which do not depend on it) |
 | `examples-receiver/*` | The port of the Spring Boot examples (resource server, OIDC client, SCIM provisioning, Keycloak compose), not published; see `examples-receiver/AGENTS.md` | receiver, axum crate, test |
 
 New protocol behaviour goes into `easyssf-receiver`, new vocabulary into `easyssf-core`, framework
-code only into the framework crates.
+code only into the framework crates. Nothing that is published depends on `easyssf-transmitter`:
+tests of the receiver against it live in `easyssf-transmitter/tests/receiver.rs`.
 
 ## Build and test
 
@@ -76,7 +80,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   positive ones, and keep the test names as sentences in snake_case
   (`rejects_set_signed_with_unknown_key`) so that the three suites can be compared.
 - `schema.sql`, `schema-mysql.sql`, `schema-mariadb.sql` and `migration/*.sql` of
-  `easyssf-receiver-sqlx` are copies of the Java files, byte for byte; CI compares them with the
+  `easyssf-receiver-sqlx` are copies of the Java files, byte for byte, the numbered migrations
+  among them (`V1__baseline.sql`, `V2__...sql` with a variant per database), which
+  `SsfSqlSchema::migrations` embeds by name: a new one in Java is a new entry there; CI compares them with the
   `main` branch of the Java repository, so the `schema` job fails when Java changes them: port the
   change then. Change them in the Java repository first.
 - Identifier columns (`ISSUER`, `JTI`, `ID`) are compared exactly. `schema.sql` cannot say so in
@@ -122,6 +128,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
 - **Protocol facts carry their source.** Doc comments and comments cite the specification and
   section (`SSF 1.0 8.1.4.1`, `RFC 9967, section 2.4`) and name the real-world deviation they
   tolerate. Keep that habit.
+- **A URL is checked as it is written, not only as it is parsed.** The `url` crate follows the
+  WHATWG URL Standard: it reads `https:/host/path` as `https://host/path`, removes dot segments
+  and writes `https://host` as `https://host/`. Where a rule is about the text, an issuer that
+  needs a host (RFC 8414, section 2), a push endpoint that names no other place than it looks
+  like, the text is looked at next to the `Url`, and what a peer sent goes back as it came
+  (`SsfStreamDelivery` keeps the `endpoint_url` it was given).
+- **A Rust `String` is Unicode.** A JSON document with an escaped surrogate without its pair
+  (RFC 8259, section 8.2) is refused by `serde_json` as a whole. Where its other members are
+  wanted all the same, a poll response, `easyssf_core::unicode::readable_json` makes it readable
+  and `json_string` writes the text back as it came.
 - **Strict by default, lenient by configuration.** The receiver rejects what the specification
   forbids and tolerates older drafts or known transmitter quirks only behind an explicit mode
   (`SubjectCompatibilityMode::Legacy`, `allow-insecure-http`, `poll.allow-empty-response`).
