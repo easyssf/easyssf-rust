@@ -1054,3 +1054,239 @@ fn name_of_a_transmitter_with_an_endpoint_of_its_own_has_to_fit_into_a_path() {
         named(name).validate().unwrap();
     }
 }
+
+fn aged_set(transmitter: &TestTransmitter, event_type: &str, age: Duration) -> String {
+    let mut claims = transmitter.set_claims(event_type, Some(iss_sub(transmitter.issuer(), "alice")));
+    let issued_at = (SystemTime::now() - age)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    claims.insert("iat".to_owned(), json!(issued_at));
+    transmitter.sign_set(&claims)
+}
+
+fn max_age_config(transmitter: &TestTransmitter, set_validation: &str) -> Result<SsfReceiverConfig, toml::de::Error> {
+    toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        expected-audience = "{}"
+        event-families = {{ acme-cfg = "https://events.acme.example/cfg/" }}
+        [push]
+        expected-auth-header = "Bearer s3cr3t"
+        [set-validation]
+        {set_validation}
+        "#,
+        transmitter.issuer(),
+        TestTransmitter::AUDIENCE
+    ))
+}
+
+#[test]
+fn age_limit_for_a_name_that_is_no_event_type_stops_the_start() {
+    let transmitter = TestTransmitter::new();
+    for (limit, named) in [
+        (r#"event-max-age = { CaepSesionRevoked = "5m" }"#, "CaepSesionRevoked"),
+        (
+            r#"event-max-age = { wise-not-registered = "5m" }"#,
+            "wise-not-registered",
+        ),
+        (r#"event-max-age = { caep = "0s" }"#, "positive"),
+        (r#"max-age = "0s""#, "positive"),
+    ] {
+        let config = max_age_config(&transmitter, limit).unwrap();
+        let error = SsfReceiver::builder(config)
+            .http_client(transmitter.clone())
+            .build()
+            .err()
+            .unwrap_or_else(|| panic!("{limit} was accepted"));
+        let message = error.to_string();
+        assert!(message.contains("set-validation.event-max-age"), "{message}");
+        assert!(message.contains(named), "{message}");
+    }
+    // what is no duration is no configuration at all
+    assert!(max_age_config(&transmitter, r#"max-age = "soon""#).is_err());
+}
+
+#[test]
+fn event_family_that_takes_the_namespace_of_another_stops_the_start() {
+    let config: SsfReceiverConfig = toml::from_str(
+        r#"
+        transmitter-issuer = "https://idp.example"
+        expected-audience = "app"
+        event-families = { mine = "https://schemas.openid.net/secevent/caep/event-type/" }
+        "#,
+    )
+    .unwrap();
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("event-families.mine"), "{message}");
+    assert!(message.contains("CAEP"), "{message}");
+}
+
+#[tokio::test]
+async fn set_older_than_the_configuration_allows_is_refused() {
+    let transmitter = TestTransmitter::new();
+    let config = max_age_config(
+        &transmitter,
+        r#"
+        max-age = "6h"
+        [set-validation.event-max-age]
+        caepsessionrevoked = "5m"
+        acme-cfg = "1m"
+        risc = "1h"
+        "#,
+    )
+    .unwrap();
+    let recorder = Recorder::default();
+    let receiver = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .handler(recorder.handler())
+        .build()
+        .unwrap();
+    let push = receiver.push_handler();
+    let auth = Some("Bearer s3cr3t");
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    // refused: older than the event type, the family and the default allow
+    for (event_type, age) in [
+        ("CaepSessionRevoked", minutes(6)),
+        ("https://events.acme.example/cfg/thing", minutes(2)),
+        ("RiscAccountDisabled", minutes(61)),
+        ("CaepCredentialChange", minutes(361)),
+    ] {
+        let response = push
+            .handle(auth, aged_set(&transmitter, event_type, age).as_bytes())
+            .await;
+        assert_eq!(response.status, 400, "{event_type}");
+        assert!(response.body.as_deref().unwrap_or_default().contains("invalid_request"));
+    }
+    assert_eq!(recorder.count(), 0);
+    // accepted within them
+    for (event_type, age) in [
+        ("CaepSessionRevoked", minutes(4)),
+        ("RiscAccountDisabled", minutes(59)),
+        ("CaepCredentialChange", minutes(61)),
+    ] {
+        let response = push
+            .handle(auth, aged_set(&transmitter, event_type, age).as_bytes())
+            .await;
+        assert_eq!(response.status, 202, "{event_type}");
+    }
+    assert_eq!(recorder.count(), 3);
+}
+
+/// A verifier the application puts in place of the one of the configuration: it passes on, as
+/// one that adds a check of its own would.
+struct Around(Arc<dyn easyssf_receiver::set::SsfSetVerifier>);
+
+#[async_trait::async_trait]
+impl easyssf_receiver::set::SsfSetVerifier for Around {
+    async fn verify(
+        &self,
+        encoded_set: &str,
+    ) -> Result<easyssf_core::SsfEventToken, easyssf_receiver::set::SsfSetVerificationError> {
+        self.0.verify(encoded_set).await
+    }
+
+    fn knows_issuer(&self, issuer: &str) -> bool {
+        self.0.knows_issuer(issuer)
+    }
+}
+
+/// What the application says last does not take away what the receiver demands of a SET.
+#[tokio::test]
+async fn verifier_a_customizer_puts_in_is_held_to_the_policies_of_the_receiver() {
+    use easyssf_receiver::set::{HttpSsfJwkSetSource, JwtSsfSetVerifier, SsfSetVerifierOptions};
+    let transmitter = TestTransmitter::new();
+    for wrap in [true, false] {
+        let config = max_age_config(&transmitter, r#"max-age = "5m""#).unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let source = transmitter.clone();
+        let receiver = SsfReceiver::builder(config)
+            .http_client(transmitter.clone())
+            .set_policy(move |_: &easyssf_core::SsfEventToken| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .customize_transmitter(move |builder| {
+                builder.verifier = Some(if wrap {
+                    // around the verifier of the configuration
+                    Arc::new(Around(builder.verifier.clone().unwrap()))
+                } else {
+                    // one of the library the application made itself, without any policy
+                    let keys = HttpSsfJwkSetSource::new(source.clone(), url::Url::parse(&source.jwks_uri()).unwrap());
+                    let options = SsfSetVerifierOptions {
+                        expected_audiences: vec![TestTransmitter::AUDIENCE.to_owned()],
+                        ..SsfSetVerifierOptions::default()
+                    };
+                    Arc::new(JwtSsfSetVerifier::new(source.issuer(), keys, options))
+                });
+            })
+            .build()
+            .unwrap();
+        let push = receiver.push_handler();
+        let old = aged_set(&transmitter, "CaepSessionRevoked", Duration::from_secs(600));
+        assert_eq!(
+            push.handle(Some("Bearer s3cr3t"), old.as_bytes()).await.status,
+            400,
+            "{wrap}"
+        );
+        // refused by the age limit, which comes first: the policy of the application is not asked
+        // where the limit is the verifier's own, and around the verifier it is not reached either
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "{wrap}");
+        let fresh = aged_set(&transmitter, "CaepSessionRevoked", Duration::from_secs(10));
+        assert_eq!(
+            push.handle(Some("Bearer s3cr3t"), fresh.as_bytes()).await.status,
+            202,
+            "{wrap}"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{wrap}");
+    }
+}
+
+/// `oauth2.private-key-jwt.certificate`: for an authorization server that finds the key of the
+/// client by its certificate, Microsoft Entra ID for instance.
+#[tokio::test]
+async fn receiver_names_the_certificate_of_its_key_from_its_configuration() {
+    let transmitter = TestTransmitter::new();
+    let key = easyssf_test::TestSigningKey::generate(2048, "client-key");
+    let other = easyssf_test::TestSigningKey::generate(2048, "other-key");
+    let literal = |pem: &str| format!("'''\n{pem}'''");
+    let config = |certificate: &str| {
+        polling_config(
+            &transmitter,
+            &format!(
+                "client-id = \"{}\"\nclient-authentication-method = \"private-key-jwt\"\n[oauth2.private-key-jwt]\nalgorithm = \"PS256\"\nprivate-key = {}\ncertificate = {certificate}",
+                TestTransmitter::CLIENT_ID,
+                pem_literal(&key)
+            ),
+        )
+    };
+    // refused: the certificate of another key, and a file that is not there
+    for (certificate, named) in [
+        (literal(&other.certificate_pem()), "not the one of the private key"),
+        ("'/no/such/certificate.pem'".to_owned(), "Could not read the file"),
+    ] {
+        let message = SsfReceiver::builder(config(&certificate))
+            .http_client(transmitter.clone())
+            .build()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("oauth2.private-key-jwt.certificate"), "{message}");
+        assert!(message.contains(named), "{message}");
+    }
+    transmitter.require_private_key_jwt_with_certificates(&[&key]);
+    let receiver = SsfReceiver::builder(config(&literal(&key.certificate_pem())))
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, &receiver).await;
+    let assertion = transmitter.last_client_assertion().expect("an assertion");
+    let header = assertion.split('.').next().unwrap();
+    let header: serde_json::Value = serde_json::from_slice(
+        &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, header).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["x5t#S256"], key.certificate_thumbprint());
+    assert_eq!(header["alg"], "PS256");
+}

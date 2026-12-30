@@ -6,10 +6,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use easyssf_core::{SsfDeliveryMethod, SsfEventToken, SsfSubject, event_types};
+use easyssf_core::{SsfAnyEvent, SsfDeliveryMethod, SsfEventToken, SsfFamilyEvent, SsfSubject, event_types};
 use serde_json::{Map, Value};
 
 use crate::BoxError;
+
+#[path = "event_action.rs"]
+mod action;
+pub use action::{SsfEventAction, SsfEventActionHandler, SsfLoggingEventAction, SsfUnknownEventTypeError};
 
 /// A verified [`SsfEventToken`] together with convenient, alias-aware access to its events and
 /// subjects. Passed to every [`SsfEventHandler`]. Cheap to clone and `'static`, so a handler can
@@ -89,6 +93,18 @@ impl SsfEventContext {
     /// The event type URIs contained in the SET.
     pub fn event_types(&self) -> BTreeSet<String> {
         self.token.events().keys().cloned().collect()
+    }
+
+    /// The events of the SET as the types of their families, in the order of its `events` claim:
+    /// [`SsfAnyEvent::Caep`] for a CAEP event and so on, [`SsfAnyEvent::Generic`] for an event
+    /// type easyssf has no model of.
+    pub fn events(&self) -> Vec<SsfAnyEvent> {
+        SsfAnyEvent::in_token(&self.token)
+    }
+
+    /// The events of one type of the SET: `context.events_of::<SsfCaepEvent>()`.
+    pub fn events_of<T: SsfFamilyEvent>(&self) -> Vec<T> {
+        SsfAnyEvent::in_token_of(&self.token)
     }
 
     /// Whether the SET contains an event of the given type, named by alias (such as
@@ -194,6 +210,56 @@ impl<H: SsfEventHandler> SsfEventHandler for ForEvent<H> {
     async fn handle(&self, context: SsfEventContext) -> Result<(), BoxError> {
         if context.has_event(&self.event_type) {
             self.handler.handle(context).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Calls `handler` for each event of one type of a SET, with the context of the SET:
+///
+/// ```
+/// # use easyssf_core::caep::SsfCaepEvent;
+/// # use easyssf_receiver::event::{SsfEventContext, SsfEventHandler, for_events};
+/// fn assert_handler(_: impl SsfEventHandler) {}
+/// assert_handler(for_events(|event: SsfCaepEvent, context: SsfEventContext| async move {
+///     let _ = (event.kind(), context.subject().session_id());
+///     Ok(())
+/// }));
+/// ```
+///
+/// The type is one of a family ([`SsfCaepEvent`](easyssf_core::caep::SsfCaepEvent),
+/// [`SsfRiscEvent`](easyssf_core::risc::SsfRiscEvent),
+/// [`SsfScimEvent`](easyssf_core::scim::SsfScimEvent),
+/// [`SsfStreamEvent`](easyssf_core::stream::SsfStreamEvent)),
+/// [`SsfGenericEvent`](easyssf_core::SsfGenericEvent) for the event types easyssf has no model
+/// of, or [`SsfAnyEvent`] for all of them. A SET the handler fails on for one event is delivered
+/// again with all its events.
+pub fn for_events<T, F, Fut>(handler: F) -> impl SsfEventHandler
+where
+    T: SsfFamilyEvent,
+    F: Fn(T, SsfEventContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), BoxError>> + Send,
+{
+    ForEvents {
+        handler,
+        event: std::marker::PhantomData::<fn(T)>,
+    }
+}
+
+struct ForEvents<T, F> {
+    handler: F,
+    event: std::marker::PhantomData<fn(T)>,
+}
+
+impl<T, F, Fut> SsfEventHandler for ForEvents<T, F>
+where
+    T: SsfFamilyEvent,
+    F: Fn(T, SsfEventContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), BoxError>> + Send,
+{
+    async fn handle(&self, context: SsfEventContext) -> Result<(), BoxError> {
+        for event in context.events_of::<T>() {
+            (self.handler)(event, context.clone()).await?;
         }
         Ok(())
     }

@@ -27,25 +27,27 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use easyssf_core::SsfEventToken;
-use easyssf_core::stream::SsfStreamConfiguration;
+use easyssf_core::stream::SsfStreamRequest;
+use easyssf_core::{SsfEventToken, event_types};
 use url::Url;
 
 use crate::config::{
     CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfPrivateKeyJwtConfig,
     SsfPushEndpoints, SsfReceiverConfig, SsfReceiverConfigError, SsfStreamManagement, SsfTransmitterConfig,
 };
-use crate::event::{BoxedSsfEventHandler, SsfEventHandler};
+use crate::event::{
+    BoxedSsfEventHandler, SsfEventAction, SsfEventActionHandler, SsfEventHandler, SsfLoggingEventAction,
+};
 use crate::http::SsfHttpClient;
 use crate::metrics::{NoopSsfReceiverMetrics, SsfReceiverMetrics};
 use crate::poll::{PollEndpoint, SsfPollAckStore, SsfPoller, SsfPollerOptions};
 use crate::push::SsfPushHandler;
 use crate::revocation::{InMemorySsfTokenRevocationStore, SsfTokenRevocationEventHandler, SsfTokenRevocationStore};
-use crate::session::{SsfSessionTerminationEventHandler, SsfSessionTerminator};
+use crate::session::{SsfSessionAction, SsfSessionTerminationEventHandler, SsfSessionTerminator};
 use crate::set::{
     HttpSsfJwkSetSource, InMemorySsfJtiDedupStore, JwkSetUriResolver, JwtSsfSetVerifier, SsfErrorCode,
-    SsfJtiDedupStore, SsfSetProcessor, SsfSetProcessorOptions, SsfSetVerificationError, SsfSetVerifier,
-    SsfSetVerifierOptions, supported_algorithm,
+    SsfJtiDedupStore, SsfSetPolicy, SsfSetProcessor, SsfSetProcessorOptions, SsfSetVerificationError, SsfSetVerifier,
+    SsfSetVerifierOptions, apply_policies, supported_algorithm,
 };
 use crate::stream::{
     SsfReceiverStream, SsfStreamClient, SsfStreamRegistrar, SsfStreamRegistrarState, SsfStreamVerification,
@@ -76,6 +78,8 @@ pub struct SsfReceiverBuilder {
     metrics: Option<Arc<dyn SsfReceiverMetrics>>,
     client_assertion_provider: Option<Arc<dyn SsfClientAssertionProvider>>,
     customizers: Vec<SsfTransmitterCustomizer>,
+    set_policies: Vec<Arc<dyn SsfSetPolicy>>,
+    event_actions: Vec<Arc<dyn SsfEventAction>>,
 }
 
 impl SsfReceiverBuilder {
@@ -137,6 +141,26 @@ impl SsfReceiverBuilder {
     /// section 2.2).
     pub fn client_assertion_provider(mut self, provider: impl SsfClientAssertionProvider) -> Self {
         self.client_assertion_provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// Adds what the application demands of a SET beyond what makes it valid, by event type,
+    /// family or transmitter: the policy is asked about every SET that is verified, after the
+    /// maximum age of the configuration (`set-validation.max-age`, `event-max-age`) and the
+    /// policies added before, and a SET it refuses is answered like one that is not valid. It
+    /// holds for the verifier each transmitter has in the end, also one a
+    /// [customizer](Self::customize_transmitter) puts in.
+    pub fn set_policy(mut self, policy: impl SsfSetPolicy) -> Self {
+        self.set_policies.push(Arc::new(policy));
+        self
+    }
+
+    /// Adds an action of the application that `event-actions` maps event types to by its
+    /// [name](SsfEventAction::name). An action with the name of one of the receiver, `log` or one
+    /// for sessions (`logout-user` for instance), takes its place; of two with the same name the
+    /// first.
+    pub fn event_action(mut self, action: impl SsfEventAction) -> Self {
+        self.event_actions.push(Arc::new(action));
         self
     }
 
@@ -215,14 +239,74 @@ impl SsfReceiverBuilder {
                 &config.revocation.user_event_types,
             ));
         }
-        if config.session_termination.enabled
-            && let Some(terminator) = self.session_terminator
-        {
-            processor = processor.handler(SsfSessionTerminationEventHandler::with_event_types(
-                terminator,
-                &config.session_termination.effective_session_event_types(),
-                &config.session_termination.effective_user_event_types(),
-            ));
+        // what every event does: to the sessions, where the application has a terminator, and
+        // by the actions that need none, in any application
+        let event_actions = config.resolved_event_actions().map_err(SsfReceiverConfigError::new)?;
+        let mut by_name: Vec<(String, Arc<dyn SsfEventAction>)> = Vec::new();
+        let builtin: Arc<dyn SsfEventAction> = Arc::new(SsfLoggingEventAction);
+        for action in self.event_actions.iter().chain(std::iter::once(&builtin)) {
+            if !by_name.iter().any(|(name, _)| name == action.name()) {
+                by_name.push((action.name().to_owned(), action.clone()));
+            }
+        }
+        let action_named = |name: &str| {
+            by_name
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, action)| action)
+        };
+        let mut mapped: Vec<(String, Arc<dyn SsfEventAction>)> = Vec::new();
+        for (event_type, name) in &event_actions {
+            if let Some(action) = action_named(name) {
+                mapped.push((event_type.clone(), action.clone()));
+            } else if !SsfSessionAction::ALL.iter().any(|action| action.action_name() == name) {
+                let mut known: Vec<&str> = by_name.iter().map(|(name, _)| name.as_str()).collect();
+                known.extend(SsfSessionAction::ALL.map(SsfSessionAction::action_name));
+                known.push(SsfSessionAction::IGNORE);
+                known.sort_unstable();
+                known.dedup();
+                return Err(SsfReceiverConfigError::new(format!(
+                    "{CONFIGURATION_SECTION}.event-actions.{}: There is no action '{name}'. Known are {}; an application                      adds one with SsfReceiverBuilder::event_action",
+                    event_types::alias_of(event_type),
+                    known.join(", ")
+                )));
+            }
+        }
+        // the events of an action for sessions that the application did not take over
+        let events_of = |action: SsfSessionAction| -> Vec<String> {
+            event_actions
+                .iter()
+                .filter(|(_, name)| name == action.action_name() && action_named(name).is_none())
+                .map(|(event_type, _)| event_type.clone())
+                .collect()
+        };
+        match self.session_terminator {
+            Some(terminator) if config.session_termination.enabled => {
+                processor = processor.handler(
+                    SsfSessionTerminationEventHandler::with_event_types(
+                        terminator,
+                        &events_of(SsfSessionAction::TerminateSession),
+                        &events_of(SsfSessionAction::LogoutUser),
+                    )
+                    .reauthentication_event_types(&events_of(SsfSessionAction::RequireAuthentication)),
+                );
+            }
+            _ => {
+                // not for the defaults, which every application has: for what the configuration
+                // says itself
+                for (event_type, name) in config.configured_event_actions().unwrap_or_default() {
+                    if action_named(&name).is_none() {
+                        tracing::warn!(
+                            event = event_types::alias_of(&event_type),
+                            action = name,
+                            "{CONFIGURATION_SECTION}.event-actions maps the event to an action for the sessions of an                              application that logs users in: there is no session terminator here, so the action is not                              applied. What other handlers do with the event is not changed by this. Map it to 'log', to                              an action of the application, or to 'ignore'"
+                        );
+                    }
+                }
+            }
+        }
+        if !mapped.is_empty() {
+            processor = processor.handler(SsfEventActionHandler::new(mapped));
         }
         for handler in self.handlers {
             processor = processor.boxed_handler(handler);
@@ -243,6 +327,17 @@ impl SsfReceiverBuilder {
             for customizer in &self.customizers {
                 customizer(&mut builder);
             }
+            // the verifier the transmitter has in the end, whoever made it, is held to what the
+            // configuration and the application demand of a SET
+            let mut policies: Vec<Arc<dyn SsfSetPolicy>> = Vec::new();
+            if let Ok(Some(max_age)) = transmitter_config.set_validation.max_age_policy() {
+                policies.push(Arc::new(max_age));
+            }
+            policies.extend(self.set_policies.iter().cloned());
+            builder.verifier = builder
+                .verifier
+                .take()
+                .map(|verifier| apply_policies(verifier, &policies));
             transmitters.push(builder.build());
         }
         let transmitters = Arc::new(
@@ -567,6 +662,15 @@ fn client_assertion_key(config: &SsfPrivateKeyJwtConfig) -> Result<SsfClientAsse
             .ok_or_else(|| format!("algorithm: Not an asymmetric signature algorithm: {algorithm}"))?;
         key = key.with_algorithm(algorithm).map_err(|e| format!("algorithm: {e}"))?;
     }
+    if let Some(certificate) = config.certificate.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let pem = if certificate.starts_with("-----BEGIN") {
+            certificate.as_bytes().to_vec()
+        } else {
+            std::fs::read(certificate)
+                .map_err(|e| format!("certificate: Could not read the file {certificate}: {e}"))?
+        };
+        key = key.with_certificate(&pem).map_err(|e| format!("certificate: {e}"))?;
+    }
     Ok(key)
 }
 
@@ -650,17 +754,23 @@ fn verifier(
             HttpSsfJwkSetSource::resolved(http, resolve)
         }
     };
-    Arc::new(JwtSsfSetVerifier::new(issuer, keys, options))
+    let verifier = JwtSsfSetVerifier::new(issuer, keys, options);
+    // validated with the configuration; the receiver gives it to the verifier a transmitter has
+    // in the end as well, which does not add it a second time
+    if let Ok(Some(max_age)) = validation.max_age_policy() {
+        verifier.add_policy(Arc::new(max_age));
+    }
+    Arc::new(verifier)
 }
 
-fn desired_stream(config: &SsfTransmitterConfig) -> SsfStreamConfiguration {
+fn desired_stream(config: &SsfTransmitterConfig) -> SsfStreamRequest {
     let stream = &config.stream;
     let events = stream.effective_events_requested();
     if config.delivery_method == SsfDeliveryMethodConfig::Poll {
-        return SsfStreamConfiguration::poll(&events, stream.description.as_deref());
+        return SsfStreamRequest::poll(&events, stream.description.as_deref());
     }
     let endpoint = config.push.delivery_endpoint_url.as_ref().expect("validated");
-    SsfStreamConfiguration::push(
+    SsfStreamRequest::push(
         endpoint,
         config
             .push
@@ -706,6 +816,8 @@ impl SsfReceiver {
             metrics: None,
             client_assertion_provider: None,
             customizers: Vec::new(),
+            set_policies: Vec::new(),
+            event_actions: Vec::new(),
         }
     }
 

@@ -39,6 +39,7 @@ pub mod session;
 pub mod set;
 pub mod stream;
 pub mod transmitter;
+mod x509;
 
 pub use receiver::SsfReceiver;
 

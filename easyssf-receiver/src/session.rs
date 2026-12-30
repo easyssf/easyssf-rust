@@ -35,6 +35,18 @@ pub trait SsfSessionTerminator: Send + Sync + 'static {
         let _ = issuers;
         self.terminate_sessions(subject).await
     }
+
+    /// Makes the users of the sessions that belong to the given subject log in again, without
+    /// ending their sessions: the session with the subject's session identifier if it has one,
+    /// otherwise all sessions of its user, among those of users of the given issuers. What a
+    /// session holds besides the login stays, a cart or a form that was begun; the next request
+    /// finds nobody logged in. Returns the number of sessions whose user has to log in again.
+    ///
+    /// The default ends the sessions, which is the safe answer of a terminator that cannot take
+    /// the login out of a session: nobody stays logged in who should not.
+    async fn require_authentication(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        self.terminate_sessions_within(subject, issuers).await
+    }
 }
 
 #[async_trait]
@@ -45,6 +57,10 @@ impl<T: SsfSessionTerminator> SsfSessionTerminator for Arc<T> {
 
     async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
         (**self).terminate_sessions_within(subject, issuers).await
+    }
+
+    async fn require_authentication(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        (**self).require_authentication(subject, issuers).await
     }
 }
 
@@ -57,13 +73,53 @@ impl SsfSessionTerminator for Arc<dyn SsfSessionTerminator> {
     async fn terminate_sessions_within(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
         (**self).terminate_sessions_within(subject, issuers).await
     }
+
+    async fn require_authentication(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        (**self).require_authentication(subject, issuers).await
+    }
+}
+
+/// What an event does to the local sessions of an application that logs users in, by the names a
+/// configuration maps event types to (`event-actions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SsfSessionAction {
+    /// `terminate-session`: ends the session the event names, or all sessions of the user if it
+    /// names none.
+    TerminateSession,
+    /// `logout-user`: ends the session the event names, if any, and all sessions of the user.
+    LogoutUser,
+    /// `require-authentication`: takes the login out of the session, which stays, see
+    /// [`SsfSessionTerminator::require_authentication`].
+    RequireAuthentication,
+}
+
+impl SsfSessionAction {
+    /// The actions for sessions.
+    pub const ALL: [Self; 3] = [Self::TerminateSession, Self::LogoutUser, Self::RequireAuthentication];
+    /// The name of the action that does nothing and takes a default away: `ignore`.
+    pub const IGNORE: &'static str = "ignore";
+
+    /// The name of the action in a configuration.
+    pub fn action_name(self) -> &'static str {
+        match self {
+            Self::TerminateSession => "terminate-session",
+            Self::LogoutUser => "logout-user",
+            Self::RequireAuthentication => "require-authentication",
+        }
+    }
 }
 
 /// Terminates local sessions in reaction to security events.
 ///
 /// Session events (by default CAEP `session-revoked`) terminate the session named by the event,
 /// or all sessions of its user if it names no session. User events (by default CAEP
-/// `credential-change`) always terminate all sessions of the user.
+/// `credential-change`) terminate the session the event names, by itself, and all sessions of the
+/// user: the session is ended whether or not the receiver finds the user of the event in it, and
+/// it is all there is to end for an event that names no user. The [`SsfSessionTerminator`] is
+/// called twice for such an event. An event type of both kinds is a user event.
+/// [Reauthentication events](Self::reauthentication_event_types) take the login out of the
+/// sessions and keep them, and [logged events](Self::logged_event_types) are logged with their
+/// subject and change nothing.
 ///
 /// Only sessions of users of the issuers the transmitter is responsible for are terminated
 /// ([`SsfEventContext::subject_issuers`]): an event whose subject names another issuer is
@@ -73,6 +129,8 @@ pub struct SsfSessionTerminationEventHandler {
     terminator: Arc<dyn SsfSessionTerminator>,
     session_event_types: Vec<String>,
     user_event_types: Vec<String>,
+    reauthentication_event_types: Vec<String>,
+    logged_event_types: Vec<String>,
 }
 
 impl SsfSessionTerminationEventHandler {
@@ -102,7 +160,24 @@ impl SsfSessionTerminationEventHandler {
             terminator: Arc::new(terminator),
             session_event_types: session_event_types.iter().map(|e| event_types::resolve(e)).collect(),
             user_event_types: user_event_types.iter().map(|e| event_types::resolve(e)).collect(),
+            reauthentication_event_types: Vec::new(),
+            logged_event_types: Vec::new(),
         }
+    }
+
+    /// The event types (alias or URI) that make the user of the session their subject names log
+    /// in again, or of all sessions of its user if it names none, without ending the sessions,
+    /// see [`SsfSessionTerminator::require_authentication`]. None by default.
+    pub fn reauthentication_event_types(mut self, event_types: &[String]) -> Self {
+        self.reauthentication_event_types = event_types.iter().map(|e| event_types::resolve(e)).collect();
+        self
+    }
+
+    /// The event types (alias or URI) that are logged with their subject and change nothing: to
+    /// see what a transmitter sends before acting on it. None by default.
+    pub fn logged_event_types(mut self, event_types: &[String]) -> Self {
+        self.logged_event_types = event_types.iter().map(|e| event_types::resolve(e)).collect();
+        self
     }
 
     async fn terminate(
@@ -110,6 +185,16 @@ impl SsfSessionTerminationEventHandler {
         context: &SsfEventContext,
         event_type: &str,
         subject: SsfSubject,
+    ) -> Result<(), BoxError> {
+        self.apply(context, event_type, subject, false).await
+    }
+
+    async fn apply(
+        &self,
+        context: &SsfEventContext,
+        event_type: &str,
+        subject: SsfSubject,
+        reauthenticate: bool,
     ) -> Result<(), BoxError> {
         let alias = event_types::alias_of(event_type);
         if subject.is_empty() {
@@ -135,6 +220,16 @@ impl SsfSessionTerminationEventHandler {
             );
             return Ok(());
         }
+        if reauthenticate {
+            let sessions = self.terminator.require_authentication(&subject, issuers).await?;
+            tracing::info!(
+                event = alias,
+                sessions,
+                subject = describe(&subject),
+                "session(s) have to log in again"
+            );
+            return Ok(());
+        }
         let terminated = self.terminator.terminate_sessions_within(&subject, issuers).await?;
         tracing::info!(
             event = alias,
@@ -155,7 +250,10 @@ fn issuer_of(subject: &SsfSubject) -> Option<&str> {
         .or_else(|| subject.issuer())
 }
 
-fn describe(subject: &SsfSubject) -> String {
+pub(crate) fn describe(subject: &SsfSubject) -> String {
+    if subject.is_empty() {
+        return "no subject".to_owned();
+    }
     if let Some(session_id) = subject.session_id() {
         return format!("session {session_id}");
     }
@@ -168,15 +266,41 @@ fn describe(subject: &SsfSubject) -> String {
 impl SsfEventHandler for SsfSessionTerminationEventHandler {
     async fn handle(&self, context: SsfEventContext) -> Result<(), BoxError> {
         for event_type in &self.session_event_types {
-            if context.has_event(event_type) {
+            // an event type of both lists ends the session it names and the sessions of the
+            // user, both below
+            if !self.user_event_types.contains(event_type) && context.has_event(event_type) {
                 self.terminate(&context, event_type, context.subject_for(event_type))
                     .await?;
             }
         }
         for event_type in &self.user_event_types {
             if context.has_event(event_type) {
-                self.terminate(&context, event_type, context.subject_for(event_type).without_session())
+                let subject = context.subject_for(event_type);
+                // the session the event names first, by itself: it is ended whether or not the
+                // receiver finds the user of the event in it, and it is all there is to end for
+                // an event that names no user
+                if subject.session().is_some() {
+                    self.terminate(&context, event_type, subject.clone()).await?;
+                }
+                if subject.has_user() || subject.session().is_none() {
+                    self.terminate(&context, event_type, subject.without_session()).await?;
+                }
+            }
+        }
+        for event_type in &self.reauthentication_event_types {
+            if context.has_event(event_type) {
+                self.apply(&context, event_type, context.subject_for(event_type), true)
                     .await?;
+            }
+        }
+        for event_type in &self.logged_event_types {
+            if context.has_event(event_type) {
+                tracing::info!(
+                    event = event_types::alias_of(event_type),
+                    jti = context.event_token().jti(),
+                    subject = describe(&context.subject_for(event_type)),
+                    "event logged, no session was ended"
+                );
             }
         }
         Ok(())

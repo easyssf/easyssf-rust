@@ -125,3 +125,25 @@ async fn capacity_evicts_the_oldest_entry() {
         "the oldest was evicted"
     );
 }
+
+/// The issuer and the `jti` joined with `::` are the same text for these two SETs.
+#[tokio::test]
+async fn sets_whose_issuer_and_jti_join_to_the_same_text_are_two_sets() {
+    let of = |issuer: &str, jti: &str| {
+        let claims = json!({ "jti": jti, "iss": issuer, "iat": 1, "events": { "e": {} } });
+        SsfEventToken::from_claims(claims.as_object().unwrap().clone()).unwrap()
+    };
+    let first = of("https://a", "b::c");
+    let second = of("https://a::b", "c");
+    assert_eq!(first.idempotency_key(), second.idempotency_key());
+    let store = InMemorySsfJtiDedupStore::new(10);
+    let claim = store.claim(&first).await.unwrap();
+    store.processed(&first, claim).await.unwrap();
+    // not a duplicate of the first
+    let claim = store.claim(&second).await.unwrap();
+    assert!(claim.is_granted());
+    store.processed(&second, claim).await.unwrap();
+    assert_eq!(store.claim(&first).await.unwrap(), SsfJtiClaim::Processed);
+    assert_eq!(store.claim(&second).await.unwrap(), SsfJtiClaim::Processed);
+    assert_eq!(store.len(), 2);
+}

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamStatus};
+use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamRequest, SsfStreamStatus};
 use easyssf_receiver::BoxError;
 use easyssf_receiver::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
 use easyssf_receiver::stream::{
@@ -18,7 +18,7 @@ use easyssf_receiver::transmitter::{
 };
 use easyssf_test::subjects::email;
 use easyssf_test::{TestTransmitter, during, eventually};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use url::Url;
 
 fn token_provider(transmitter: &TestTransmitter) -> impl SsfTransmitterTokenProvider {
@@ -39,8 +39,8 @@ fn client(transmitter: &TestTransmitter) -> Arc<SsfStreamClient> {
     ))
 }
 
-fn push_stream(events: &[&str]) -> SsfStreamConfiguration {
-    SsfStreamConfiguration::push(
+fn push_stream(events: &[&str]) -> SsfStreamRequest {
+    SsfStreamRequest::push(
         &Url::parse("https://app.example/ssf/push").unwrap(),
         Some("Bearer s3cr3t"),
         &events.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>(),
@@ -78,8 +78,7 @@ async fn manages_stream() {
         Some(stream_id.as_str())
     );
 
-    let mut changes = Map::new();
-    changes.insert("description".to_owned(), Value::String("changed".to_owned()));
+    let changes = SsfStreamRequest::builder().description("changed");
     assert_eq!(
         client.update_stream(&stream_id, &changes).await.unwrap().description(),
         Some("changed")
@@ -229,7 +228,7 @@ async fn registrar_tells_its_listeners_once_the_stream_is_registered() {
 #[tokio::test]
 async fn registrar_reuses_existing_stream() {
     let transmitter = TestTransmitter::new();
-    let existing = transmitter.add_stream(push_stream(&["CaepSessionRevoked"]).claims());
+    let existing = transmitter.add_stream(&push_stream(&["CaepSessionRevoked"]).claims());
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_managed_stream(
         client(&transmitter),
@@ -244,7 +243,7 @@ async fn registrar_reuses_existing_stream() {
 #[tokio::test]
 async fn registrar_updates_requested_events_of_existing_stream() {
     let transmitter = TestTransmitter::new();
-    let existing = transmitter.add_stream(push_stream(&["CaepSessionRevoked"]).claims());
+    let existing = transmitter.add_stream(&push_stream(&["CaepSessionRevoked"]).claims());
     let stream = Arc::new(SsfReceiverStream::new());
     let desired = push_stream(&["CaepSessionRevoked", "CaepCredentialChange"]);
     let registrar = SsfStreamRegistrar::for_managed_stream(client(&transmitter), stream.clone(), desired);
@@ -257,8 +256,8 @@ async fn registrar_updates_requested_events_of_existing_stream() {
 #[tokio::test]
 async fn registrar_changes_delivery_of_the_only_stream_the_transmitter_allows() {
     let transmitter = TestTransmitter::new();
-    let poll = SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None);
-    let existing = transmitter.add_stream(poll.claims());
+    let poll = SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None);
+    let existing = transmitter.add_stream(&poll.claims());
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_managed_stream(
         client(&transmitter),
@@ -277,8 +276,7 @@ async fn registrar_changes_delivery_of_the_only_stream_the_transmitter_allows() 
 #[tokio::test]
 async fn registrar_looks_up_stream_created_at_the_transmitter() {
     let transmitter = TestTransmitter::new();
-    let existing =
-        transmitter.add_stream(SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
     let stream_id = existing["stream_id"].as_str().unwrap();
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_existing_stream(client(&transmitter), stream.clone(), stream_id);
@@ -359,8 +357,7 @@ async fn registrar_deletes_managed_stream_on_shutdown_if_asked() {
 async fn refuses_existing_streams_with_another_issuer() {
     let transmitter = TestTransmitter::new();
     transmitter.set_stream_issuer(Some("https://other.example"));
-    let existing =
-        transmitter.add_stream(SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
     let stream_id = existing["stream_id"].as_str().unwrap();
     let client = client(&transmitter);
     let mismatch = |result: Result<SsfStreamConfiguration, SsfStreamError>| {
@@ -371,14 +368,13 @@ async fn refuses_existing_streams_with_another_issuer() {
         client.streams().await,
         Err(SsfStreamError::IssuerMismatch { .. })
     ));
-    let mut changes = Map::new();
-    changes.insert("description".to_owned(), json!("x"));
+    let changes = SsfStreamRequest::builder().description("x");
     assert!(mismatch(client.update_stream(stream_id, &changes).await));
     assert!(mismatch(
         client
             .replace_stream(
                 stream_id,
-                &SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None)
+                &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
             )
             .await
     ));
@@ -388,8 +384,7 @@ async fn refuses_existing_streams_with_another_issuer() {
 async fn registrar_gives_up_on_existing_stream_with_another_issuer_without_deleting_it() {
     let transmitter = TestTransmitter::new();
     transmitter.set_stream_issuer(Some("https://other.example"));
-    let existing =
-        transmitter.add_stream(SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_existing_stream(
         client(&transmitter),
@@ -412,7 +407,7 @@ async fn registrar_gives_up_on_existing_stream_with_another_issuer_without_delet
     let managed = SsfStreamRegistrar::for_managed_stream(
         client(&transmitter),
         Arc::new(SsfReceiverStream::new()),
-        SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None),
+        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None),
     )
     .with_delete_on_shutdown(true);
     assert!(matches!(
@@ -475,8 +470,8 @@ impl SsfHttpClient for Gated {
     }
 }
 
-fn poll_stream() -> SsfStreamConfiguration {
-    SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None)
+fn poll_stream() -> SsfStreamRequest {
+    SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
 }
 
 #[tokio::test]
@@ -655,7 +650,7 @@ async fn failed_call_does_not_report_the_body_of_the_transmitter_as_it_is() {
         easyssf_receiver::transmitter::FixedSsfTransmitterTokenProvider("token".to_owned()),
         common::metadata_resolver(&transmitter),
     );
-    let stream = SsfStreamConfiguration::push(
+    let stream = SsfStreamRequest::push(
         &Url::parse("https://app.example/ssf/push").unwrap(),
         Some("Bearer top-secret"),
         &["CaepSessionRevoked".to_owned()],
@@ -717,7 +712,7 @@ async fn rejected_access_token_is_not_sent_again_when_there_is_no_other() {
 async fn registrar_sends_a_changed_authorization_header_to_the_existing_stream() {
     let transmitter = TestTransmitter::new();
     let push = |header: &str| {
-        SsfStreamConfiguration::push(
+        SsfStreamRequest::push(
             &Url::parse("https://app.example/ssf/push").unwrap(),
             Some(header),
             &["CaepSessionRevoked".to_owned()],
@@ -754,4 +749,112 @@ async fn registrar_does_not_update_an_existing_stream_that_needs_no_header() {
     registrar().register().await.unwrap();
     // a client of its own each time: the metadata, a token and the look-up, no PATCH
     assert_eq!(transmitter.requests(), requests + 3);
+}
+
+/// What a transmitter defines for itself goes to it as it is, with a create, an update and a
+/// replace, on the stream and on the delivery.
+#[tokio::test]
+async fn stream_request_carries_properties_a_transmitter_defines_for_itself() {
+    use easyssf_core::stream::SsfStreamDelivery;
+    let transmitter = TestTransmitter::new();
+    let client = client(&transmitter);
+    let request = SsfStreamRequest::builder()
+        .delivery(
+            SsfStreamDelivery::poll()
+                .with_property("https://vendor.example/batch", 10)
+                .unwrap()
+                // null is a member that is not there
+                .with_property("https://vendor.example/gone", serde_json::Value::Null)
+                .unwrap(),
+        )
+        .events_requested(&["CaepSessionRevoked"])
+        .property("https://vendor.example/priority", "high")
+        .unwrap();
+    let created = client.create_stream(&request).await.unwrap();
+    let stream_id = created.stream_id().unwrap().to_owned();
+    let kept = transmitter.streams().remove(0);
+    assert_eq!(kept["https://vendor.example/priority"], "high");
+    assert_eq!(kept["delivery"]["https://vendor.example/batch"], 10);
+    assert!(
+        !kept["delivery"]
+            .as_object()
+            .unwrap()
+            .contains_key("https://vendor.example/gone")
+    );
+    assert!(created.satisfies(&request));
+
+    let low = SsfStreamRequest::builder()
+        .property("https://vendor.example/priority", "low")
+        .unwrap();
+    let updated = client.update_stream(&stream_id, &low).await.unwrap();
+    assert_eq!(updated.claims()["https://vendor.example/priority"], "low");
+    // an update sends what it names only
+    assert_eq!(updated.events_requested().len(), 1);
+    assert!(!updated.satisfies(&request));
+    let replaced = client.replace_stream(&stream_id, &request).await.unwrap();
+    assert!(replaced.satisfies(&request));
+}
+
+#[tokio::test]
+async fn registrar_sends_a_changed_additional_property_to_the_existing_stream() {
+    let transmitter = TestTransmitter::new();
+    let desired = |priority: &str| {
+        poll_stream()
+            .property("https://vendor.example/priority", priority)
+            .unwrap()
+    };
+    let registrar = |request: SsfStreamRequest| {
+        SsfStreamRegistrar::for_managed_stream(client(&transmitter), Arc::new(SsfReceiverStream::new()), request)
+    };
+    let first = registrar(desired("low")).register().await.unwrap();
+    let before = transmitter.requests();
+    let stream = registrar(desired("high")).register().await.unwrap();
+    let changing = transmitter.requests() - before;
+    // the same stream, updated
+    assert_eq!(stream.stream_id(), first.stream_id());
+    assert_eq!(transmitter.streams().len(), 1);
+    assert_eq!(transmitter.streams()[0]["https://vendor.example/priority"], "high");
+    // and left alone once it is what is asked for: one request less, the update
+    let before = transmitter.requests();
+    registrar(desired("high")).register().await.unwrap();
+    assert_eq!(transmitter.requests() - before, changing - 1);
+    assert_eq!(transmitter.streams()[0]["https://vendor.example/priority"], "high");
+}
+
+/// A transmitter of the drafts names the delivery methods as RISC did.
+#[tokio::test]
+async fn stream_with_a_legacy_delivery_method_is_read_as_push_or_poll() {
+    use easyssf_core::SsfDeliveryMethod;
+    let transmitter = TestTransmitter::new();
+    let legacy = json!({
+        "delivery": { "method": SsfDeliveryMethod::Poll.legacy_uri(), "endpoint_url": "https://transmitter.example/poll" },
+        "events_requested": [easyssf_core::event_types::CAEP_SESSION_REVOKED]
+    });
+    transmitter.add_stream(legacy.as_object().unwrap());
+    let stream = client(&transmitter).streams().await.unwrap().remove(0);
+    let delivery = stream.delivery().unwrap();
+    assert!(delivery.is_poll());
+    assert!(delivery.has_legacy_method());
+    assert_eq!(delivery.delivery_method(), Some(SsfDeliveryMethod::Poll));
+}
+
+#[tokio::test]
+async fn status_of_a_stream_is_one_of_three_states() {
+    use easyssf_core::stream::SsfStreamState;
+    let transmitter = TestTransmitter::new();
+    let client = client(&transmitter);
+    let stream = client.create_stream(&poll_stream()).await.unwrap();
+    let stream_id = stream.stream_id().unwrap();
+    let status = client.status(stream_id).await.unwrap();
+    assert_eq!(status.state(), Some(SsfStreamState::Enabled));
+    assert!(status.is_enabled());
+    let paused = client
+        .update_status(stream_id, SsfStreamState::Paused.value(), Some("maintenance"))
+        .await
+        .unwrap();
+    assert!(paused.is_paused());
+    // what the transmitter says that is none of the three can still be read
+    let other = client.update_status(stream_id, "suspended", None).await.unwrap();
+    assert_eq!(other.status, "suspended");
+    assert_eq!(other.state(), None);
 }

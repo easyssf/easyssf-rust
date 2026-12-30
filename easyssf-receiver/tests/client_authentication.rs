@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use base64::Engine;
 use common::{Capturing, Recorder, processor};
-use easyssf_core::stream::SsfStreamConfiguration;
+use easyssf_core::stream::SsfStreamRequest;
 use easyssf_receiver::BoxError;
 use easyssf_receiver::poll::{SsfPoller, SsfPollerOptions};
 use easyssf_receiver::stream::{SsfReceiverStream, SsfStreamClient, SsfStreamRegistrar};
@@ -94,7 +94,7 @@ async fn registers_its_stream_and_polls(transmitter: &TestTransmitter, provider:
     let registrar = SsfStreamRegistrar::for_managed_stream(
         client,
         stream.clone(),
-        SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None),
+        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None),
     );
     registrar.register().await.unwrap();
     let recorder = Recorder::default();
@@ -584,4 +584,126 @@ async fn receiver_with_an_assertion_of_the_platform_registers_its_stream_and_pol
     provider.invalidate().await;
     assert!(provider.access_token().await.unwrap().is_some());
     assert_eq!(transmitter.token_requests(), 2);
+}
+
+// ---- private_key_jwt with a certificate (RFC 7515, section 4.1.8), as Microsoft Entra ID has it
+
+#[test]
+fn certificate_of_the_client_assertion_has_to_be_the_one_of_the_key() {
+    let rsa = TestSigningKey::generate(2048, "client-rsa");
+    let other_rsa = TestSigningKey::generate(2048, "other-rsa");
+    let ec = TestSigningKey::generate_ec(TestCurve::P384, "client-ec");
+    let other_ec = TestSigningKey::generate_ec(TestCurve::P384, "other-ec");
+    let p256 = TestSigningKey::generate_ec(TestCurve::P256, "client-p256");
+    // of another key of the same type, of a key of another type, of another curve
+    for (key, certificate) in [
+        (&rsa, &other_rsa),
+        (&ec, &other_ec),
+        (&rsa, &ec),
+        (&ec, &rsa),
+        (&ec, &p256),
+    ] {
+        let error = assertion_key(key)
+            .with_certificate(certificate.certificate_pem().as_bytes())
+            .unwrap_err();
+        assert!(error.contains("not the one of the private key"), "{error}");
+    }
+    // what is no certificate
+    for no_certificate in [
+        &b"-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----"[..],
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        b"",
+        rsa.private_key_pem().as_bytes(),
+        &rsa.certificate_der()[..40],
+    ] {
+        assert!(assertion_key(&rsa).with_certificate(no_certificate).is_err());
+    }
+    // its own, in PEM and in DER, for every type of key and with the algorithm Entra asks for
+    for key in [&rsa, &ec, &p256] {
+        let named = assertion_key(key)
+            .with_certificate(key.certificate_pem().as_bytes())
+            .unwrap();
+        assert_eq!(
+            named.certificate_thumbprint(),
+            Some(key.certificate_thumbprint().as_str())
+        );
+        assert!(assertion_key(key).with_certificate(key.certificate_der()).is_ok());
+    }
+    let ps256 = assertion_key(&rsa)
+        .with_algorithm(jsonwebtoken::Algorithm::PS256)
+        .unwrap();
+    assert!(ps256.with_certificate(rsa.certificate_der()).is_ok());
+    assert_eq!(assertion_key(&rsa).certificate_thumbprint(), None);
+}
+
+#[tokio::test]
+async fn assertion_that_names_no_certificate_or_another_one_is_refused_where_the_certificate_finds_the_key() {
+    let transmitter = TestTransmitter::new();
+    let key = TestSigningKey::generate_ec(TestCurve::P384, "client-key");
+    let other = TestSigningKey::generate_ec(TestCurve::P384, "other-key");
+    transmitter.require_private_key_jwt_with_certificates(&[&key]);
+    // a kid does not find a certificate
+    let provider = private_key_jwt(transmitter.clone(), &transmitter, assertion_key(&key));
+    assert!(provider.access_token().await.is_err());
+    // the certificate of a key the server does not have for the client
+    let named = assertion_key(&other).with_certificate(other.certificate_der()).unwrap();
+    let provider = private_key_jwt(transmitter.clone(), &transmitter, named);
+    assert!(provider.access_token().await.is_err());
+    let failures = transmitter.client_authentication_failures();
+    assert!(failures[0].contains("names no certificate"), "{failures:?}");
+    assert!(failures[1].contains("not one of the client"), "{failures:?}");
+}
+
+#[tokio::test]
+async fn private_key_jwt_names_the_certificate_of_its_key_by_its_thumbprint() {
+    let transmitter = TestTransmitter::new();
+    let key = TestSigningKey::generate_ec(TestCurve::P384, "client-key");
+    transmitter.require_private_key_jwt_with_certificates(&[&key]);
+    let http = Capturing::new(&transmitter);
+    let named = assertion_key(&key)
+        .with_certificate(key.certificate_pem().as_bytes())
+        .unwrap();
+    let provider = private_key_jwt(http.clone(), &transmitter, named);
+    assert_eq!(
+        provider.access_token().await.unwrap().as_deref(),
+        Some(TestTransmitter::ACCESS_TOKEN)
+    );
+    let assertion = http.last_form()["client_assertion"].clone();
+    let header = header_of(&assertion);
+    assert_eq!(header["x5t#S256"], key.certificate_thumbprint());
+    // the thumbprint is of the DER encoding, 32 bytes
+    let thumbprint = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header["x5t#S256"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(thumbprint.len(), 32);
+    // next to the kid, and typed
+    assert_eq!(header["kid"], "client-key");
+    assert_eq!(header["typ"], "JWT");
+    assert_eq!(header["alg"], "ES384");
+    let claims = TestTransmitter::claims_of(&assertion);
+    assert_eq!(claims["nbf"], claims["iat"]);
+    assert!(transmitter.client_authentication_failures().is_empty());
+
+    // without a certificate the header names none
+    let plain = TestTransmitter::new();
+    plain.require_private_key_jwt(&[&key]);
+    let http = Capturing::new(&plain);
+    let provider = private_key_jwt(http.clone(), &plain, assertion_key(&key));
+    provider.access_token().await.unwrap();
+    let header = header_of(&http.last_form()["client_assertion"]);
+    assert!(!header.contains_key("x5t#S256"));
+    assert_eq!(header["typ"], "JWT");
+}
+
+#[tokio::test]
+async fn receiver_that_names_its_certificate_registers_its_stream_and_polls() {
+    let transmitter = TestTransmitter::new();
+    let key = TestSigningKey::generate(2048, "client-key");
+    transmitter.require_private_key_jwt_with_certificates(&[&key]);
+    let named = assertion_key(&key)
+        .with_algorithm(jsonwebtoken::Algorithm::PS256)
+        .unwrap()
+        .with_certificate(key.certificate_pem().as_bytes())
+        .unwrap();
+    registers_its_stream_and_polls(&transmitter, private_key_jwt(transmitter.clone(), &transmitter, named)).await;
 }

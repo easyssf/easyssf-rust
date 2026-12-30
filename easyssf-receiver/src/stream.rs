@@ -1,14 +1,14 @@
 //! Stream management (SSF 1.0, section 8.1): the client, the stream of the receiver, its
 //! registration and the verification events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+use easyssf_core::event_types;
 use easyssf_core::metadata::SsfTransmitterMetadata;
-use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamStatus};
-use easyssf_core::{SsfDeliveryMethod, event_types};
+use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamRequest, SsfStreamStatus};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -140,23 +140,24 @@ impl SsfStreamClient {
         self.checked(&body).await
     }
 
-    /// Creates a stream, see [`SsfStreamConfiguration::push`] and [`SsfStreamConfiguration::poll`].
+    /// Creates a stream, see [`SsfStreamRequest::push`] and [`SsfStreamRequest::poll`]. The
+    /// members of the request are sent as they are, also the ones a transmitter defines for
+    /// itself ([`SsfStreamRequest::property`]).
     ///
     /// # Errors
     ///
     /// [`SsfStreamError::IssuerMismatch`] if the transmitter created the stream with another
     /// issuer than its own; the stream must not be used then.
-    pub async fn create_stream(
-        &self,
-        stream: &SsfStreamConfiguration,
-    ) -> Result<SsfStreamConfiguration, SsfStreamError> {
+    pub async fn create_stream(&self, stream: &SsfStreamRequest) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
-            .exchange("POST", self.configuration_endpoint().await?, Some(stream.claims()))
+            .exchange("POST", self.configuration_endpoint().await?, Some(&stream.claims()))
             .await?;
         self.checked(&body).await
     }
 
-    /// Updates the given members of a stream, the others are left as they are.
+    /// Updates the members of a stream the request names, the others are left as they are (SSF
+    /// 1.0, section 8.1.1.3): `SsfStreamRequest::builder().description("...")` changes the
+    /// description only.
     ///
     /// # Errors
     ///
@@ -164,13 +165,13 @@ impl SsfStreamClient {
     pub async fn update_stream(
         &self,
         stream_id: &str,
-        changes: &Map<String, Value>,
+        changes: &SsfStreamRequest,
     ) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
             .exchange(
                 "PATCH",
                 self.configuration_endpoint().await?,
-                Some(&with_stream_id(changes, stream_id)),
+                Some(&with_stream_id(&changes.claims(), stream_id)),
             )
             .await?;
         self.checked(&body).await
@@ -184,13 +185,13 @@ impl SsfStreamClient {
     pub async fn replace_stream(
         &self,
         stream_id: &str,
-        stream: &SsfStreamConfiguration,
+        stream: &SsfStreamRequest,
     ) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
             .exchange(
                 "PUT",
                 self.configuration_endpoint().await?,
-                Some(&with_stream_id(stream.claims(), stream_id)),
+                Some(&with_stream_id(&stream.claims(), stream_id)),
             )
             .await?;
         self.checked(&body).await
@@ -445,11 +446,7 @@ fn parse(body: &str) -> Result<Map<String, Value>, SsfStreamError> {
 }
 
 fn to_status(claims: &Map<String, Value>) -> SsfStreamStatus {
-    SsfStreamStatus {
-        stream_id: claims.get("stream_id").and_then(Value::as_str).unwrap_or("").to_owned(),
-        status: claims.get("status").and_then(Value::as_str).unwrap_or("").to_owned(),
-        reason: claims.get("reason").and_then(Value::as_str).map(str::to_owned),
-    }
+    SsfStreamStatus::from_claims(claims)
 }
 
 fn with_stream_id_query(mut endpoint: Url, stream_id: &str) -> Url {
@@ -736,7 +733,7 @@ pub type SsfStreamRegistrarListener = Arc<dyn Fn(&SsfStreamConfiguration) + Send
 
 enum RegistrarMode {
     Existing(String),
-    Managed(SsfStreamConfiguration),
+    Managed(Box<SsfStreamRequest>),
 }
 
 struct RegistrarTask {
@@ -802,14 +799,21 @@ impl SsfStreamRegistrar {
         Self::create(client, receiver_stream, RegistrarMode::Existing(stream_id.to_owned()))
     }
 
-    /// Discovers, updates or creates the stream of the receiver, see
-    /// [`SsfStreamConfiguration::push`] and [`SsfStreamConfiguration::poll`].
+    /// Discovers, updates or creates the stream of the receiver, see [`SsfStreamRequest::push`]
+    /// and [`SsfStreamRequest::poll`]. An existing stream is used as it is if it
+    /// [satisfies](SsfStreamConfiguration::satisfies) the request, and updated otherwise: also
+    /// one whose transmitter has another value, or returns none, for a property of its own that
+    /// is asked for.
     pub fn for_managed_stream(
         client: Arc<SsfStreamClient>,
         receiver_stream: Arc<SsfReceiverStream>,
-        desired_stream: SsfStreamConfiguration,
+        desired_stream: SsfStreamRequest,
     ) -> Arc<Self> {
-        Self::create(client, receiver_stream, RegistrarMode::Managed(desired_stream))
+        Self::create(
+            client,
+            receiver_stream,
+            RegistrarMode::Managed(Box::new(desired_stream)),
+        )
     }
 
     fn create(client: Arc<SsfStreamClient>, receiver_stream: Arc<SsfReceiverStream>, mode: RegistrarMode) -> Arc<Self> {
@@ -1008,16 +1012,16 @@ impl SsfStreamRegistrar {
             RegistrarMode::Managed(desired) => desired,
         };
         let streams = self.client.streams().await?;
-        let existing = streams.iter().find(|stream| has_desired_delivery(stream, desired));
+        let existing = streams.iter().find(|stream| {
+            desired
+                .requested_delivery()
+                .is_some_and(|delivery| delivery.has_same_target_as(stream.delivery().as_ref()))
+        });
         let (stream, action, created) = match existing {
-            Some(existing)
-                if has_desired_events(existing, desired) && has_desired_authorization_header(existing, desired) =>
-            {
-                (existing.clone(), "Using existing", false)
-            }
+            Some(existing) if existing.satisfies(desired) => (existing.clone(), "Using existing", false),
             Some(existing) => (
                 self.client
-                    .update_stream(existing.stream_id().unwrap_or(""), &changes(desired))
+                    .update_stream(existing.stream_id().unwrap_or(""), desired)
                     .await?,
                 "Updated",
                 false,
@@ -1042,7 +1046,7 @@ impl SsfStreamRegistrar {
                 // differently
                 Err(error) if error.status() == 409 && streams.len() == 1 => (
                     self.client
-                        .update_stream(streams[0].stream_id().unwrap_or(""), &changes(desired))
+                        .update_stream(streams[0].stream_id().unwrap_or(""), desired)
                         .await?,
                     "Updated",
                     false,
@@ -1083,45 +1087,4 @@ impl SsfStreamRegistrar {
             listener(stream);
         }
     }
-}
-
-fn has_desired_events(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    let resolved = |events: Vec<String>| events.iter().map(|e| event_types::resolve(e)).collect::<HashSet<_>>();
-    resolved(stream.events_requested()) == resolved(desired.events_requested())
-}
-
-/// Whether the transmitter is known to send the `Authorization` header the receiver expects with
-/// a push (SSF 1.0, section 8.1.1, `authorization_header` of the delivery). A transmitter that
-/// does not return the header, as it is a secret, leaves that open: the delivery is sent again
-/// then, a header that was changed since the stream was created would otherwise never reach the
-/// transmitter and every push would be answered with 401.
-fn has_desired_authorization_header(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    match authorization_header_of(desired.claims()) {
-        None => true,
-        Some(desired) => authorization_header_of(stream.claims()) == Some(desired),
-    }
-}
-
-fn has_desired_delivery(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    if stream.delivery_method() != desired.delivery_method() {
-        return false;
-    }
-    stream.delivery_method() == Some(SsfDeliveryMethod::Poll.uri())
-        || stream.delivery_endpoint_url() == desired.delivery_endpoint_url()
-}
-
-fn changes(desired: &SsfStreamConfiguration) -> Map<String, Value> {
-    let mut changes = Map::new();
-    changes.insert(
-        "delivery".to_owned(),
-        desired.claims().get("delivery").cloned().unwrap_or(Value::Null),
-    );
-    changes.insert(
-        "events_requested".to_owned(),
-        Value::Array(desired.events_requested().into_iter().map(Value::String).collect()),
-    );
-    if let Some(description) = desired.description() {
-        changes.insert("description".to_owned(), Value::String(description.to_owned()));
-    }
-    changes
 }

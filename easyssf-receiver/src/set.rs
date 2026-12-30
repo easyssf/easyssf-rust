@@ -23,11 +23,19 @@ use crate::stream::SsfStreamVerification;
 use crate::transmitter::SsfTransmitterUnavailable;
 use crate::{BoxError, Clock, system_clock, unix_seconds};
 
+#[path = "set_policy.rs"]
+mod policy;
+pub use policy::{
+    SsfSetMaxAgePolicy, SsfSetMaxAgePolicyBuilder, SsfSetPolicy, SsfSetPolicyError, apply_policies, with_policies,
+};
+
 /// The media type a SET must be explicitly typed with (RFC 8417, section 2.3).
 pub const SECEVENT_JWT_TYPE: &str = "secevent+jwt";
 
 /// The error codes of RFC 8935, section 2.4, and `invalid_state` of SSF 1.0, section 8.1.4.1.
-/// Decided by this crate, not by the JWT library.
+/// Decided by this crate, not by the JWT library. The verifier answers with the `invalid_*`
+/// ones; `authentication_failed` and `access_denied` are for a [policy](SsfSetPolicy) and for
+/// whoever authenticates the transmitter.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SsfErrorCode {
@@ -41,6 +49,12 @@ pub enum SsfErrorCode {
     InvalidAudience,
     /// `invalid_state`: the state of a verification event is not the expected one.
     InvalidState,
+    /// `authentication_failed`: the receiver could not authenticate the transmitter (RFC 8935,
+    /// section 2.4).
+    AuthenticationFailed,
+    /// `access_denied`: the transmitter is not authorized to deliver the SET to the receiver (RFC
+    /// 8935, section 2.4).
+    AccessDenied,
 }
 
 impl SsfErrorCode {
@@ -52,6 +66,8 @@ impl SsfErrorCode {
             Self::InvalidIssuer => "invalid_issuer",
             Self::InvalidAudience => "invalid_audience",
             Self::InvalidState => "invalid_state",
+            Self::AuthenticationFailed => "authentication_failed",
+            Self::AccessDenied => "access_denied",
         }
     }
 }
@@ -118,6 +134,16 @@ pub trait SsfSetVerifier: Send + Sync + 'static {
         let _ = issuer;
         false
     }
+
+    /// Gives the verifier policies to ask about every SET it has verified, if it has a way of its
+    /// own to take them, which [`JwtSsfSetVerifier::add_policy`] is: each policy it does not have
+    /// yet, in their order, after the ones it has. Returns whether it took them; `false` by
+    /// default, and [`apply_policies`] then puts them around the verifier. A verifier that
+    /// answers `true` asks them, all of them.
+    fn take_policies(&self, policies: &[Arc<dyn SsfSetPolicy>]) -> bool {
+        let _ = policies;
+        false
+    }
 }
 
 #[async_trait]
@@ -129,6 +155,10 @@ impl<T: SsfSetVerifier> SsfSetVerifier for Arc<T> {
     fn knows_issuer(&self, issuer: &str) -> bool {
         (**self).knows_issuer(issuer)
     }
+
+    fn take_policies(&self, policies: &[Arc<dyn SsfSetPolicy>]) -> bool {
+        (**self).take_policies(policies)
+    }
 }
 
 #[async_trait]
@@ -139,6 +169,10 @@ impl SsfSetVerifier for Arc<dyn SsfSetVerifier> {
 
     fn knows_issuer(&self, issuer: &str) -> bool {
         (**self).knows_issuer(issuer)
+    }
+
+    fn take_policies(&self, policies: &[Arc<dyn SsfSetPolicy>]) -> bool {
+        (**self).take_policies(policies)
     }
 }
 
@@ -449,6 +483,7 @@ pub struct JwtSsfSetVerifier {
     issuer: String,
     keys: Arc<dyn SsfJwkSetSource>,
     options: SsfSetVerifierOptions,
+    policies: std::sync::RwLock<Vec<Arc<dyn SsfSetPolicy>>>,
 }
 
 impl JwtSsfSetVerifier {
@@ -487,6 +522,7 @@ impl JwtSsfSetVerifier {
             issuer,
             keys: Arc::new(keys),
             options,
+            policies: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -498,6 +534,44 @@ impl JwtSsfSetVerifier {
     /// How SETs are verified.
     pub fn options(&self) -> &SsfSetVerifierOptions {
         &self.options
+    }
+
+    /// Adds a policy that is asked about every SET once its signature and claims are verified,
+    /// after the ones added before: [`SsfSetMaxAgePolicy`] for the age of a SET by its events, or
+    /// one of the application. A SET a policy refuses is not returned.
+    pub fn add_policy(&self, policy: Arc<dyn SsfSetPolicy>) {
+        self.policies
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(policy);
+    }
+
+    /// [`add_policy`](Self::add_policy) for a verifier that is being put together.
+    pub fn with_policy(self, policy: impl SsfSetPolicy) -> Self {
+        self.add_policy(Arc::new(policy));
+        self
+    }
+
+    /// Takes a policy away again that was added: for whoever asks it elsewhere from now on,
+    /// around a verifier that passes on to this one for instance. Returns whether the policy was
+    /// among the ones of this verifier.
+    pub fn remove_policy(&self, policy: &dyn SsfSetPolicy) -> bool {
+        let mut policies = self.policies.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match policies.iter().position(|there| there.same_as(policy)) {
+            Some(index) => {
+                policies.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The policies that are asked about a SET, in their order.
+    pub fn policies(&self) -> Vec<Arc<dyn SsfSetPolicy>> {
+        self.policies
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn expected_audiences(&self) -> Result<Vec<String>, SsfSetVerificationError> {
@@ -576,14 +650,19 @@ impl JwtSsfSetVerifier {
         {
             return Err(rejected(InvalidRequest, "The SET has no jti claim"));
         }
-        if claims
-            .get("jti")
-            .and_then(Value::as_str)
-            .is_some_and(|jti| jti.chars().count() > MAX_JTI_LENGTH)
-        {
+        let jti = claims.get("jti").and_then(Value::as_str).unwrap_or_default();
+        if jti_length(jti) > MAX_JTI_LENGTH {
             return Err(rejected(
                 InvalidRequest,
                 format!("The jti claim of the SET is longer than {MAX_JTI_LENGTH} characters"),
+            ));
+        }
+        if jti.contains('\0') {
+            // Unicode, and JSON can write it (RFC 8259, section 7), but PostgreSQL does not take
+            // it in a text column: the SET could not be recorded as processed
+            return Err(rejected(
+                InvalidRequest,
+                "The jti claim of the SET holds the character U+0000",
             ));
         }
         let Some(issued_at) = claims
@@ -602,6 +681,15 @@ impl JwtSsfSetVerifier {
             .is_none_or(Map::is_empty)
         {
             return Err(rejected(InvalidRequest, "The SET has no events claim"));
+        }
+        // RFC 8417, section 2.2: the name of an event is a URI. One without a name is refused
+        // here, rather than failing in every handler and coming back forever
+        if claims
+            .get("events")
+            .and_then(Value::as_object)
+            .is_some_and(|events| events.keys().any(|event_type| event_type.trim().is_empty()))
+        {
+            return Err(rejected(InvalidRequest, "The SET has an event without an event type"));
         }
         if self.options.subject_compatibility == SubjectCompatibilityMode::Strict
             && claims
@@ -644,6 +732,13 @@ fn key_type_matches(key: &Jwk, algorithm: Algorithm) -> bool {
     }
 }
 
+/// The length of a `jti` as the limit counts it: in UTF-16 code units, as the Java library does,
+/// so that both refuse the same SETs. A character outside of the Basic Multilingual Plane counts
+/// as two.
+pub fn jti_length(jti: &str) -> usize {
+    jti.encode_utf16().count()
+}
+
 /// The size of an RSA key in bits, `None` for other key types.
 pub fn rsa_key_bits(key: &Jwk) -> Option<usize> {
     let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
@@ -674,6 +769,14 @@ impl SsfSetVerifier for JwtSsfSetVerifier {
         if parts[2].is_empty() {
             return Err(rejected(InvalidRequest, "The SET is not a signed JWT"));
         }
+        // RFC 8259, section 8.2: a JSON string may hold an escaped surrogate without its pair,
+        // which is not Unicode. The header is read as a whole here, every member of it, so that
+        // such text is refused whatever members the JWT library looks at, and with its reason
+        URL_SAFE_NO_PAD
+            .decode(parts[0])
+            .map_err(|e| e.to_string())
+            .and_then(|header| serde_json::from_slice::<Value>(&header).map_err(|e| not_json(&header, &e)))
+            .map_err(|reason| rejected(InvalidRequest, format!("The SET is not a signed JWT: {reason}")))?;
         let header = jsonwebtoken::decode_header(encoded_set)
             .map_err(|e| rejected(InvalidRequest, format!("The SET is not a signed JWT: {e}")))?;
         let options = &self.options;
@@ -716,15 +819,46 @@ impl SsfSetVerifier for JwtSsfSetVerifier {
                 jsonwebtoken::errors::ErrorKind::InvalidSignature => {
                     rejected(InvalidKey, "The signature of the SET is invalid")
                 }
+                jsonwebtoken::errors::ErrorKind::Json(json) => {
+                    let payload = URL_SAFE_NO_PAD.decode(parts[1]).unwrap_or_default();
+                    rejected(
+                        InvalidRequest,
+                        format!("The SET was rejected: {}", not_json(&payload, json)),
+                    )
+                }
                 _ => rejected(InvalidRequest, format!("The SET was rejected: {e}")),
             })?
             .claims;
-        self.validate_claims(claims)
+        let token = self.validate_claims(claims)?;
+        // a SET of the transmitter, whatever comes now: what the receiver demands of it
+        let policies = self.policies();
+        for policy in &policies {
+            policy.check(&token)?;
+        }
+        Ok(token)
     }
 
     fn knows_issuer(&self, issuer: &str) -> bool {
         self.issuer == issuer
     }
+
+    fn take_policies(&self, policies: &[Arc<dyn SsfSetPolicy>]) -> bool {
+        for policy in policies {
+            if !self.policies().iter().any(|there| there.same_as(policy.as_ref())) {
+                self.add_policy(policy.clone());
+            }
+        }
+        true
+    }
+}
+
+/// Why text is no JSON, with the rule where it is text that is not Unicode: an escaped surrogate
+/// without its pair, which serde_json refuses with one of several messages.
+fn not_json(json: &[u8], error: &serde_json::Error) -> String {
+    if std::str::from_utf8(json).is_ok_and(easyssf_core::unicode::has_unpaired_surrogate_escape) {
+        return "it holds text that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2)".to_owned();
+    }
+    error.to_string()
 }
 
 /// Verifies SETs of several transmitters: the `iss` claim of a SET selects the [`SsfSetVerifier`]
@@ -897,9 +1031,12 @@ struct Known {
     sequence: u64,
 }
 
+/// The issuer and the `jti` of a SET.
+type DedupKey = (String, String);
+
 struct InMemoryEntries {
-    entries: HashMap<String, Known>,
-    order: VecDeque<(String, u64)>,
+    entries: HashMap<DedupKey, Known>,
+    order: VecDeque<(DedupKey, u64)>,
     next_sequence: u64,
     next_token: i64,
 }
@@ -958,7 +1095,7 @@ impl InMemorySsfJtiDedupStore {
         self.len() == 0
     }
 
-    fn put(&self, inner: &mut InMemoryEntries, key: String, state: KnownState, token: i64) {
+    fn put(&self, inner: &mut InMemoryEntries, key: DedupKey, state: KnownState, token: i64) {
         let sequence = inner.next_sequence;
         inner.next_sequence += 1;
         inner.entries.insert(
@@ -992,7 +1129,7 @@ impl InMemorySsfJtiDedupStore {
         }
     }
 
-    fn grant(&self, inner: &mut InMemoryEntries, key: String) -> SsfJtiClaim {
+    fn grant(&self, inner: &mut InMemoryEntries, key: DedupKey) -> SsfJtiClaim {
         inner.next_token += 1;
         let token = inner.next_token;
         self.put(inner, key, KnownState::InProgress, token);
@@ -1006,6 +1143,14 @@ impl Default for InMemorySsfJtiDedupStore {
     }
 }
 
+/// The issuer and the `jti` of a SET as the key of its entry. Not
+/// [`SsfEventToken::idempotency_key`], which joins the two with `::` and is the same text for
+/// the issuer `https://a` with the `jti` `b::c` and the issuer `https://a::b` with the `jti` `c`:
+/// with both as transmitters of one receiver the second SET would be skipped as a duplicate.
+fn dedup_key(token: &SsfEventToken) -> (String, String) {
+    (token.issuer().to_owned(), token.jti().to_owned())
+}
+
 fn holds(known: &Known, claim: SsfJtiClaim) -> bool {
     known.state == KnownState::InProgress && known.token == claim.token()
 }
@@ -1013,7 +1158,7 @@ fn holds(known: &Known, claim: SsfJtiClaim) -> bool {
 #[async_trait]
 impl SsfJtiDedupStore for InMemorySsfJtiDedupStore {
     async fn claim(&self, token: &SsfEventToken) -> Result<SsfJtiClaim, BoxError> {
-        let key = token.idempotency_key();
+        let key = dedup_key(token);
         let now = (self.clock)();
         let mut inner = self.inner.lock().unwrap();
         let Some(known) = inner.entries.get(&key).copied() else {
@@ -1030,7 +1175,7 @@ impl SsfJtiDedupStore for InMemorySsfJtiDedupStore {
     }
 
     async fn processed(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<(), BoxError> {
-        let key = token.idempotency_key();
+        let key = dedup_key(token);
         let mut inner = self.inner.lock().unwrap();
         // the claim may have been evicted meanwhile: record the success anyway
         if inner.entries.get(&key).is_none_or(|known| holds(known, claim)) {
@@ -1040,7 +1185,7 @@ impl SsfJtiDedupStore for InMemorySsfJtiDedupStore {
     }
 
     async fn forget(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<(), BoxError> {
-        let key = token.idempotency_key();
+        let key = dedup_key(token);
         let mut inner = self.inner.lock().unwrap();
         if inner.entries.get(&key).is_some_and(|known| holds(known, claim)) {
             inner.entries.remove(&key);
@@ -1049,7 +1194,7 @@ impl SsfJtiDedupStore for InMemorySsfJtiDedupStore {
     }
 
     async fn renew(&self, token: &SsfEventToken, claim: SsfJtiClaim) -> Result<Option<SsfJtiClaim>, BoxError> {
-        let key = token.idempotency_key();
+        let key = dedup_key(token);
         let mut inner = self.inner.lock().unwrap();
         if inner.entries.get(&key).is_some_and(|known| !holds(known, claim)) {
             return Ok(None);

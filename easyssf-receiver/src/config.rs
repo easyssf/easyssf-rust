@@ -21,11 +21,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use easyssf_core::event_types::SsfEventFamily;
 use easyssf_core::{SsfDeliveryMethod, SsfSubject, SubjectCompatibilityMode, event_types};
 use serde::Deserialize;
 use url::Url;
 
-use crate::set::supported_algorithm;
+use crate::event::SsfEventActionHandler;
+use crate::session::SsfSessionAction;
+use crate::set::{SsfSetMaxAgePolicy, SsfSetPolicyError, supported_algorithm};
 use crate::transmitter::{SsfTransmitter, SsfTransmitterUriPolicy};
 
 /// The configuration section the receiver reads, for messages: `easyssf.receiver`.
@@ -75,6 +78,30 @@ pub struct SsfReceiverConfig {
     /// Aliases for event type URIs, e.g. `AcmeLogin = "https://events.acme.example/login"`, usable
     /// wherever an event type is named. They add to the built-in aliases and cannot redefine one.
     pub event_aliases: BTreeMap<String, String>,
+    /// Families of event types of the application, or of a profile that is still a draft, by the
+    /// name they are referred to with: what the URIs of their event types start with, ending in
+    /// `/` or `:`, for instance `wise = "https://schemas.openid.net/secevent/wise/event-type/"`
+    /// for the draft of OpenID WISE, whose namespace may still change. The family can then be
+    /// named where `caep` or `risc` can, in `set-validation.event-max-age` for instance. A name
+    /// or a namespace of another family stops the start. In code: [`SsfEventFamily::register`].
+    pub event_families: BTreeMap<String, String>,
+    /// What an event does, by its alias or URI: `CaepSessionRevoked = "terminate-session"`. To
+    /// the local sessions of an application that logs users in and gives the receiver a session
+    /// terminator: `terminate-session` (the session the event names, or all sessions of the user
+    /// if it names none), `logout-user` (the session it names, if any, and all sessions of the
+    /// user), `require-authentication` (the login is taken out of the session, which stays). In
+    /// any application: `log` (logged with its subject), `ignore`, or the name of an action of
+    /// the application ([`SsfReceiverBuilder::event_action`](crate::receiver::SsfReceiverBuilder::event_action)).
+    ///
+    /// Entries add to the defaults, `CaepSessionRevoked = "terminate-session"` and
+    /// `CaepCredentialChange = "logout-user"`; `ignore` takes a default away. An alias is found
+    /// whatever its case is, as an environment variable does not keep it, and such an entry goes
+    /// before one that writes the alias as it is. A key that is no event type stops the start,
+    /// and so does the name of an action nobody has. An action says what the mapping does and
+    /// nothing of the other handlers: tokens are revoked on `CaepSessionRevoked` whatever the
+    /// event is mapped to. The entries are kept in the order of the configuration.
+    #[serde(deserialize_with = "entries_in_order")]
+    pub event_actions: Vec<(String, String)>,
     /// The members of a complex subject the application interprets. A SET with a member a
     /// transmitter declared critical (`critical_subject_members`) that is not listed here is
     /// rejected. Empty, the default, means the members [`SsfSubject`] gives access to (`user`,
@@ -103,6 +130,8 @@ impl Default for SsfReceiverConfig {
             enabled: true,
             transmitter: SsfTransmitterConfig::default(),
             event_aliases: BTreeMap::new(),
+            event_families: BTreeMap::new(),
+            event_actions: Vec::new(),
             understood_subject_members: Vec::new(),
             transmitters: BTreeMap::new(),
             http: SsfHttpConfig::default(),
@@ -188,8 +217,92 @@ impl SsfReceiverConfig {
             .collect()
     }
 
+    /// The actions every event type has without a configuration: `CaepSessionRevoked` ends the
+    /// session, `CaepCredentialChange` logs the user out.
+    pub const DEFAULT_EVENT_ACTIONS: [(&'static str, SsfSessionAction); 2] = [
+        ("CaepSessionRevoked", SsfSessionAction::TerminateSession),
+        ("CaepCredentialChange", SsfSessionAction::LogoutUser),
+    ];
+
+    /// What every event type does, by its URI: the defaults and the entries of `event-actions`
+    /// with the names of their actions in lower case, see
+    /// [`SsfEventActionHandler::resolve_action_names`], and in place of the events of
+    /// `logout-user` and `terminate-session` those of `session-termination.user-event-types` and
+    /// `session-event-types` where these deprecated lists are set. An event type of
+    /// `session-event-types` that logs the user out, by `user-event-types` or by its default,
+    /// keeps doing that, as an event of both lists ended all sessions of the user until 0.9.0;
+    /// only `event-actions` makes it end one session. No entry for `ignore`.
+    ///
+    /// # Errors
+    ///
+    /// Names the entry if a key of `event-actions` is no event type, neither a URI nor an alias.
+    pub fn resolved_event_actions(&self) -> Result<Vec<(String, String)>, String> {
+        let defaults = Self::DEFAULT_EVENT_ACTIONS.map(|(event_type, action)| (event_type, action.action_name()));
+        let configured = self
+            .event_actions
+            .iter()
+            .map(|(event_type, action)| (event_type.as_str(), action.as_str()));
+        let mut resolved = SsfEventActionHandler::resolve_action_names(defaults.into_iter().chain(configured))
+            .map_err(|e| format!("{CONFIGURATION_SECTION}.event-actions.{}: {e}", e.event_type()))?;
+        let logout_user = SsfSessionAction::LogoutUser.action_name();
+        let terminate_session = SsfSessionAction::TerminateSession.action_name();
+        let put = |resolved: &mut Vec<(String, String)>, event_type: &str, action: &str, keep: Option<&str>| {
+            let uri = event_types::resolve(event_type);
+            match resolved.iter_mut().find(|(known, _)| *known == uri) {
+                Some(entry) if keep == Some(entry.1.as_str()) => {}
+                Some(entry) => entry.1 = action.to_owned(),
+                None => resolved.push((uri, action.to_owned())),
+            }
+        };
+        let sessions = &self.session_termination;
+        if !sessions.user_event_types.is_empty() {
+            resolved.retain(|(_, action)| action != logout_user);
+            for event_type in &sessions.user_event_types {
+                put(&mut resolved, event_type, logout_user, None);
+            }
+        }
+        if !sessions.session_event_types.is_empty() {
+            resolved.retain(|(_, action)| action != terminate_session);
+            for event_type in &sessions.session_event_types {
+                put(&mut resolved, event_type, terminate_session, Some(logout_user));
+            }
+        }
+        resolved.retain(|(_, action)| action != SsfSessionAction::IGNORE);
+        Ok(resolved)
+    }
+
+    /// The entries of [`resolved_event_actions`](Self::resolved_event_actions) that are not what
+    /// the defaults say: what the configuration names for itself. An entry that says what a
+    /// default says is not told from the default.
+    ///
+    /// # Errors
+    ///
+    /// As [`resolved_event_actions`](Self::resolved_event_actions).
+    pub fn configured_event_actions(&self) -> Result<Vec<(String, String)>, String> {
+        let mut configured = self.resolved_event_actions()?;
+        configured.retain(|(uri, action)| {
+            !Self::DEFAULT_EVENT_ACTIONS.iter().any(|(event_type, default)| {
+                event_types::resolve(event_type) == *uri && default.action_name() == action
+            })
+        });
+        Ok(configured)
+    }
+
+    /// Registers the configured event families, so that a setting can name them. Returns the
+    /// families that could not be registered, with the reason.
+    pub fn register_event_families(&self) -> Vec<String> {
+        self.event_families
+            .iter()
+            .filter_map(|(name, namespace)| {
+                SsfEventFamily::register(name, namespace)
+                    .err()
+                    .map(|e| format!("{CONFIGURATION_SECTION}.event-families.{name}: {e}"))
+            })
+            .collect()
+    }
+
     /// Checks the configuration the way the receiver does when it is built, and registers the
-    /// event aliases.
+    /// event families and aliases.
     ///
     /// # Errors
     ///
@@ -198,7 +311,12 @@ impl SsfReceiverConfig {
         if !self.enabled {
             return Ok(());
         }
-        let mut failures = self.register_event_aliases();
+        // before anything that names an event type or a family is read
+        let mut failures = self.register_event_families();
+        failures.extend(self.register_event_aliases());
+        if let Err(failure) = self.resolved_event_actions() {
+            failures.push(failure);
+        }
         match self.configured_transmitters() {
             Err(error) => failures.extend(error.failures.clone()),
             Ok(transmitters) => {
@@ -428,6 +546,9 @@ impl SsfTransmitterConfig {
                 ));
             }
         }
+        if let Err(e) = self.set_validation.max_age_policy() {
+            failures.push(format!("{prefix}set-validation.event-max-age: {e}"));
+        }
         if self.expected_audience.as_deref().is_none_or(|a| a.trim().is_empty())
             && !self.registers_stream()
             && !self.set_validation.allow_any_audience
@@ -630,6 +751,14 @@ pub struct SsfPrivateKeyJwtConfig {
     /// The `aud` of the assertion, for an authorization server that expects its issuer identifier
     /// there. The token endpoint when not set.
     pub audience: Option<String>,
+    /// The certificate of the private key in PEM format, as the path of a file or as the PEM
+    /// itself (a value that starts with `-----BEGIN`), for an authorization server that finds the
+    /// key of the client by its certificate, Microsoft Entra ID for instance: the assertion
+    /// names it in its `x5t#S256` header, the SHA-256 thumbprint of its DER encoding (RFC 7515,
+    /// section 4.1.8), next to the `kid` if one is set. With `algorithm = "PS256"` that is what
+    /// Entra documents for its certificate credentials. A certificate that is not the one of the
+    /// private key stops the start.
+    pub certificate: Option<String>,
 }
 
 impl fmt::Debug for SsfPrivateKeyJwtConfig {
@@ -640,6 +769,7 @@ impl fmt::Debug for SsfPrivateKeyJwtConfig {
             .field("key_id", &self.key_id)
             .field("algorithm", &self.algorithm)
             .field("audience", &self.audience)
+            .field("certificate", &self.certificate.is_some())
             .finish()
     }
 }
@@ -797,6 +927,54 @@ pub struct SsfSetValidationConfig {
     /// without a known audience fails to start, because it would accept SETs the transmitter
     /// issued for other receivers. Only for a transmitter that sends no `aud`.
     pub allow_any_audience: bool,
+    /// How long ago a SET may have been issued (`iat`); an older one is refused with
+    /// `invalid_request`. Not set: any age. A transmitter delivers a SET again that could not be
+    /// delivered, with the `iat` it had, so the value has to be longer than the transmitter keeps
+    /// trying. No clock skew is added.
+    #[serde(with = "humantime_serde::option")]
+    pub max_age: Option<Duration>,
+    /// The same for the SETs with an event of one type, by its alias or URI, of one family
+    /// (`caep`, `risc`, `scim`, `ssf`, or one of `event-families`), or of an application, by what
+    /// the URIs of its event types start with, ending in `/` or `:`, in place of `max-age`: the
+    /// event type comes before such a start, the longest first, that before its family, and that
+    /// before `max-age`. A SET with several events is held to the shortest. A name that is none
+    /// of these stops the start. An alias is found whatever its case is, as an environment
+    /// variable does not keep it.
+    #[serde(deserialize_with = "durations_by_name")]
+    pub event_max_age: BTreeMap<String, Duration>,
+}
+
+/// The entries of a table in the order of the configuration.
+fn entries_in_order<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, String)>, D::Error> {
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a table of names")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = map.next_entry::<String, String>()? {
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Entries)
+}
+
+fn durations_by_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Duration>, D::Error> {
+    #[derive(Deserialize)]
+    struct Humantime(#[serde(with = "humantime_serde")] Duration);
+    let durations = BTreeMap::<String, Humantime>::deserialize(deserializer)?;
+    Ok(durations
+        .into_iter()
+        .map(|(name, duration)| (name, duration.0))
+        .collect())
 }
 
 impl Default for SsfSetValidationConfig {
@@ -808,6 +986,8 @@ impl Default for SsfSetValidationConfig {
             subject_compatibility: SsfSubjectCompatibility::Strict,
             clock_skew: Duration::from_secs(60),
             allow_any_audience: false,
+            max_age: None,
+            event_max_age: BTreeMap::new(),
         }
     }
 }
@@ -827,6 +1007,25 @@ impl SsfSetValidationConfig {
         } else {
             self.accepted_algorithms.iter().map(|a| a.trim().to_owned()).collect()
         }
+    }
+
+    /// The policy for the age of a SET that `max-age` and `event-max-age` say, `None` if they
+    /// say nothing. Two policies of the same settings are [the same](crate::set::SsfSetPolicy::same_as).
+    ///
+    /// # Errors
+    ///
+    /// If a limit is zero, or a name of `event-max-age` is no event type, family or namespace:
+    /// it would be a limit for nothing.
+    pub fn max_age_policy(&self) -> Result<Option<SsfSetMaxAgePolicy>, SsfSetPolicyError> {
+        let mut builder = SsfSetMaxAgePolicy::builder();
+        if let Some(max_age) = self.max_age {
+            builder = builder.max_age(max_age);
+        }
+        for (name, max_age) in &self.event_max_age {
+            builder = builder.max_age_of(name, *max_age);
+        }
+        let policy = builder.build()?;
+        Ok((!policy.is_empty()).then_some(policy))
     }
 
     /// The subject compatibility mode.
@@ -1019,11 +1218,14 @@ pub struct SsfSessionTerminationConfig {
     /// Whether local sessions are terminated when a matching event is received and a session
     /// terminator is given.
     pub enabled: bool,
-    /// Event types (alias or URI) that terminate the sessions identified by the event's subject
-    /// (session id and / or user). Empty, the default, means `CaepSessionRevoked`.
+    /// Deprecated, removed in 0.11.0: use `event-actions`. Event types (alias or URI) that
+    /// terminate the sessions identified by the event's subject (session id and / or user); if
+    /// set, it replaces the events mapped to `terminate-session`. An event that logs the user
+    /// out, by `user-event-types` or by its default (`CaepCredentialChange`), keeps doing that.
     pub session_event_types: Vec<String>,
-    /// Event types (alias or URI) that terminate all sessions of the user identified by the
-    /// event's subject. Empty, the default, means `CaepCredentialChange`.
+    /// Deprecated, removed in 0.11.0: use `event-actions`. Event types (alias or URI) that
+    /// terminate all sessions of the user identified by the event's subject; if set, it replaces
+    /// the events mapped to `logout-user`.
     pub user_event_types: Vec<String>,
     /// Attributes of the `scim` subject of a SCIM Event (RFC 9967) and the claim of the logged-in
     /// user each is compared with, e.g. `externalId = "sub"`. Empty, the default, means

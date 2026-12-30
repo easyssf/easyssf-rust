@@ -1712,3 +1712,252 @@ async fn report_the_poller_keeps_itself_is_not_sent_to_another_endpoint() {
     assert_eq!(first.reported_errors()[1].0, pending);
     assert_eq!(poller.pending_ack_count().await, 0);
 }
+
+// ---- what a store cannot keep: U+0000, text that is not Unicode
+
+/// An acknowledgement store like the database store on PostgreSQL, which keeps U+0000 in no text
+/// column.
+#[derive(Default)]
+struct NoNul {
+    inner: InMemorySsfPollAckStore,
+    refused: AtomicUsize,
+}
+
+#[async_trait]
+impl SsfPollAckStore for NoNul {
+    async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        let description = ack.error_description.as_deref().unwrap_or_default();
+        if ack.jti.contains('\0') || description.contains('\0') {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err("invalid byte sequence for encoding \"UTF8\": 0x00".into());
+        }
+        self.inner.record(issuer, ack).await
+    }
+
+    async fn pending(
+        &self,
+        issuer: &str,
+        limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.inner.pending(issuer, limit).await
+    }
+
+    async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.inner.remove(issuer, jtis).await
+    }
+
+    async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.inner.size(issuer).await
+    }
+}
+
+#[tokio::test]
+async fn set_with_a_jti_that_holds_nul_is_reported_and_not_delivered_again() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let store = Arc::new(NoNul::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter).handler(recorder.handler()),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!("order-\u{0}-1"));
+    transmitter.queue_set(&transmitter.sign_set(&claims));
+    // listed under another key than its jti, which holds U+0000: the description quotes it
+    claims.insert("jti".to_owned(), json!("quoted-\u{0}"));
+    transmitter.queue_set_with_jti("listed-elsewhere", &transmitter.sign_set(&claims));
+    let fine = queue(&transmitter);
+
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(recorder.jtis(), std::slice::from_ref(&fine));
+    let reported = transmitter.reported_errors();
+    assert_eq!(
+        reported.iter().map(|(jti, _)| jti.as_str()).collect::<Vec<_>>(),
+        ["order-\u{0}-1", "listed-elsewhere"]
+    );
+    assert_eq!(reported[0].1["err"], "invalid_request");
+    let description = reported[1].1["description"].as_str().unwrap();
+    assert!(description.contains("quoted-\u{FFFD}"), "{description}");
+    // the store was never given what it cannot keep
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+    assert!(poller.last_poll_error().is_none());
+    assert_eq!(transmitter.queued_set_count(), 0);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+}
+
+/// RFC 8259, section 8.2: a JSON string may hold an escaped surrogate without its pair. A SET
+/// listed under such a `jti` must not make the SETs next to it unreadable, and is reported under
+/// the key it came with.
+#[tokio::test]
+async fn set_listed_under_a_jti_that_is_not_unicode_is_reported_as_it_came_and_the_others_are_handled() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let fine = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let fine_jti = TestTransmitter::claims_of(&fine)["jti"].as_str().unwrap().to_owned();
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!("bad-PLACEHOLDER"));
+    let not_unicode = transmitter.sign_set_json(
+        &serde_json::Value::Object(claims)
+            .to_string()
+            .replace("PLACEHOLDER", "\\uD800"),
+    );
+    let response = format!(r#"{{"sets":{{"bad-\uD800":"{not_unicode}","{fine_jti}":"{fine}"}}}}"#);
+    let http = Scripted::default()
+        .respond(200, &response)
+        .respond(200, r#"{"sets":{}}"#);
+    let store = Arc::new(NoNul::default());
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        http.clone(),
+        FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter).handler(recorder.handler())),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    assert_eq!(poller.poll_now().await.unwrap(), 2);
+    // the SET next to it was handled
+    assert_eq!(recorder.jtis(), std::slice::from_ref(&fine_jti));
+    assert!(poller.last_poll_error().is_none());
+    let requests = http.requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].body.clone().unwrap();
+    // reported under the key as it came, which no JSON writer produces
+    assert!(
+        body.contains(r#""setErrs":{"bad-\uD800":{"err":"invalid_request""#),
+        "{body}"
+    );
+    assert!(body.contains(&format!(r#""ack":["{fine_jti}"]"#)), "{body}");
+    // and nothing else of the request is text that is not Unicode
+    let rest = body.replacen(r#""bad-\uD800":"#, r#""bad":"#, 1);
+    assert!(serde_json::from_str::<serde_json::Value>(&rest).is_ok(), "{rest}");
+    // never given to the store, and settled
+    assert_eq!(store.inner.size(&transmitter.poll_uri()).await.unwrap(), 0);
+    assert_eq!(poller.pending_ack_count().await, 0);
+}
+
+/// A key that only looks like what the poller puts in place of a surrogate, in a response that
+/// is Unicode, is a key like any other.
+#[tokio::test]
+async fn key_of_a_response_that_is_unicode_is_reported_as_it_is() {
+    let transmitter = TestTransmitter::new();
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let key = "k-\u{FDD0}D800\u{FDD1}";
+    transmitter.queue_set_with_jti(key, &set);
+    let poller = poller(&transmitter, &Recorder::default());
+    assert_eq!(poller.poll_now().await.unwrap(), 1);
+    assert_eq!(transmitter.reported_errors()[0].0, key);
+}
+
+/// The bound of the reports the poller keeps itself holds for all keys together: what waits for
+/// another endpoint makes room for the one that is polled now.
+#[tokio::test]
+async fn report_for_the_endpoint_polled_now_takes_the_place_of_one_that_waits_for_another() {
+    let first = TestTransmitter::new();
+    let second = TestTransmitter::with_metadata(easyssf_test::MetadataLocation::Ssf, Some("second.example"));
+    let endpoint = Arc::new(Mutex::new(Url::parse(&first.poll_uri()).unwrap()));
+    let supplied = endpoint.clone();
+    let poller = SsfPoller::new(
+        ByHost(first.clone(), second.clone()),
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(supplied.lock().unwrap().clone())),
+        Arc::new(processor(&first)),
+        SsfPollerOptions {
+            ack_store: Arc::new(ColumnOf255::default()),
+            max_events: 200,
+            max_ack_batch: 1,
+            ..options()
+        },
+    );
+    for i in 0..100 {
+        queue_with_jti_of(&first, &format!("long-{i:03}-"), 300);
+    }
+    // one batch goes with the request that acknowledges right away, 99 reports wait
+    assert_eq!(poller.poll_now().await.unwrap(), 100);
+    assert_eq!(poller.pending_ack_count().await, 99);
+
+    *endpoint.lock().unwrap() = Url::parse(&second.poll_uri()).unwrap();
+    let mut claims = second.set_claims("CaepSessionRevoked", Some(iss_sub(second.issuer(), "alice")));
+    for i in 0..3 {
+        claims.insert("jti".to_owned(), json!(format!("second-{i}-{}", "j".repeat(300))));
+        second.queue_set(&second.sign_set(&claims));
+    }
+    // the SETs of the second endpoint are of another issuer than the processor verifies: they
+    // are rejected, and reported to the endpoint they came from
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(second.reported_errors().len(), 1);
+    assert_eq!(poller.pending_ack_count().await, 2);
+    // two of what waited for the first endpoint made room
+    *endpoint.lock().unwrap() = Url::parse(&first.poll_uri()).unwrap();
+    assert_eq!(poller.pending_ack_count().await, 97);
+}
+
+/// RFC 9110, section 10.2.3: also a poller that stops keeps to what the transmitter asked for.
+#[tokio::test]
+async fn stop_does_not_flush_while_the_transmitter_asked_to_wait() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let http = Scripted::default();
+    let poller = SsfPoller::new(
+        http.clone().respond(200, r#"{"sets":{}}"#),
+        FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(transmitter.issuer().to_owned()),
+            ..options()
+        },
+    );
+    owe(&store, transmitter.issuer(), 2).await;
+    // without a pause the flush sends them
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || !http.requests().is_empty()).await;
+    poller.stop().await;
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 0);
+
+    let limited = TestTransmitter::new();
+    let endpoint = Url::parse(&limited.poll_uri()).unwrap();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let asked = Scripted::default().respond(429, "");
+    let poller = SsfPoller::new(
+        RetryAfter(asked.clone()),
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&limited)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(limited.issuer().to_owned()),
+            ..options()
+        },
+    );
+    owe(&store, limited.issuer(), 2).await;
+    poller.start();
+    eventually(Duration::from_secs(2), "the transmitter asked to wait", || {
+        poller.paused_until().is_some()
+    })
+    .await;
+    assert_eq!(asked.requests().len(), 1);
+    poller.stop().await;
+    // no request while it waits; they stay pending, as after any flush that does not get through
+    assert_eq!(asked.requests().len(), 1);
+    assert_eq!(store.size(limited.issuer()).await.unwrap(), 2);
+    assert!(poller.paused_until().is_some());
+}
+
+/// Answers every request as scripted, with `Retry-After: 60`.
+struct RetryAfter(Scripted);
+
+#[async_trait]
+impl SsfHttpClient for RetryAfter {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        Ok(self.0.execute(request).await?.with_header("Retry-After", "60"))
+    }
+}
