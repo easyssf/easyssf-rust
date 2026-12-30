@@ -10,9 +10,16 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# an HTTP client on reqwest, `http::ReqwestSsfHttpClient`
+reqwest = ["dep:reqwest", "dep:encoding_rs"]
+
 [dependencies]
 serde_json.workspace = true
 url.workspace = true
+async-trait.workspace = true
+reqwest = { workspace = true, optional = true, features = ["rustls", "charset", "http2"] }
+encoding_rs = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -42,8 +42,7 @@ pub mod transmitter;
 
 pub use receiver::SsfReceiver;
 
-/// The error a handler or a store returns.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub use easyssf_core::BoxError;
 
 /// A clock: the time now. Tests replace it.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;

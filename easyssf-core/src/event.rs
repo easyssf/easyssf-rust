@@ -106,6 +106,11 @@ impl SsfEventToken {
     /// receiver's stores uses it to make them idempotent, because a SET may be handled more than
     /// once: after a handler failed, or on another instance after the one that handled it died
     /// before recording the success.
+    ///
+    /// The two are joined with `::`, so the key cannot tell the issuer `https://a` with the `jti`
+    /// `b::c` from the issuer `https://a::b` with the `jti` `c`. A handler that takes SETs of
+    /// several transmitters whose issuers it does not choose keys by [`issuer`](Self::issuer) and
+    /// [`jti`](Self::jti).
     pub fn idempotency_key(&self) -> String {
         format!("{}::{}", self.0.iss, self.0.jti)
     }

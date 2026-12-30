@@ -277,6 +277,16 @@ impl SsfScimEvent {
     }
 }
 
+impl crate::events::SsfEvent for SsfScimEvent {
+    fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    fn payload(&self) -> &Map<String, Value> {
+        &self.payload
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
