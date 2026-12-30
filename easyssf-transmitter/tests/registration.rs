@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::*;
 use easyssf_core::event::subjects;
-use easyssf_core::stream::{SsfStreamDelivery, SsfStreamRequest};
+use easyssf_core::stream::{SsfStreamDelivery, SsfStreamRequest, SsfStreamState};
 use easyssf_core::{SsfDeliveryMethod, SsfGenericEvent, SsfSubject, event_types};
 use easyssf_test::{TestCurve, TestSigningKey, TestTransmitter};
 use easyssf_transmitter::{
@@ -103,6 +103,9 @@ fn registration_is_read_back_from_the_json_made_of_it() {
         .push_endpoint_patterns(&["https://rx.example/ssf/*"])
         .unwrap()
         .min_verification_interval(Duration::from_secs(90))
+        .default_stream_status(SsfStreamState::Paused)
+        .verify_stream_after_creation(true)
+        .verification_regardless_of_status(false)
         .attributes(object(json!({ "tier": "gold" })));
     assert_eq!(
         SsfReceiverRegistration::from_claims(&registration.claims()),
@@ -118,6 +121,8 @@ fn registration_is_read_back_from_the_json_made_of_it() {
         ("push_endpoint_patterns", json!(["*"])),
         ("events", json!("CaepSessionRevoked")),
         ("min_verification_interval", json!("soon")),
+        ("default_stream_status", json!("asleep")),
+        ("verify_stream_after_creation", json!("yes")),
     ] {
         let mut claims = registration.claims();
         claims.insert(member.to_owned(), value);
@@ -278,6 +283,93 @@ async fn stream_has_the_audience_the_events_and_the_interval_of_its_registration
     assert_eq!(other.audience(), ["another"]);
     assert_eq!(other.events_delivered().len(), 2);
     assert_eq!(other.min_verification_interval(), None);
+}
+
+#[tokio::test]
+async fn stream_starts_as_its_registration_says_and_is_verified_where_it_says() {
+    let registration = SsfReceiverRegistration::builder(RECEIVER)
+        .default_stream_status(SsfStreamState::Paused)
+        .verify_stream_after_creation(true)
+        .verification_regardless_of_status(true);
+    let transmitter = transmitter_knowing(registration);
+    let created = transmitter.create_stream(RECEIVER, &poll()).await.unwrap();
+    let stream_id = created.stream_id().unwrap();
+    // paused, until somebody enables it
+    let stream = transmitter.event_stream(stream_id).await.unwrap().unwrap();
+    assert_eq!(stream.state(), SsfStreamState::Paused);
+    // and verified without being asked, though it is paused: without a state
+    let outbox = transmitter.outbox_entries(stream_id).await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].event_type, event_types::SSF_STREAM_VERIFICATION);
+    assert_eq!(outbox[0].status, easyssf_transmitter::SsfOutboxStatus::Pending);
+    let answer = transmitter
+        .poll(RECEIVER, stream_id, &serde_json::Map::new())
+        .await
+        .unwrap();
+    assert_eq!(answer["sets"].as_object().unwrap().len(), 1);
+
+    // a receiver that is not registered gets what the settings say: enabled, and no event
+    let other = transmitter.create_stream("another", &poll()).await.unwrap();
+    let other_id = other.stream_id().unwrap();
+    let stream = transmitter.event_stream(other_id).await.unwrap().unwrap();
+    assert_eq!(stream.state(), SsfStreamState::Enabled);
+    assert!(transmitter.outbox_entries(other_id).await.unwrap().is_empty());
+    // and no verification once it is disabled, as the settings of the tests hold it back
+    transmitter
+        .set_stream_status(other_id, SsfStreamState::Disabled, None)
+        .await
+        .unwrap();
+    transmitter
+        .request_verification("another", Some(other_id), Some("s"))
+        .await
+        .unwrap();
+    let types: Vec<String> = transmitter
+        .outbox_entries(other_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.event_type)
+        .collect();
+    assert_eq!(types, [event_types::SSF_STREAM_UPDATED]);
+    // where the registered one gets it whatever its status is
+    transmitter
+        .set_stream_status(stream_id, SsfStreamState::Disabled, None)
+        .await
+        .unwrap();
+    transmitter
+        .request_verification(RECEIVER, Some(stream_id), Some("s"))
+        .await
+        .unwrap();
+    let pending = transmitter
+        .outbox_entries(stream_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.event_type == event_types::SSF_STREAM_VERIFICATION)
+        .count();
+    assert_eq!(pending, 2);
+}
+
+/// A new stream that is pushed to gets its verification a moment later, when its receiver has
+/// the answer that tells it the stream.
+#[tokio::test]
+async fn new_stream_is_verified_a_moment_after_it_was_created() {
+    let clock = TestClock::new();
+    let receiver = PushReceiver::accepting();
+    let settings = easyssf_transmitter::SsfTransmitterSettings {
+        verify_stream_after_creation: true,
+        clock: clock.clock(),
+        ..settings()
+    };
+    let transmitter = transmitter_with(settings, &receiver);
+    transmitter
+        .create_stream(RECEIVER, &push_to("https://rx.example/ssf/push"))
+        .await
+        .unwrap();
+    assert_eq!(transmitter.drain_now().await.delivered, 0);
+    clock.advance(Duration::from_millis(1600));
+    assert_eq!(transmitter.drain_now().await.delivered, 1);
+    assert_eq!(receiver.pushed(), 1);
 }
 
 const AUTHORIZATION_SERVER: &str = "https://login.example/realms/demo";

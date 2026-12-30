@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{SsfTransmitterError, SsfTransmitterErrorReason};
+use crate::lock::{
+    SsfLocalTransmitterLock, SsfPlainSecretStore, SsfSecretContext, SsfSecretStore, SsfTransmitterLock, streams_lock_of,
+};
 use crate::outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
 use crate::registration::{
     InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore,
@@ -151,9 +154,25 @@ pub struct SsfTransmitterBuilder {
     streams: Arc<dyn SsfStreamStore>,
     subjects: Arc<dyn SsfStreamSubjectStore>,
     outbox: Arc<dyn SsfOutboxStore>,
+    lock: Arc<dyn SsfTransmitterLock>,
+    secrets: Arc<dyn SsfSecretStore>,
 }
 
 impl SsfTransmitterBuilder {
+    /// The lock the streams are changed under, which the instances of an application share
+    /// where they share the stores; one of this process by default.
+    pub fn lock(mut self, lock: impl SsfTransmitterLock) -> Self {
+        self.lock = Arc::new(lock);
+        self
+    }
+
+    /// Where the `Authorization` header a receiver wants on its pushes is kept, see
+    /// [`SsfSecretStore`]. With the stream, in clear text, by default.
+    pub fn secret_store(mut self, secrets: impl SsfSecretStore) -> Self {
+        self.secrets = Arc::new(secrets);
+        self
+    }
+
     /// Where the streams are kept, in memory by default.
     pub fn stream_store(mut self, store: impl SsfStreamStore) -> Self {
         self.streams = Arc::new(store);
@@ -227,7 +246,9 @@ impl SsfTransmitterBuilder {
                 streams: self.streams,
                 subjects: self.subjects,
                 outbox: self.outbox,
-                stream_changes: tokio::sync::Mutex::new(()),
+                lock: self.lock,
+                secrets: self.secrets,
+                stream_changes: Arc::new(tokio::sync::Mutex::new(())),
                 draining: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
                 task: Mutex::new(None),
@@ -248,7 +269,9 @@ struct Inner {
     outbox: Arc<dyn SsfOutboxStore>,
     /// Held while a stream is created, changed or deleted, or its status changed, one at a time:
     /// a change that is told to the delivery after a later one was made would undo it.
-    stream_changes: tokio::sync::Mutex<()>,
+    lock: Arc<dyn SsfTransmitterLock>,
+    secrets: Arc<dyn SsfSecretStore>,
+    stream_changes: Arc<tokio::sync::Mutex<()>>,
     /// One look through the outbox at a time.
     draining: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -282,6 +305,8 @@ impl SsfTransmitter {
             streams: Arc::new(InMemorySsfStreamStore::new()),
             subjects: Arc::new(InMemorySsfStreamSubjectStore::new()),
             outbox: Arc::new(InMemorySsfOutboxStore::new()),
+            lock: Arc::new(SsfLocalTransmitterLock::new()),
+            secrets: Arc::new(SsfPlainSecretStore),
         }
     }
 
@@ -333,6 +358,88 @@ impl SsfTransmitter {
     }
 
     // ---- streams
+
+    /// How long a change waits for another before it is refused, to be tried again.
+    const LOCK_WAIT: Duration = Duration::from_secs(10);
+    /// After how long an instance that died while it changed streams lets the others go on.
+    const LOCK_LEASE: Duration = Duration::from_secs(30);
+
+    /// Takes the lock under which the streams of this transmitter are changed: the one of this
+    /// process, then the one the instances of the application share. It is given back when what
+    /// is returned is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`SsfTransmitterErrorReason::Conflict`] for a change that waits too long for another.
+    async fn lock_streams(&self) -> Result<StreamsLock, SsfTransmitterError> {
+        let being_changed = || {
+            SsfTransmitterError::new(
+                SsfTransmitterErrorReason::Conflict,
+                "The streams of the transmitter are being changed, try again",
+            )
+        };
+        let deadline = tokio::time::Instant::now() + Self::LOCK_WAIT;
+        let local = tokio::time::timeout_at(deadline, self.inner.stream_changes.clone().lock_owned())
+            .await
+            .map_err(|_| being_changed())?;
+        let name = streams_lock_of(self.issuer());
+        let holder = uuid::Uuid::new_v4().to_string();
+        while !self.inner.lock.try_acquire(&name, &holder, Self::LOCK_LEASE).await? {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(being_changed());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(StreamsLock {
+            held: Some((self.inner.lock.clone(), name, holder, local)),
+        })
+    }
+
+    fn secret_of<'a>(&'a self, receiver: &'a str, stream_id: &'a str) -> SsfSecretContext<'a> {
+        SsfSecretContext {
+            issuer: self.issuer(),
+            receiver,
+            stream_id,
+        }
+    }
+
+    /// Has a secret removed that no stream needs any more. That it could not be removed changes
+    /// nothing for the stream.
+    async fn forget(&self, receiver: &str, stream_id: &str, reference: Option<&str>) {
+        let Some(reference) = reference else {
+            return;
+        };
+        let context = self.secret_of(receiver, stream_id);
+        if let Err(error) = self.inner.secrets.delete(context, reference).await {
+            tracing::warn!(stream = stream_id, receiver, %error, "Could not remove the secret of a stream");
+        }
+    }
+
+    /// The request with what stands for the `Authorization` header of its pushes in the place
+    /// of the header, and that reference, if the request names a header.
+    async fn put_secret_away(
+        &self,
+        receiver: &str,
+        stream_id: &str,
+        request: SsfStreamRequest,
+    ) -> Result<(SsfStreamRequest, Option<String>), SsfTransmitterError> {
+        let delivery = request.requested_delivery().cloned();
+        let Some((delivery, header)) = delivery.and_then(|delivery| {
+            delivery
+                .authorization_header()
+                .map(str::to_owned)
+                .map(|h| (delivery, h))
+        }) else {
+            return Ok((request, None));
+        };
+        let reference = self
+            .inner
+            .secrets
+            .store(self.secret_of(receiver, stream_id), &header)
+            .await?;
+        let request = request.delivery(delivery.with_authorization_header(Some(&reference)));
+        Ok((request, Some(reference)))
+    }
 
     async fn find(&self, stream_id: &str) -> Result<Option<SsfEventStream>, SsfTransmitterError> {
         Ok(self.inner.streams.find(self.issuer(), stream_id).await?)
@@ -545,7 +652,7 @@ impl SsfTransmitter {
         }
         let registration = self.receiver_registration(receiver).await?;
         self.check_delivery(receiver, registration.as_ref(), request).await?;
-        let _changing = self.inner.stream_changes.lock().await;
+        let changing = self.lock_streams().await?;
         if self
             .event_streams()
             .await?
@@ -559,23 +666,63 @@ impl SsfTransmitter {
         }
         let stream_id = uuid::Uuid::new_v4().to_string();
         let now = self.now();
+        // the stream is kept with what stands for the header of its pushes
+        let (request, reference) = self.put_secret_away(receiver, &stream_id, request.clone()).await?;
         let stream = SsfEventStream {
             receiver: receiver.to_owned(),
-            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), request),
-            request: request.clone(),
-            status: SsfStreamStatus::of(&stream_id, SsfStreamState::Enabled, None),
+            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), &request),
+            request,
+            // enabled, unless the registration of the receiver says how its streams start
+            status: SsfStreamStatus::of(
+                &stream_id,
+                registration
+                    .as_ref()
+                    .and_then(SsfReceiverRegistration::registered_default_stream_status)
+                    .unwrap_or(SsfStreamState::Enabled),
+                None,
+            ),
             generation: 0,
             created_at: now,
             updated_at: now,
             verification_requested_at: None,
         };
-        self.save(&stream).await?;
+        if let Err(error) = self.save(&stream).await {
+            // no stream, no secret
+            self.forget(receiver, &stream_id, reference.as_deref()).await;
+            return Err(error);
+        }
         tracing::info!(
             stream = stream_id,
             receiver,
             delivery = stream.configuration().delivery_method().unwrap_or_default(),
             "Created stream"
         );
+        drop(changing);
+        let verifies = registration
+            .as_ref()
+            .and_then(SsfReceiverRegistration::registered_verify_stream_after_creation)
+            .unwrap_or(self.inner.settings.verify_stream_after_creation);
+        if verifies {
+            // without a state, as nobody asked for it (SSF 1.0, section 8.1.4.1), and pushed a
+            // moment later, when the receiver has the answer that tells it the stream. The
+            // stream is there whether this works or not: the receiver can ask for a
+            // verification itself
+            let verification = SsfStreamEvent::verification(None);
+            let delay = self.inner.settings.verify_stream_after_creation_delay;
+            let subject = subjects::opaque(&stream_id);
+            if let Err(error) = self
+                .dispatch_after(
+                    &stream,
+                    verification.event_type(),
+                    &subject,
+                    verification.payload(),
+                    delay,
+                )
+                .await
+            {
+                tracing::warn!(stream = stream_id, %error, "Could not verify the new stream");
+            }
+        }
         Ok(stream.configuration)
     }
 
@@ -608,7 +755,7 @@ impl SsfTransmitter {
         merge: bool,
     ) -> Result<SsfStreamConfiguration, SsfTransmitterError> {
         let registration = self.receiver_registration(receiver).await?;
-        let _changing = self.inner.stream_changes.lock().await;
+        let _changing = self.lock_streams().await?;
         let stream = self.owned(receiver, stream_id).await?;
         // a delivery the request names brings its header, or none; one that is kept is kept
         // with its header
@@ -618,13 +765,33 @@ impl SsfTransmitter {
             request.clone()
         };
         self.check_delivery(receiver, registration.as_ref(), &supplied).await?;
+        // a delivery the request names brings its header, or none; one that is kept is kept
+        // with what stands for its header
+        let delivery_named = !merge || request.requested_delivery().is_some();
+        let replaced = stream.push_authorization_header().map(str::to_owned);
+        let (supplied, reference) = if delivery_named {
+            self.put_secret_away(receiver, stream.stream_id(), supplied).await?
+        } else {
+            (supplied, None)
+        };
+        let stream_id = stream.stream_id().to_owned();
         let changed = SsfEventStream {
-            configuration: self.configuration(stream.stream_id(), receiver, registration.as_ref(), &supplied),
+            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), &supplied),
             request: supplied,
             updated_at: self.now(),
             ..stream
         };
-        self.save(&changed).await?;
+        if let Err(error) = self.save(&changed).await {
+            // the stream is as it was, with the secret it had
+            if reference != replaced {
+                self.forget(receiver, &stream_id, reference.as_deref()).await;
+            }
+            return Err(error);
+        }
+        // the header it had, unless it was written to the same place again
+        if delivery_named && replaced != reference {
+            self.forget(receiver, &stream_id, replaced.as_deref()).await;
+        }
         // while the streams are locked, see set_status
         self.stream_changed(&changed).await?;
         tracing::info!(
@@ -638,7 +805,7 @@ impl SsfTransmitter {
     /// Deletes a stream of a receiver (SSF 1.0, section 8.1.1.5), with what waits for it and the
     /// subjects that were added to or removed from it.
     pub async fn delete_stream(&self, receiver: &str, stream_id: Option<&str>) -> Result<(), SsfTransmitterError> {
-        let _changing = self.inner.stream_changes.lock().await;
+        let _changing = self.lock_streams().await?;
         let stream = self.owned(receiver, stream_id).await?;
         let issuer = self.issuer();
         self.inner.streams.delete(issuer, stream.stream_id()).await?;
@@ -647,6 +814,8 @@ impl SsfTransmitter {
             .discard_queued(issuer, stream.stream_id(), &[])
             .await?;
         self.inner.subjects.clear(issuer, stream.stream_id()).await?;
+        self.forget(receiver, stream.stream_id(), stream.push_authorization_header())
+            .await;
         tracing::info!(stream = stream.stream_id(), receiver, "Deleted stream");
         Ok(())
     }
@@ -709,7 +878,7 @@ impl SsfTransmitter {
             ));
         };
         let changed = {
-            let _changing = self.inner.stream_changes.lock().await;
+            let _changing = self.lock_streams().await?;
             let stream = self.find(stream_id).await?.ok_or_else(SsfTransmitterError::not_found)?;
             if by_transmitter && stream.state() == state {
                 return Ok(stream);
@@ -761,7 +930,7 @@ impl SsfTransmitter {
     async fn stream_changed(&self, stream: &SsfEventStream) -> Result<(), SsfTransmitterError> {
         let outbox = &self.inner.outbox;
         let issuer = self.issuer();
-        let independent = self.inner.settings.status_independent_event_types();
+        let independent = self.independent_for(stream).await?;
         let delivery = if stream.is_push() {
             SsfDeliveryMethod::Push
         } else {
@@ -829,8 +998,23 @@ impl SsfTransmitter {
 
     // ---- verification
 
-    fn sends_verification(&self, stream: &SsfEventStream) -> bool {
-        !stream.is_disabled() || self.inner.settings.verification_regardless_of_status
+    /// The event types a stream gets whatever its status is: the stream updated event, and a
+    /// verification event where the registration of its receiver or the settings say so.
+    async fn independent_for(&self, stream: &SsfEventStream) -> Result<Vec<&'static str>, SsfTransmitterError> {
+        let regardless = self
+            .receiver_registration(stream.receiver())
+            .await?
+            .and_then(|known| known.registered_verification_regardless_of_status())
+            .unwrap_or(self.inner.settings.verification_regardless_of_status);
+        Ok(SsfTransmitterSettings::status_independent_event_types_with(regardless))
+    }
+
+    async fn sends_verification(&self, stream: &SsfEventStream) -> Result<bool, SsfTransmitterError> {
+        Ok(!stream.is_disabled()
+            || self
+                .independent_for(stream)
+                .await?
+                .contains(&event_types::SSF_STREAM_VERIFICATION))
     }
 
     /// Sends a verification event to a stream as its receiver asks (SSF 1.0, section 8.1.4.2),
@@ -846,7 +1030,7 @@ impl SsfTransmitter {
         state: Option<&str>,
     ) -> Result<(), SsfTransmitterError> {
         let stream = self.owned(receiver, stream_id).await?;
-        if !self.sends_verification(&stream) {
+        if !self.sends_verification(&stream).await? {
             tracing::debug!(
                 stream = stream.stream_id(),
                 "Verification requested for a disabled stream, which gets none"
@@ -858,7 +1042,7 @@ impl SsfTransmitter {
         let stream = if interval.is_zero() {
             stream
         } else {
-            let _changing = self.inner.stream_changes.lock().await;
+            let _changing = self.lock_streams().await?;
             let mut stream = self.owned(receiver, Some(stream.stream_id())).await?;
             let now = self.now();
             if let Some(requested_at) = stream.verification_requested_at {
@@ -961,8 +1145,16 @@ impl SsfTransmitter {
             }
             let subject_id = publication.subject.raw();
             jtis.push(
-                self.enqueue(&stream, &event_type, subject_id, &publication.payload, &txn, jti)
-                    .await?,
+                self.enqueue(
+                    &stream,
+                    &event_type,
+                    subject_id,
+                    &publication.payload,
+                    &txn,
+                    jti,
+                    Duration::ZERO,
+                )
+                .await?,
             );
         }
         tracing::debug!(
@@ -1015,19 +1207,33 @@ impl SsfTransmitter {
         subject_id: &Map<String, Value>,
         payload: &Map<String, Value>,
     ) -> Result<Option<String>, SsfPublishError> {
+        self.dispatch_after(stream, event_type, subject_id, payload, Duration::ZERO)
+            .await
+    }
+
+    /// [`dispatch`](Self::dispatch), with a SET that is pushed after a while.
+    async fn dispatch_after(
+        &self,
+        stream: &SsfEventStream,
+        event_type: &str,
+        subject_id: &Map<String, Value>,
+        payload: &Map<String, Value>,
+        delay: Duration,
+    ) -> Result<Option<String>, SsfPublishError> {
         let event_type = event_types::resolve(event_type);
-        let independent = self.inner.settings.status_independent_event_types();
+        let independent = self.independent_for(stream).await?;
         if stream.is_disabled() && !independent.contains(&event_type.as_str()) {
             return Ok(None);
         }
         // SSF 1.0, section 4.1.9 asks for a txn; such an event is a transaction of its own
         let txn = uuid::Uuid::new_v4().to_string();
-        self.enqueue(stream, &event_type, subject_id, payload, &txn, None)
+        self.enqueue(stream, &event_type, subject_id, payload, &txn, None, delay)
             .await
             .map(Some)
     }
 
     /// Signs the SET of an event for a stream and hands it to the outbox.
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue(
         &self,
         stream: &SsfEventStream,
@@ -1036,6 +1242,7 @@ impl SsfTransmitter {
         payload: &Map<String, Value>,
         txn: &str,
         jti: Option<String>,
+        delay: Duration,
     ) -> Result<String, SsfPublishError> {
         let settings = &self.inner.settings;
         let jti = jti.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1072,7 +1279,7 @@ impl SsfTransmitter {
         }
         // queued by what the stream was when the event was published: held for a paused stream,
         // due for an enabled one, and for the events that go out whatever the status is
-        let due = stream.is_enabled() || settings.status_independent_event_types().contains(&event_type);
+        let due = stream.is_enabled() || self.independent_for(stream).await?.contains(&event_type);
         let delivery = if stream.is_push() {
             SsfDeliveryMethod::Push
         } else {
@@ -1092,7 +1299,7 @@ impl SsfTransmitter {
                 SsfOutboxStatus::Held
             },
             attempts: 0,
-            next_attempt_at: None,
+            next_attempt_at: (!delay.is_zero()).then(|| now + delay),
             last_error: None,
             dead_letter_cause: None,
             generation: stream.generation(),
@@ -1129,13 +1336,19 @@ impl SsfTransmitter {
             return Ok(());
         }
         let stream_id = queued_for.stream_id().to_owned();
-        match tokio::time::timeout(Self::STREAM_LOCK_WAIT, self.inner.stream_changes.lock()).await {
-            Ok(_changing) => self.reconcile(&stream_id).await,
+        match tokio::time::timeout(Self::STREAM_LOCK_WAIT, self.lock_streams()).await {
+            Ok(changing) => {
+                let _changing = changing?;
+                self.reconcile(&stream_id).await
+            }
             Err(_) => {
                 let transmitter = self.clone();
                 tokio::spawn(async move {
-                    let _changing = transmitter.inner.stream_changes.lock().await;
-                    if let Err(error) = transmitter.reconcile(&stream_id).await {
+                    let reconciled = match transmitter.lock_streams().await {
+                        Ok(_changing) => transmitter.reconcile(&stream_id).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = reconciled {
                         tracing::warn!(stream = stream_id, %error, "Could not put right what waits for a stream");
                     }
                 });
@@ -1162,7 +1375,7 @@ impl SsfTransmitter {
     ///
     /// If a store fails; the streams before it are put right.
     pub async fn reconcile_streams(&self) -> Result<(), SsfTransmitterError> {
-        let _changing = self.inner.stream_changes.lock().await;
+        let _changing = self.lock_streams().await?;
         for stream in self.event_streams().await? {
             self.stream_changed(&stream).await?;
         }
@@ -1260,7 +1473,8 @@ impl SsfTransmitter {
                 // pushed to by now: what waited went that way with the change
                 break;
             }
-            let earlier = self.hand_out(&current, &pending, &mut sets);
+            let independent = self.independent_for(&current).await?;
+            let earlier = Self::hand_out(&current, &independent, &pending, &mut sets);
             if earlier.is_empty() {
                 break;
             }
@@ -1278,15 +1492,14 @@ impl SsfTransmitter {
     /// Puts the SETs of a read that the stream hands out into the answer, and returns the ones
     /// of an earlier generation, which are dropped.
     fn hand_out(
-        &self,
         stream: &SsfEventStream,
+        independent: &[&str],
         pending: &[SsfOutboxEntry],
         sets: &mut Map<String, Value>,
     ) -> Vec<String> {
         // a stream that is paused or disabled hands out the event that says so (SSF 1.0,
         // section 8.1.5), a verification event unless the transmitter holds it back, and
         // nothing else. The same events go out whatever the generation is
-        let independent = self.inner.settings.status_independent_event_types();
         let mut earlier = Vec::new();
         for entry in pending {
             let whatever = independent.contains(&entry.event_type.as_str());
@@ -1412,9 +1625,10 @@ impl SsfTransmitter {
         // the event that tells of a status goes to a paused and a disabled stream too, and so
         // does a verification event unless the transmitter holds it back
         let earlier = entry.generation < stream.generation();
-        let whatever = settings
-            .status_independent_event_types()
-            .contains(&entry.event_type.as_str());
+        let whatever = match self.independent_for(&stream).await {
+            Ok(independent) => independent.contains(&entry.event_type.as_str()),
+            Err(_) => return Push::Failed("the registration of the receiver could not be read".to_owned()),
+        };
         let about_status = !stream.is_enabled() && whatever;
         if stream.is_disabled() && !about_status {
             return orphaned("the stream is disabled");
@@ -1456,8 +1670,16 @@ impl SsfTransmitter {
             .with_body(protocol::SET_MEDIA_TYPE, entry.set.clone())
             .with_header("Accept", "application/json")
             .with_timeout(settings.outbox.push_timeout);
-        if let Some(header) = stream.push_authorization_header() {
-            request = request.with_header("Authorization", header);
+        if let Some(reference) = stream.push_authorization_header() {
+            // asked for right before the push, and for nothing else
+            let context = self.secret_of(stream.receiver(), stream.stream_id());
+            match self.inner.secrets.resolve(context, reference).await {
+                Ok(header) => request = request.with_header("Authorization", &header),
+                Err(error) => {
+                    tracing::warn!(stream = stream.stream_id(), %error, "Could not read the secret of a stream");
+                    return Push::Failed("the Authorization header of the push could not be read".to_owned());
+                }
+            }
         }
         let response = match tokio::time::timeout(settings.outbox.push_timeout, http.execute(request)).await {
             Ok(Ok(response)) => response,
@@ -1489,17 +1711,19 @@ impl SsfTransmitter {
             );
         }
         let reason = format!("HTTP {}", response.status);
-        // RFC 9110, section 10.2.3, as seconds: the receiver asks to wait, and no attempt is
-        // counted
+        // RFC 9110, section 10.2.3, a number of seconds or a date: the receiver asks to wait,
+        // and no attempt is counted
         let retry_after = response
             .header("Retry-After")
             .filter(|_| response.status == 429 || response.status == 503)
-            .and_then(|value| value.trim().parse::<u64>().ok());
+            .and_then(|value| match value.trim().parse::<u64>() {
+                Ok(seconds) => Some(Duration::from_secs(seconds)),
+                // a date that is over is no time to wait
+                Err(_) => easyssf_core::http::parse_http_date(value)
+                    .map(|until| until.duration_since(self.now()).unwrap_or_default()),
+            });
         match retry_after {
-            Some(seconds) => Push::Deferred(
-                Duration::from_secs(seconds).min(settings.outbox.max_retry_after),
-                reason,
-            ),
+            Some(wait) => Push::Deferred(wait.min(settings.outbox.max_retry_after), reason),
             None => Push::Failed(reason),
         }
     }
@@ -1566,6 +1790,38 @@ impl SsfTransmitter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some()
+    }
+}
+
+/// The shared lock, its name and its holder, and the lock of this process.
+type HeldStreamsLock = (
+    Arc<dyn SsfTransmitterLock>,
+    String,
+    String,
+    tokio::sync::OwnedMutexGuard<()>,
+);
+
+/// The lock the streams are changed under, held: given back when it is dropped, the one the
+/// instances share first, and then the one of this process, so that nobody in this process asks
+/// for the shared one while it is still being given back.
+struct StreamsLock {
+    held: Option<HeldStreamsLock>,
+}
+
+impl Drop for StreamsLock {
+    fn drop(&mut self) {
+        let Some((lock, name, holder, local)) = self.held.take() else {
+            return;
+        };
+        // giving back is asynchronous, dropping is not; without a runtime the lease ends it
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = lock.release(&name, &holder).await {
+                    tracing::warn!(%error, "Could not give back the lock of the streams; its lease ends it");
+                }
+                drop(local);
+            });
+        }
     }
 }
 

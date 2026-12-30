@@ -224,7 +224,12 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   `easyssf-transmitter-jdbc` of the Java library.
   Its metadata and its JWK Set can be read from a page of another origin (CORS), and its signer
   refuses a key that is for encryption or whose `key_ops` lack `sign`, and publishes a key that
-  signs as one that verifies.
+  signs as one that verifies. The key that signs can be changed while SETs are on their way
+  (`rotate`, `retire`, `with_published_keys`). Streams are changed under an `SsfTransmitterLock`,
+  which the instances of an application share on a database, the `Authorization` header of the
+  pushes can be kept in an `SsfSecretStore`, a registration says how the streams of its receiver
+  start and whether they are verified, and a `Retry-After` that is a date is read
+  (`easyssf_core::http::parse_http_date`).
 - **Examples of a transmitter**, in [`examples-transmitter/`](examples-transmitter), not
   published: an application that is a transmitter and nothing else, a transmitter for the
   workload identity events of the OpenID WISE profile (a draft), whose event types are a family

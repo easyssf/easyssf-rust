@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use easyssf_core::stream::SsfStreamState;
 use easyssf_core::{BoxError, SsfDeliveryMethod, event_types};
 use serde_json::{Map, Value};
 use url::Url;
@@ -16,9 +17,8 @@ use crate::patterns;
 /// is, the audience of its SETs, the event types it may get, how they may be delivered to it and
 /// where. A receiver without a registration gets what every receiver gets.
 ///
-/// Of what the Java library has here, the profile of the drafts, the inactivity timeout, the
-/// status a stream starts with, the verification after creation and per receiver whether a
-/// verification goes out whatever the status are not here: this transmitter has none of them.
+/// Of what the Java library has here, the profile of the drafts, the inactivity timeout and the
+/// propagation of a trace are not here: this transmitter has none of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsfReceiverRegistration {
     name: String,
@@ -30,6 +30,9 @@ pub struct SsfReceiverRegistration {
     access: SsfReceiverAccess,
     push_endpoint_patterns: Vec<String>,
     min_verification_interval: Option<Duration>,
+    default_stream_status: Option<SsfStreamState>,
+    verify_stream_after_creation: Option<bool>,
+    verification_regardless_of_status: Option<bool>,
     attributes: Map<String, Value>,
 }
 
@@ -52,6 +55,9 @@ impl SsfReceiverRegistration {
             access: SsfReceiverAccess::Manage,
             push_endpoint_patterns: Vec::new(),
             min_verification_interval: None,
+            default_stream_status: None,
+            verify_stream_after_creation: None,
+            verification_regardless_of_status: None,
             attributes: Map::new(),
         }
     }
@@ -123,6 +129,27 @@ impl SsfReceiverRegistration {
         self
     }
 
+    /// The status the streams of the receiver start with, in place of enabled: paused for a
+    /// receiver whose streams somebody enables once they are looked at, for instance.
+    pub fn default_stream_status(mut self, status: SsfStreamState) -> Self {
+        self.default_stream_status = Some(status);
+        self
+    }
+
+    /// Whether a stream of the receiver gets a verification event when it is created, in place
+    /// of what the transmitter says.
+    pub fn verify_stream_after_creation(mut self, verify: bool) -> Self {
+        self.verify_stream_after_creation = Some(verify);
+        self
+    }
+
+    /// Whether a verification event goes to a paused or disabled stream of the receiver too, in
+    /// place of what the transmitter says.
+    pub fn verification_regardless_of_status(mut self, regardless: bool) -> Self {
+        self.verification_regardless_of_status = Some(regardless);
+        self
+    }
+
     /// What the application keeps with the receiver; the transmitter does not look at it.
     pub fn attributes(mut self, attributes: Map<String, Value>) -> Self {
         self.attributes = attributes;
@@ -174,6 +201,22 @@ impl SsfReceiverRegistration {
         self.min_verification_interval
     }
 
+    /// The status the streams of the receiver start with, if the registration says.
+    pub fn registered_default_stream_status(&self) -> Option<SsfStreamState> {
+        self.default_stream_status
+    }
+
+    /// Whether a stream of the receiver is verified after its creation, if the registration
+    /// says.
+    pub fn registered_verify_stream_after_creation(&self) -> Option<bool> {
+        self.verify_stream_after_creation
+    }
+
+    /// Whether a verification goes out whatever the status, if the registration says.
+    pub fn registered_verification_regardless_of_status(&self) -> Option<bool> {
+        self.verification_regardless_of_status
+    }
+
     /// What the application keeps with the receiver.
     pub fn registered_attributes(&self) -> &Map<String, Value> {
         &self.attributes
@@ -214,6 +257,15 @@ impl SsfReceiverRegistration {
         }
         if let Some(interval) = self.min_verification_interval {
             claims.insert("min_verification_interval".to_owned(), interval.as_secs().into());
+        }
+        if let Some(status) = self.default_stream_status {
+            claims.insert("default_stream_status".to_owned(), status.value().into());
+        }
+        if let Some(verify) = self.verify_stream_after_creation {
+            claims.insert("verify_stream_after_creation".to_owned(), verify.into());
+        }
+        if let Some(regardless) = self.verification_regardless_of_status {
+            claims.insert("verification_regardless_of_status".to_owned(), regardless.into());
         }
         if !self.attributes.is_empty() {
             claims.insert("attributes".to_owned(), Value::Object(self.attributes.clone()));
@@ -267,6 +319,17 @@ impl SsfReceiverRegistration {
             None | Some(Value::Null) => None,
             Some(seconds) => Some(Duration::from_secs(seconds.as_u64()?)),
         };
+        registration.default_stream_status = match claims.get("default_stream_status") {
+            None | Some(Value::Null) => None,
+            Some(status) => Some(SsfStreamState::from_status(status.as_str()?)?),
+        };
+        let flag = |name: &str| match claims.get(name) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::Bool(flag)) => Some(Some(*flag)),
+            Some(_) => None,
+        };
+        registration.verify_stream_after_creation = flag("verify_stream_after_creation")?;
+        registration.verification_regardless_of_status = flag("verification_regardless_of_status")?;
         registration.attributes = match claims.get("attributes") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(attributes)) => attributes.clone(),

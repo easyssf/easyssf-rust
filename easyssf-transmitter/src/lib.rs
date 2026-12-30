@@ -58,6 +58,7 @@ mod auth;
 mod dpop;
 pub mod endpoints;
 mod error;
+mod lock;
 mod outbox;
 pub mod patterns;
 mod registration;
@@ -78,6 +79,9 @@ pub use dpop::{
 };
 pub use endpoints::{SsfEndpointRequest, SsfEndpointResponse, SsfTransmitterEndpoints};
 pub use error::{SsfTransmitterError, SsfTransmitterErrorReason};
+pub use lock::{
+    SsfLocalTransmitterLock, SsfPlainSecretStore, SsfSecretContext, SsfSecretStore, SsfTransmitterLock, streams_lock_of,
+};
 pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
 pub use registration::{InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore};
 pub use settings::{Clock, SsfDefaultSubjects, SsfOutboxSettings, SsfTransmitterSettings};

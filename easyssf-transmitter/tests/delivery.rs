@@ -830,6 +830,44 @@ async fn failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_a
     assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
 }
 
+/// RFC 9110, section 10.2.3: `Retry-After` is a number of seconds or a date.
+#[tokio::test]
+async fn receiver_that_asks_to_wait_until_a_date_is_waited_for() {
+    let clock = TestClock::new();
+    let now = (clock.clock())();
+    let busy = |retry_after: &str| SsfHttpResponse::new(503, "").with_header("Retry-After", retry_after);
+    let receiver = PushReceiver::default().respond(busy("as soon as possible"));
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            clock: clock.clock(),
+            ..settings()
+        },
+        &receiver,
+    );
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    // what is neither is a push that failed, and is counted
+    assert_eq!(transmitter.drain_now().await.retried, 1);
+    let entry = transmitter.outbox_entries(&stream_id).await.unwrap().remove(0);
+    assert_eq!(entry.attempts, 1);
+
+    // a date far away: waited for, as long as the transmitter lets a receiver put it off
+    clock.advance(Duration::from_secs(3600));
+    receiver.then(busy("Fri, 01 Jan 2100 00:00:00 GMT"));
+    let summary = transmitter.drain_now().await;
+    assert_eq!((summary.deferred, summary.retried), (1, 0));
+    let entry = transmitter.outbox_entries(&stream_id).await.unwrap().remove(0);
+    assert_eq!(entry.attempts, 1);
+    assert_eq!(entry.next_attempt_at, Some(now + Duration::from_secs(2 * 3600)));
+
+    // a date that is over is no time to wait: due at once, and still no attempt
+    clock.advance(Duration::from_secs(3600));
+    receiver.then(busy("Sun, 06 Nov 1994 08:49:37 GMT"));
+    assert_eq!(transmitter.drain_now().await.deferred, 1);
+    receiver.then(SsfHttpResponse::new(202, ""));
+    assert_eq!(transmitter.drain_now().await.delivered, 1);
+}
+
 #[tokio::test]
 async fn receiver_that_asks_to_wait_is_waited_for_and_no_attempt_is_counted() {
     let clock = TestClock::new();

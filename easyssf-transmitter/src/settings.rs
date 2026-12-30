@@ -134,6 +134,13 @@ pub struct SsfTransmitterSettings {
     /// section 8.1.4 lets a transmitter send one at any time. Off by default: section 8.1.2 says
     /// a paused or disabled stream transmits no events and exempts none.
     pub verification_regardless_of_status: bool,
+    /// Whether a stream gets a verification event when it is created, without a `state` as
+    /// nobody asked for it (SSF 1.0, section 8.1.4.1), so that its receiver sees that delivery
+    /// works. Off by default.
+    pub verify_stream_after_creation: bool,
+    /// How long after its creation such an event is pushed: when the receiver has the answer
+    /// that tells it the stream. 1.5 seconds by default.
+    pub verify_stream_after_creation_delay: Duration,
     /// The `http` URLs the transmitter pushes to, none by default: a transmitter pushes over
     /// https and nothing else (RFC 8935, section 5.1). `http://localhost:9001/ssf/*` for one
     /// receiver, `http://*` for any, for development, see [`patterns`].
@@ -163,6 +170,8 @@ impl SsfTransmitterSettings {
             max_request_size: 256 * 1024,
             min_verification_interval: Duration::from_secs(60),
             verification_regardless_of_status: false,
+            verify_stream_after_creation: false,
+            verify_stream_after_creation_delay: Duration::from_millis(1500),
             insecure_push_endpoint_patterns: Vec::new(),
             authorization_schemes: vec!["urn:ietf:rfc:6749".to_owned()],
             outbox: SsfOutboxSettings::default(),
@@ -249,7 +258,14 @@ impl SsfTransmitterSettings {
     /// verification event if the transmitter
     /// [sends it regardless](Self::verification_regardless_of_status).
     pub fn status_independent_event_types(&self) -> Vec<&'static str> {
-        if self.verification_regardless_of_status {
+        Self::status_independent_event_types_with(self.verification_regardless_of_status)
+    }
+
+    /// The event types that are sent whatever the status of a stream is, with or without the
+    /// verification event: a registration may say for its receiver what the settings say for
+    /// all.
+    pub fn status_independent_event_types_with(verification_regardless_of_status: bool) -> Vec<&'static str> {
+        if verification_regardless_of_status {
             vec![event_types::SSF_STREAM_UPDATED, event_types::SSF_STREAM_VERIFICATION]
         } else {
             vec![event_types::SSF_STREAM_UPDATED]

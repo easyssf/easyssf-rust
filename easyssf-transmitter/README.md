@@ -100,7 +100,8 @@ are remembered in memory, for one instance.
 **Receivers that are known.** A `SsfReceiverRegistration` says what a receiver may have: the
 client it is, the audience of its SETs, the event types it may get of the ones the transmitter
 supports, the delivery methods it may ask for, where it may be pushed to (`https://rx.example/*`),
-how often it may ask for a verification, and the most it may do. The transmitter reads it from an
+how often it may ask for a verification, the status its streams start with, whether they are
+verified when they are created and whatever their status is, and the most it may do. The transmitter reads it from an
 `SsfReceiverRegistrationStore` (`SsfTransmitterBuilder::receiver_registration_store`) when a
 stream is created or changed and again before every push; a receiver without one gets what every
 receiver gets. `JwtSsfReceiverAuthenticator::with_receiver_registrations` makes a client the
@@ -128,6 +129,22 @@ requests itself can ask `permits_cross_origin(url)`.
 is for encryption (`use`), or whose `key_ops` have neither `sign` nor `verify`. A key that signs
 is published as one that verifies, and without its private part: a receiver that goes by
 `key_ops`, Web Crypto for instance, refuses to verify with a key that says `sign`.
+`with_published_keys` publishes further keys by their `kid`, one that signed until lately or one
+that is going to, and `rotate` signs with another key from now on: the key that signed until then
+stays published, so that the SETs it signed are still verified, until `retire(kid)` takes it out.
+
+**Secrets.** The `Authorization` header a receiver wants on its pushes is a credential the
+transmitter has to send again and again. An `SsfSecretStore`
+(`SsfTransmitterBuilder::secret_store`) keeps it away from the streams: a stream is stored with
+what `store` returns in its place, the path of the secret in a vault for example, and the header
+itself is asked for with `resolve` right before a push. A receiver that reads its stream is shown
+the reference. By default the header stays with the stream, in clear text.
+
+**Several instances.** Streams are changed under an `SsfTransmitterLock`
+(`SsfTransmitterBuilder::lock`), so that a receiver has one stream whichever instance it asks. The
+default is a lock of the process; `easyssf-transmitter-sqlx` has one on a database table, with a
+lease that ends it if its holder went away. A change that waits more than ten seconds for another
+is answered with 409, to be tried again.
 
 ## Delivery
 
@@ -214,22 +231,17 @@ streams that were missed.
   schema and the migrations of the Java library. A store that fails makes the transmitter answer
   503 and leave what it was delivering for its next look. The signing key is not kept: a
   transmitter that is to keep its key over a restart is given one.
-- **Several instances** on one database hand each SET that is due to one of them, but nothing
-  keeps two of them from changing the same stream at the same moment.
 - **Publishing inside a transaction of the application** is not there: a store does not take
   part in a transaction of the caller, so there is no push after a commit to wait for. The SET
   is queued before it is pushed, and what a failure leaves behind is picked up by
   `reconcile_streams()`.
 - **One stream per receiver**, a second `POST` is answered with 409.
-- A registration does not say how a stream starts, when it is given up for inactivity, or that
-  a verification goes out whatever the status, as the one of the Java library does. No legacy
-  profile of the SSE drafts: a delivery method named as the drafts did is refused.
+- No legacy profile of the SSE drafts: a delivery method named as the drafts did is refused.
 - No token introspection, and no nonce for DPoP proofs.
 - No mappers for subjects and payloads and no event filter: a stream gets the subject and the
   payload as they are published.
-- No inactivity timeout, no verification after creation, no metrics, no tracing, no operator API
-  beyond `outbox_entries`, no change of the signing key while SETs are on their way.
-- A `Retry-After` that is a date is not read; the push is tried again with the backoff.
+- No inactivity timeout, no metrics, no tracing, no operator API beyond `outbox_entries`, no
+  transmitter for each tenant of an application.
 - A failed push is tried again by the clock, not by the order: SETs may arrive out of order after
   a failure.
 - The event is not checked against its subject, and the `verified` member of an add-subject
