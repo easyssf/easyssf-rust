@@ -18,6 +18,7 @@ pub mod metadata;
 pub mod protocol;
 pub mod risc;
 pub mod scim;
+pub mod settings;
 pub mod stream;
 pub(crate) mod support;
 pub mod unicode;
@@ -27,7 +28,7 @@ pub mod uris;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 pub use event::{SsfEventToken, SsfSubject, SsfSubjectIdentifier, SubjectCompatibilityMode};
-pub use events::{SsfAnyEvent, SsfEvent, SsfFamilyEvent, SsfGenericEvent, SsfInitiatingEntity};
+pub use events::{SsfAnyEvent, SsfEvent, SsfFamilyEvent, SsfGenericEvent, SsfGenericEventBuilder, SsfInitiatingEntity};
 
 /// How SETs get from the transmitter to the receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

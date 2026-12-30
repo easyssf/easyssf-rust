@@ -46,6 +46,7 @@ fn push_stream(events: &[&str]) -> SsfStreamRequest {
         &events.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>(),
         Some("test stream"),
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -256,7 +257,7 @@ async fn registrar_updates_requested_events_of_existing_stream() {
 #[tokio::test]
 async fn registrar_changes_delivery_of_the_only_stream_the_transmitter_allows() {
     let transmitter = TestTransmitter::new();
-    let poll = SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None);
+    let poll = SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap();
     let existing = transmitter.add_stream(&poll.claims());
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_managed_stream(
@@ -276,7 +277,11 @@ async fn registrar_changes_delivery_of_the_only_stream_the_transmitter_allows() 
 #[tokio::test]
 async fn registrar_looks_up_stream_created_at_the_transmitter() {
     let transmitter = TestTransmitter::new();
-    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(
+        &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
+            .unwrap()
+            .claims(),
+    );
     let stream_id = existing["stream_id"].as_str().unwrap();
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_existing_stream(client(&transmitter), stream.clone(), stream_id);
@@ -357,7 +362,11 @@ async fn registrar_deletes_managed_stream_on_shutdown_if_asked() {
 async fn refuses_existing_streams_with_another_issuer() {
     let transmitter = TestTransmitter::new();
     transmitter.set_stream_issuer(Some("https://other.example"));
-    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(
+        &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
+            .unwrap()
+            .claims(),
+    );
     let stream_id = existing["stream_id"].as_str().unwrap();
     let client = client(&transmitter);
     let mismatch = |result: Result<SsfStreamConfiguration, SsfStreamError>| {
@@ -374,7 +383,7 @@ async fn refuses_existing_streams_with_another_issuer() {
         client
             .replace_stream(
                 stream_id,
-                &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
+                &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap()
             )
             .await
     ));
@@ -384,7 +393,11 @@ async fn refuses_existing_streams_with_another_issuer() {
 async fn registrar_gives_up_on_existing_stream_with_another_issuer_without_deleting_it() {
     let transmitter = TestTransmitter::new();
     transmitter.set_stream_issuer(Some("https://other.example"));
-    let existing = transmitter.add_stream(&SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).claims());
+    let existing = transmitter.add_stream(
+        &SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
+            .unwrap()
+            .claims(),
+    );
     let stream = Arc::new(SsfReceiverStream::new());
     let registrar = SsfStreamRegistrar::for_existing_stream(
         client(&transmitter),
@@ -407,7 +420,7 @@ async fn registrar_gives_up_on_existing_stream_with_another_issuer_without_delet
     let managed = SsfStreamRegistrar::for_managed_stream(
         client(&transmitter),
         Arc::new(SsfReceiverStream::new()),
-        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None),
+        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap(),
     )
     .with_delete_on_shutdown(true);
     assert!(matches!(
@@ -471,7 +484,7 @@ impl SsfHttpClient for Gated {
 }
 
 fn poll_stream() -> SsfStreamRequest {
-    SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None)
+    SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap()
 }
 
 #[tokio::test]
@@ -655,7 +668,8 @@ async fn failed_call_does_not_report_the_body_of_the_transmitter_as_it_is() {
         Some("Bearer top-secret"),
         &["CaepSessionRevoked".to_owned()],
         None,
-    );
+    )
+    .unwrap();
     let error = client.create_stream(&stream).await.unwrap_err();
     assert_eq!(error.status(), 400);
     let message = error.to_string();
@@ -718,6 +732,7 @@ async fn registrar_sends_a_changed_authorization_header_to_the_existing_stream()
             &["CaepSessionRevoked".to_owned()],
             None,
         )
+        .unwrap()
     };
     let registrar = |stream| {
         SsfStreamRegistrar::for_managed_stream(client(&transmitter), Arc::new(SsfReceiverStream::new()), stream)
@@ -768,6 +783,7 @@ async fn stream_request_carries_properties_a_transmitter_defines_for_itself() {
                 .unwrap(),
         )
         .events_requested(&["CaepSessionRevoked"])
+        .unwrap()
         .property("https://vendor.example/priority", "high")
         .unwrap();
     let created = client.create_stream(&request).await.unwrap();

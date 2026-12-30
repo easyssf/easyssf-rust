@@ -94,7 +94,7 @@ async fn registers_its_stream_and_polls(transmitter: &TestTransmitter, provider:
     let registrar = SsfStreamRegistrar::for_managed_stream(
         client,
         stream.clone(),
-        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None),
+        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap(),
     );
     registrar.register().await.unwrap();
     let recorder = Recorder::default();

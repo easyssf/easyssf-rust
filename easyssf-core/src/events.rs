@@ -99,6 +99,105 @@ impl SsfGenericEvent {
     }
 }
 
+impl SsfGenericEvent {
+    /// Builds an event of a type easyssf has no model of, member by member. `event_type` is the
+    /// event type, as URI or as an alias that is registered.
+    pub fn builder(event_type: &str) -> SsfGenericEventBuilder {
+        SsfGenericEventBuilder {
+            event_type: event_types::resolve(event_type),
+            payload: Map::new(),
+        }
+    }
+}
+
+/// Builds a [`SsfGenericEvent`]. Besides [`member`](Self::member) for any member it has the
+/// members CAEP 1.0, section 2 defines for all its events, which other profiles take over for
+/// theirs: when the event happened, who caused it, and why, for administrators and for users.
+#[derive(Debug, Clone)]
+pub struct SsfGenericEventBuilder {
+    event_type: String,
+    payload: Map<String, Value>,
+}
+
+impl SsfGenericEventBuilder {
+    /// When the event happened (`event_timestamp`), which is written in seconds since the epoch;
+    /// a time before the epoch is written as a negative number.
+    pub fn event_timestamp(self, event_timestamp: std::time::SystemTime) -> Self {
+        let seconds = match event_timestamp.duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => since.as_secs() as i64,
+            // towards the earlier second, as a time after the epoch loses its fraction
+            Err(before) => {
+                let before = before.duration();
+                -(before.as_secs() as i64) - i64::from(before.subsec_nanos() > 0)
+            }
+        };
+        self.member("event_timestamp", seconds)
+    }
+
+    /// Who invoked the event (`initiating_entity`).
+    pub fn initiating_entity(self, initiating_entity: SsfInitiatingEntity) -> Self {
+        self.member(SsfInitiatingEntity::CLAIM, initiating_entity.value())
+    }
+
+    /// Adds the reason for administrators in a language (`reason_admin`); call it once per
+    /// language. `language_tag` is a BCP 47 language tag, such as `en`.
+    pub fn reason_admin(self, language_tag: &str, reason: &str) -> Self {
+        self.localized("reason_admin", language_tag, reason)
+    }
+
+    /// Adds the reason for display to the end user in a language (`reason_user`); call it once
+    /// per language. `language_tag` is a BCP 47 language tag, such as `en`.
+    pub fn reason_user(self, language_tag: &str, reason: &str) -> Self {
+        self.localized("reason_user", language_tag, reason)
+    }
+
+    /// A member of the event by its name, with its value as JSON has it; JSON `null` takes the
+    /// member out. A member without a name is not added.
+    pub fn member(mut self, name: &str, value: impl Into<Value>) -> Self {
+        if name.trim().is_empty() {
+            return self;
+        }
+        match value.into() {
+            Value::Null => {
+                self.payload.remove(name);
+            }
+            value => {
+                self.payload.insert(name.to_owned(), value);
+            }
+        }
+        self
+    }
+
+    /// Members of the event by their names, added to the ones given before.
+    pub fn members(mut self, members: &Map<String, Value>) -> Self {
+        for (name, value) in members {
+            self = self.member(name, value.clone());
+        }
+        self
+    }
+
+    fn localized(mut self, name: &str, language_tag: &str, reason: &str) -> Self {
+        if language_tag.trim().is_empty() || reason.trim().is_empty() {
+            return self;
+        }
+        let mut by_language = match self.payload.get(name) {
+            Some(Value::Object(by_language)) => by_language.clone(),
+            _ => Map::new(),
+        };
+        by_language.insert(language_tag.to_owned(), Value::String(reason.to_owned()));
+        self.payload.insert(name.to_owned(), Value::Object(by_language));
+        self
+    }
+
+    /// The event.
+    pub fn build(self) -> SsfGenericEvent {
+        SsfGenericEvent {
+            event_type: self.event_type,
+            payload: self.payload,
+        }
+    }
+}
+
 impl SsfEvent for SsfGenericEvent {
     fn event_type(&self) -> &str {
         &self.event_type
@@ -289,5 +388,64 @@ mod tests {
             event.event_type(),
             "https://schemas.openid.net/secevent/caep/event-type/session-revoked"
         );
+    }
+
+    #[test]
+    fn event_without_a_model_is_built_member_by_member() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let event = SsfGenericEvent::builder("urn:example:built:thing-happened")
+            .event_timestamp(UNIX_EPOCH + Duration::new(1_700_000_000, 999_000_000))
+            .initiating_entity(SsfInitiatingEntity::Policy)
+            .reason_admin("en", "Because")
+            .reason_admin("de", "Darum")
+            .reason_user("en", "Sorry")
+            .member("credential_type", "wit")
+            .member("gone", "x")
+            .member("gone", Value::Null)
+            // without a name or a reason there is nothing to add
+            .member(" ", "x")
+            .reason_user("fr", "")
+            .members(json!({ "severity": "high" }).as_object().unwrap())
+            .build();
+        assert_eq!(event.event_type(), "urn:example:built:thing-happened");
+        assert_eq!(
+            Value::Object(event.payload().clone()),
+            json!({
+                "event_timestamp": 1_700_000_000_i64,
+                "initiating_entity": "policy",
+                "reason_admin": { "en": "Because", "de": "Darum" },
+                "reason_user": { "en": "Sorry" },
+                "credential_type": "wit",
+                "severity": "high",
+            })
+        );
+        assert_eq!(event.initiator(), Some(SsfInitiatingEntity::Policy));
+        // a moment before the epoch is in the second before it
+        let before = SsfGenericEvent::builder("urn:example:built:thing-happened")
+            .event_timestamp(UNIX_EPOCH - Duration::from_millis(500))
+            .build();
+        assert_eq!(before.payload()["event_timestamp"], json!(-1));
+        // by an alias as well
+        event_types::register_alias("BuiltThingHappened", "urn:example:built:thing-happened").unwrap();
+        assert_eq!(
+            SsfGenericEvent::builder("BuiltThingHappened").build().event_type(),
+            "urn:example:built:thing-happened"
+        );
+    }
+
+    #[test]
+    fn adding_a_language_adds_to_the_reasons_given_as_a_member() {
+        let reasons = json!({ "reason_user": { "en": "Hello" }, "reason_admin": { "en": "Done" } });
+        let event = SsfGenericEvent::builder("urn:example:localized")
+            .members(reasons.as_object().unwrap())
+            .reason_user("fr", "Bonjour")
+            .reason_admin("fr", "Fini")
+            .build();
+        assert_eq!(reasons["reason_user"], json!({ "en": "Hello" }));
+        assert_eq!(
+            event.payload()["reason_user"],
+            json!({ "en": "Hello", "fr": "Bonjour" })
+        );
+        assert_eq!(event.payload()["reason_admin"], json!({ "en": "Done", "fr": "Fini" }));
     }
 }

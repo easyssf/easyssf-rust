@@ -64,7 +64,7 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
   (`CaepSessionRevoked`), and lets you register aliases for vendor specific types and **families**
   for the event types of an application or of a profile that is still a draft
-  (`SsfEventFamily::register`, `event-families`).
+  (`SsfEventFamily::register`, `easyssf.event-families`).
 - **Receives pushed SETs** (RFC 8935): checks the transmitter's `Authorization` header in constant
   time, verifies, **skips SETs it has already processed** (`jti` de-duplication with a lease and
   claim renewal, so a SET another instance is handling is left alone and one abandoned by a crash
@@ -208,13 +208,72 @@ that a subject that names no issuer, an email address or a session identifier, o
 whose `iss` is one of them. Without the configured receiver, the issuers go to
 `SsfTransmitterBuilder::subject_issuers` and `SsfSetProcessorOptions::subject_issuers`.
 
+### Event types of your own
+
+Vendor specific event types get aliases of your own, which then work in `events-requested`, the
+handler configuration and your handlers like the built-in ones; an alias cannot redefine a built-in
+or an earlier one. The event types of an application, or of a profile that is still a draft, are
+named together by a family, which can then be named where `caep` or `risc` can, in the age a SET
+may have for instance. easyssf has no constant for a draft, as its namespace may still change; for
+the Workload Identity Shared Events profile (OpenID WISE) that is:
+
+```toml
+[easyssf.event-families.wise]
+namespace = "https://schemas.openid.net/secevent/wise/event-type/"
+event-types = ["workload-disabled", "credential-revoked"]
+[easyssf.event-aliases]
+AcmeLogin = "https://events.acme.example/login"
+```
+
+An event type of a family is named by what follows the namespace in its URI and gets an alias as
+the built-in ones have theirs, `WiseWorkloadDisabled`. The name of the family stands for all its
+event types where several are listed: `events-requested = ["wise", "CaepSessionRevoked"]` asks for
+the two above and one of CAEP, and `caep` for every CAEP event type easyssf has a constant for. A
+family without event types is given by its namespace alone
+(`event-families = { wise = "https://..." }`) and can be named for the age of its SETs, but not
+in a list. An event of such a type is an `SsfGenericEvent`, which a transmitter builds with
+`SsfGenericEvent::builder("WiseWorkloadDisabled").event_timestamp(...).member(...)`.
+
+```rust
+use easyssf_receiver::config::{SsfConfig, SsfReceiverConfig};
+
+let shared: SsfConfig = figment.extract_inner("easyssf")?;       // leaves the receiver table aside
+let config: SsfReceiverConfig = figment.extract_inner("easyssf.receiver")?;
+let receiver = SsfReceiver::builder(config)
+    .shared_config(shared)                       // registered when the receiver is built
+    .build()?;
+```
+
+Both are at `easyssf` and not at `easyssf.receiver`: aliases and families are kept once for the
+application, so an application that is receiver and transmitter names them once for both.
+`easyssf.receiver.event-aliases`, where the aliases were before 0.10.0, still works, is deprecated
+and will be removed in 0.11.0. Without the configured receiver, `SsfSettings` of `easyssf-core`
+takes both and registers them, the families first:
+
+```rust
+use easyssf_core::settings::SsfSettings;
+
+SsfSettings::builder()
+    .event_family_with_event_types(
+        "wise",
+        "https://schemas.openid.net/secevent/wise/event-type/",
+        ["workload-disabled", "credential-revoked"],
+    )
+    .event_alias("AcmeLogin", "https://events.acme.example/login")
+    .build()
+    .apply()?;   // before anything resolves an event type
+```
+
+A name is a family or an alias of an event type, never both, whatever its case, and the name of a
+family has no `:` or `/`: where a configuration takes either, the name tells which one is meant.
+
 ### What a receiver demands of a SET
 
 RFC 8417 does not limit the age of a SET, and nothing is refused for its age unless a limit is
 configured:
 
 ```toml
-[easyssf.receiver]
+[easyssf]
 event-families = { wise = "https://schemas.openid.net/secevent/wise/event-type/" }
 [easyssf.receiver.set-validation]
 max-age = "6h"                        # every SET, by its iat; no clock skew is added

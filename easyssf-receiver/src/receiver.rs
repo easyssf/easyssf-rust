@@ -27,12 +27,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use easyssf_core::stream::SsfStreamRequest;
+use easyssf_core::stream::{SsfStreamDelivery, SsfStreamRequest};
 use easyssf_core::{SsfEventToken, event_types};
 use url::Url;
 
 use crate::config::{
-    CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfPrivateKeyJwtConfig,
+    CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfConfig, SsfDeliveryMethodConfig, SsfPrivateKeyJwtConfig,
     SsfPushEndpoints, SsfReceiverConfig, SsfReceiverConfigError, SsfStreamManagement, SsfTransmitterConfig,
 };
 use crate::event::{
@@ -69,6 +69,7 @@ type TransmittersSlot = Arc<OnceLock<Arc<SsfTransmitters>>>;
 /// Assembles an [`SsfReceiver`] from its configuration and the parts of the application.
 pub struct SsfReceiverBuilder {
     config: SsfReceiverConfig,
+    shared_config: SsfConfig,
     handlers: Vec<BoxedSsfEventHandler>,
     http_client: Option<Arc<dyn SsfHttpClient>>,
     jti_dedup_store: Option<Arc<dyn SsfJtiDedupStore>>,
@@ -83,6 +84,14 @@ pub struct SsfReceiverBuilder {
 }
 
 impl SsfReceiverBuilder {
+    /// What the application configured at `easyssf`, for its receiver and its transmitter alike:
+    /// the event families and aliases of its own. [Applied](SsfConfig::apply) when the receiver
+    /// is built, before a setting that names an event type or a family is read.
+    pub fn shared_config(mut self, shared_config: SsfConfig) -> Self {
+        self.shared_config = shared_config;
+        self
+    }
+
     /// Adds an event handler, invoked for every SET.
     pub fn handler(mut self, handler: impl SsfEventHandler) -> Self {
         self.handlers.push(Arc::new(handler));
@@ -181,6 +190,10 @@ impl SsfReceiverBuilder {
     /// If the configuration is not usable, or no HTTP client is available.
     pub fn build(self) -> Result<SsfReceiver, SsfReceiverConfigError> {
         let config = self.config;
+        if config.enabled {
+            // those of easyssf.*, then the aliases of easyssf.receiver.event-aliases
+            self.shared_config.apply()?;
+        }
         config.validate()?;
         let http = match self.http_client {
             Some(client) => client,
@@ -496,7 +509,7 @@ pub fn transmitter_builder(
             SsfStreamRegistrar::for_managed_stream(
                 stream_client.clone(),
                 receiver_stream.clone(),
-                desired_stream(config),
+                desired_stream(config, &prefix)?,
             )
             .with_delete_on_shutdown(config.stream.delete_on_shutdown)
         } else {
@@ -763,23 +776,29 @@ fn verifier(
     Arc::new(verifier)
 }
 
-fn desired_stream(config: &SsfTransmitterConfig) -> SsfStreamRequest {
+fn desired_stream(config: &SsfTransmitterConfig, prefix: &str) -> Result<SsfStreamRequest, SsfReceiverConfigError> {
     let stream = &config.stream;
-    let events = stream.effective_events_requested();
-    if config.delivery_method == SsfDeliveryMethodConfig::Poll {
-        return SsfStreamRequest::poll(&events, stream.description.as_deref());
-    }
-    let endpoint = config.push.delivery_endpoint_url.as_ref().expect("validated");
-    SsfStreamRequest::push(
-        endpoint,
-        config
-            .push
-            .expected_auth_header
-            .as_deref()
-            .filter(|h| !h.trim().is_empty()),
-        &events,
-        stream.description.as_deref(),
-    )
+    let delivery = if config.delivery_method == SsfDeliveryMethodConfig::Poll {
+        SsfStreamDelivery::poll()
+    } else {
+        let endpoint = config.push.delivery_endpoint_url.as_ref().expect("validated");
+        SsfStreamDelivery::push(endpoint).with_authorization_header(
+            config
+                .push
+                .expected_auth_header
+                .as_deref()
+                .filter(|h| !h.trim().is_empty()),
+        )
+    };
+    // an alias, a URI, or the name of a family for all its event types
+    let request = SsfStreamRequest::builder()
+        .delivery(delivery)
+        .events_requested(&stream.effective_events_requested())
+        .map_err(|e| SsfReceiverConfigError::new(format!("{prefix}stream.events-requested: {e}")))?;
+    Ok(match stream.description.as_deref() {
+        Some(description) => request.description(description),
+        None => request,
+    })
 }
 
 /// The receiver assembled from its configuration: the transmitters with their background work,
@@ -807,6 +826,7 @@ impl SsfReceiver {
     pub fn builder(config: SsfReceiverConfig) -> SsfReceiverBuilder {
         SsfReceiverBuilder {
             config,
+            shared_config: SsfConfig::default(),
             handlers: Vec::new(),
             http_client: None,
             jti_dedup_store: None,

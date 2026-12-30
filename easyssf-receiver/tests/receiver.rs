@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime};
 use common::Recorder;
 use easyssf_receiver::SsfReceiver;
 use easyssf_receiver::config::{
-    SsfClientAuthenticationMethod, SsfDeliveryMethodConfig, SsfPushEndpoints, SsfReceiverConfig, SsfStreamManagement,
+    SsfClientAuthenticationMethod, SsfConfig, SsfDeliveryMethodConfig, SsfEventFamilyConfig, SsfPushEndpoints,
+    SsfReceiverConfig, SsfStreamManagement,
 };
 use easyssf_receiver::event::for_event;
 use easyssf_receiver::receiver::{SsfHealthStatus, SsfPushEndpoint};
@@ -1070,7 +1071,6 @@ fn max_age_config(transmitter: &TestTransmitter, set_validation: &str) -> Result
         r#"
         transmitter-issuer = "{}"
         expected-audience = "{}"
-        event-families = {{ acme-cfg = "https://events.acme.example/cfg/" }}
         [push]
         expected-auth-header = "Bearer s3cr3t"
         [set-validation]
@@ -1107,19 +1107,285 @@ fn age_limit_for_a_name_that_is_no_event_type_stops_the_start() {
     assert!(max_age_config(&transmitter, r#"max-age = "soon""#).is_err());
 }
 
+/// What an application has at `easyssf`, next to the `receiver` table, which is left aside.
+fn shared_config(toml: &str) -> SsfConfig {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        easyssf: SsfConfig,
+    }
+    toml::from_str::<Document>(toml).unwrap().easyssf
+}
+
 #[test]
 fn event_family_that_takes_the_namespace_of_another_stops_the_start() {
-    let config: SsfReceiverConfig = toml::from_str(
+    let transmitter = TestTransmitter::new();
+    let shared = shared_config(
         r#"
-        transmitter-issuer = "https://idp.example"
-        expected-audience = "app"
+        [easyssf]
         event-families = { mine = "https://schemas.openid.net/secevent/caep/event-type/" }
+        [easyssf.receiver]
+        transmitter-issuer = "https://idp.example"
         "#,
-    )
-    .unwrap();
-    let message = config.validate().unwrap_err().to_string();
-    assert!(message.contains("event-families.mine"), "{message}");
+    );
+    let error = SsfReceiver::builder(push_config(&transmitter))
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the family was accepted");
+    let message = error.to_string();
+    assert!(message.contains("easyssf.event-families.mine"), "{message}");
     assert!(message.contains("CAEP"), "{message}");
+}
+
+#[test]
+fn rejects_event_type_alias_that_redefines_a_built_in_one() {
+    let transmitter = TestTransmitter::new();
+    let shared = shared_config(
+        r#"
+        [easyssf.event-aliases]
+        CaepSessionRevoked = "https://events.acme.example/x"
+        "#,
+    );
+    let error = SsfReceiver::builder(push_config(&transmitter))
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the alias was accepted");
+    let message = error.to_string();
+    assert!(
+        message.contains("easyssf.event-aliases.CaepSessionRevoked"),
+        "{message}"
+    );
+    assert!(!message.contains("easyssf.receiver.event-aliases"), "{message}");
+}
+
+#[test]
+fn rejects_event_type_alias_of_the_deprecated_setting_that_redefines_a_built_in_one() {
+    let transmitter = TestTransmitter::new();
+    let mut config = push_config(&transmitter);
+    config.event_aliases.insert(
+        "CaepSessionRevoked".to_owned(),
+        "https://events.acme.example/x".to_owned(),
+    );
+    let error = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the alias was accepted");
+    let message = error.to_string();
+    assert!(
+        message.contains("easyssf.receiver.event-aliases.CaepSessionRevoked"),
+        "{message}"
+    );
+}
+
+#[test]
+fn event_family_at_the_receiver_is_no_family() {
+    // the families were at easyssf.receiver for a while before 0.10.0 was released: what names
+    // one that is only there stops the start, instead of a limit that holds for nothing
+    let transmitter = TestTransmitter::new();
+    let config: SsfReceiverConfig = toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        expected-audience = "{}"
+        event-families = {{ acme-misplaced = "https://events.acme.example/misplaced/" }}
+        [set-validation.event-max-age]
+        acme-misplaced = "1m"
+        "#,
+        transmitter.issuer(),
+        TestTransmitter::AUDIENCE
+    ))
+    .unwrap();
+    let error = SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the limit was accepted");
+    assert!(error.to_string().contains("acme-misplaced"), "{error}");
+}
+
+#[test]
+fn refuses_an_event_type_of_a_family_whose_alias_is_taken() {
+    let transmitter = TestTransmitter::new();
+    // its event type "revoked" would be CaepSessionRevoked, which CAEP has
+    let shared = shared_config(
+        r#"
+        [easyssf.event-families.caep-session]
+        namespace = "urn:acme:receiver:caep-session:"
+        event-types = ["revoked"]
+        "#,
+    );
+    let error = SsfReceiver::builder(push_config(&transmitter))
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the event type was accepted");
+    let message = error.to_string();
+    assert!(message.contains("easyssf.event-families.caep-session"), "{message}");
+    assert!(message.contains("CaepSessionRevoked"), "{message}");
+}
+
+#[test]
+fn family_without_event_types_cannot_be_asked_for() {
+    let transmitter = TestTransmitter::new();
+    let shared = shared_config(
+        r#"
+        [easyssf]
+        event-families = { acme-nothing = "https://events.acme.example/receiver-nothing/" }
+        "#,
+    );
+    let mut config = push_config(&transmitter);
+    config.transmitter.stream.events_requested = vec!["acme-nothing".to_owned()];
+    let error = SsfReceiver::builder(config)
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .expect_err("the family was accepted");
+    let message = error.to_string();
+    assert!(
+        message.contains("easyssf.receiver.stream.events-requested"),
+        "{message}"
+    );
+    assert!(message.contains("acme-nothing"), "{message}");
+}
+
+#[test]
+fn family_table_with_a_member_that_is_none_is_no_configuration() {
+    #[derive(Debug, serde::Deserialize)]
+    struct Document {
+        #[allow(dead_code)]
+        easyssf: SsfConfig,
+    }
+    for refused in [
+        // a namespace is what makes a family
+        "[easyssf.event-families.acme]\nevent-types = [\"a\"]",
+        "[easyssf.event-families.acme]\nnamespace = \"urn:acme:\"\nevent-type = [\"a\"]",
+        "[easyssf.event-families]\nacme = 1",
+    ] {
+        assert!(toml::from_str::<Document>(refused).is_err(), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn event_types_of_a_family_are_asked_for_by_the_name_of_the_family() {
+    let transmitter = TestTransmitter::new();
+    let namespace = "https://events.acme.example/receiver-fleet/";
+    let shared = shared_config(&format!(
+        r#"
+        [easyssf.event-families]
+        acme-plain = "https://events.acme.example/receiver-plain/"
+        [easyssf.event-families.acme-fleet]
+        namespace = "{namespace}"
+        event-types = "vehicle-parked, vehicle-moved"
+        "#
+    ));
+    let fleet = shared.event_families.iter().find(|(name, _)| name == "acme-fleet");
+    assert_eq!(fleet.unwrap().1.event_types, ["vehicle-parked", "vehicle-moved"]);
+    let config: SsfReceiverConfig = toml::from_str(&format!(
+        r#"
+        transmitter-issuer = "{}"
+        delivery-method = "poll"
+        [oauth2]
+        token-uri = "{}"
+        client-id = "{}"
+        client-secret = "{}"
+        [stream]
+        management = "receiver"
+        events-requested = ["acme-fleet", "CaepSessionRevoked"]
+        [poll]
+        interval = "100ms"
+        initial-delay = "0s"
+        "#,
+        transmitter.issuer(),
+        transmitter.token_uri(),
+        TestTransmitter::CLIENT_ID,
+        TestTransmitter::CLIENT_SECRET
+    ))
+    .unwrap();
+    let receiver = SsfReceiver::builder(config)
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        easyssf_core::event_types::resolve("AcmeFleetVehicleParked"),
+        format!("{namespace}vehicle-parked")
+    );
+    receiver.start();
+    eventually(Duration::from_secs(5), "the stream", || {
+        !transmitter.streams().is_empty()
+    })
+    .await;
+    receiver.shutdown().await;
+    assert_eq!(
+        transmitter.streams()[0]["events_requested"],
+        json!([
+            format!("{namespace}vehicle-moved"),
+            format!("{namespace}vehicle-parked"),
+            easyssf_core::event_types::CAEP_SESSION_REVOKED
+        ])
+    );
+}
+
+#[test]
+fn registers_configured_event_type_aliases() {
+    let transmitter = TestTransmitter::new();
+    let shared = shared_config(
+        r#"
+        [easyssf.event-aliases]
+        AcmeLoginShared = "https://events.acme.example/shared/login"
+        [easyssf.receiver]
+        transmitter-issuer = "https://idp.example"
+        "#,
+    );
+    let mut config = push_config(&transmitter);
+    config.transmitter.stream.events_requested = vec!["AcmeLoginShared".to_owned()];
+    SsfReceiver::builder(config)
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        easyssf_core::event_types::resolve("AcmeLoginShared"),
+        "https://events.acme.example/shared/login"
+    );
+}
+
+#[test]
+fn registers_event_type_aliases_of_the_deprecated_setting_of_the_receiver() {
+    let transmitter = TestTransmitter::new();
+    let mut config = push_config(&transmitter);
+    config.event_aliases.insert(
+        "AcmeLogoutDeprecated".to_owned(),
+        "https://events.acme.example/deprecated/logout".to_owned(),
+    );
+    config.transmitter.stream.events_requested = vec!["AcmeLogoutDeprecated".to_owned()];
+    SsfReceiver::builder(config)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        easyssf_core::event_types::resolve("AcmeLogoutDeprecated"),
+        "https://events.acme.example/deprecated/logout"
+    );
+}
+
+#[test]
+fn takes_an_event_type_alias_that_is_at_both_settings_with_the_same_uri() {
+    let transmitter = TestTransmitter::new();
+    let shared = shared_config(
+        r#"
+        [easyssf.event-aliases]
+        AcmeMoved = "https://events.acme.example/moved"
+        "#,
+    );
+    let mut config = push_config(&transmitter);
+    config
+        .event_aliases
+        .insert("AcmeMoved".to_owned(), "https://events.acme.example/moved".to_owned());
+    SsfReceiver::builder(config)
+        .shared_config(shared)
+        .http_client(transmitter.clone())
+        .build()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1138,6 +1404,13 @@ async fn set_older_than_the_configuration_allows_is_refused() {
     .unwrap();
     let recorder = Recorder::default();
     let receiver = SsfReceiver::builder(config)
+        .shared_config(SsfConfig {
+            event_families: vec![(
+                "acme-cfg".to_owned(),
+                SsfEventFamilyConfig::of("https://events.acme.example/cfg/"),
+            )],
+            ..Default::default()
+        })
         .http_client(transmitter.clone())
         .handler(recorder.handler())
         .build()

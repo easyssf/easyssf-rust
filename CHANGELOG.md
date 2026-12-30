@@ -35,7 +35,9 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   `SsfStreamClient::create_stream` and `replace_stream` and `SsfStreamRegistrar::for_managed_stream`
   take an `SsfStreamRequest` (`SsfStreamRequest::push(...)` and `poll(...)`, with the arguments
   `SsfStreamConfiguration::push` and `poll` had), and `update_stream` takes one in place of a map:
-  `SsfStreamRequest::builder().description("...")`. `SsfStreamConfiguration::push` and `poll` are
+  `SsfStreamRequest::builder().description("...")`. `SsfStreamRequest::push`, `poll` and
+  `events_requested` return a `Result`: the name of an event family stands for all its event
+  types there, and a family that has none known by name is refused. `SsfStreamConfiguration::push` and `poll` are
   deprecated and removed in a release after this one. `SsfStreamConfiguration` no longer derives
   `Debug` with all its members: the `Authorization` header of a push delivery is left out.
 - **The HTTP types are in `easyssf-core`** (`easyssf_core::http`), so that a transmitter can push
@@ -82,7 +84,32 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   namespace that another family has is refused, and a name is a family or an alias of an event
   type and never both, whatever its case: both are compared in the same way, character by
   character as `String.equalsIgnoreCase` of Java does, for which the dotted capital I (U+0130) is
-  an `i`. In the configuration: `event-families`.
+  an `i`.
+  A family names its event types with `register_event_types(&["workload-disabled", ...])`, each by
+  what follows the namespace in its URI. Each gets the alias the event types of the specifications
+  have, the name of the family and its own in Pascal case (`WiseWorkloadDisabled`, see
+  `alias_of`), so no URI is written twice; a name that makes no URI with the namespace
+  (`broken%zz`) is refused. And the name of a family stands for all its event types where several
+  are listed: the event types a stream asks for (`SsfStreamRequest::builder()
+  .events_requested(&["wise"])`, `easyssf.receiver.stream.events-requested`) and the ones a
+  transmitter supports. `event_types::resolve_all` does that; `caep` is every CAEP event type
+  easyssf has a constant for, and a family nobody named event types of is refused, as it would be
+  a list of nothing. What a peer sends is not read that way.
+  In the configuration: `easyssf.event-families.<name>` with `namespace` and `event-types`, or the
+  namespace alone as its value. It is not at `easyssf.receiver`, as the families are kept once for
+  an application and are the same for its receiver and its transmitter.
+- `SsfGenericEvent::builder(event_type)` builds an event of a type easyssf has no model of, member
+  by member, with a method for each of the members CAEP 1.0, section 2 has for all its events and
+  other profiles take over: `event_timestamp(SystemTime)`, which is written in seconds,
+  `initiating_entity`, and `reason_admin` and `reason_user` by language.
+- `SsfSettings` in `easyssf-core` (`easyssf_core::settings`) is what an application settles once
+  for all of easyssf in it, for its receiver and its transmitter alike: so far the event families
+  and aliases. `SsfSettings::builder()...build().apply()` registers the families, then the
+  aliases, and an `SsfSettingsError` names the setting and the entry that was refused
+  (`setting()`, `name()`, `value()`); a family takes its event types with
+  `event_family_with_event_types`. `SsfConfig` in `easyssf_receiver::config` is its
+  configuration at `easyssf`, with `event-families` and `event-aliases`;
+  `SsfReceiverBuilder::shared_config` takes it and applies it when the receiver is built.
 - `SsfSetPolicy` is what a receiver demands of a SET beyond what makes it a valid SET of its
   transmitter: `JwtSsfSetVerifier::add_policy` adds one, it is asked about every SET that is
   verified, in order, and a SET it refuses is answered like one that is not valid. A closure is a
@@ -181,6 +208,13 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
 
 ### Changed
 
+- The aliases of event types are configured at `easyssf.event-aliases` (`SsfConfig`), next to
+  `easyssf.event-families` and no longer below `easyssf.receiver`. Aliases are kept once for an
+  application, so the ones of a receiver were the ones of a transmitter in the same application
+  already, and one setting now says so for both. `easyssf.receiver.event-aliases`
+  (`SsfReceiverConfig::event_aliases`) is deprecated, still works, is registered after the ones of
+  `easyssf.event-aliases`, and will be removed in 0.11.0; an alias may be at both with the same
+  URI.
 - The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at, and
   names its `typ` header `JWT` itself. An authorization server that validates `nbf` and whose
   clock is behind the receiver's by more than it tolerates refuses the assertion as not yet valid,

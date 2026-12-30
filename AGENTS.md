@@ -25,7 +25,7 @@ Cargo workspace, edition 2024. Crates, in dependency order:
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `easyssf-core` | The vocabulary: SETs, subjects, event types and families, the typed CAEP, RISC and SCIM events, stream request, configuration and status, transmitter metadata, over `serde_json::Value`; the HTTP client trait and types both sides call with (`http`), the names of the delivery methods (`protocol`) | `serde_json`, `url`, `async-trait`; `reqwest` behind a feature |
+| `easyssf-core` | The vocabulary: SETs, subjects, event types and families, the typed CAEP, RISC and SCIM events, stream request, configuration and status, transmitter metadata, over `serde_json::Value`; what a receiver and a transmitter of an application share (`settings`, configured at `easyssf.*` by `SsfConfig` of the receiver); the HTTP client trait and types both sides call with (`http`), the names of the delivery methods (`protocol`) | `serde_json`, `url`, `async-trait`; `reqwest` behind a feature |
 | `easyssf-receiver` | The receiver without a framework: verification and policies, de-duplication, push and poll, stream management, handlers and event actions, revocation and session termination, metrics; `config` and `receiver` (the .NET Hosting project) | core, `jsonwebtoken`, `tokio`, `tracing`; `reqwest` (of core) and `metrics` behind features |
 | `easyssf-test` | `TestTransmitter`, in-process over `SsfHttpClient` | core, receiver (and receiver dev-depends on it: cargo allows the cycle) |
 | `easyssf-receiver-sqlx` | The three database stores, the schema and migrations, `SsfSqlStores` | receiver, `sqlx` |

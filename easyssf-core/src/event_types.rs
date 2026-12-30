@@ -330,6 +330,108 @@ impl SsfEventFamily {
         &self.namespace
     }
 
+    /// Names event types of this family, each by what follows the namespace in its URI:
+    /// `workload-disabled` for
+    /// `https://schemas.openid.net/secevent/wise/event-type/workload-disabled`. Each gets the
+    /// alias the event types of the specifications have, the name of the family and the name of
+    /// the event type in Pascal case, [`WiseWorkloadDisabled`](Self::alias_of), by which it is
+    /// named wherever an event type is, and all of them together by the name of the family, see
+    /// [`resolve_all`].
+    ///
+    /// # Errors
+    ///
+    /// For the first name that is no [event type of this family](Self::event_type), or whose
+    /// alias is taken by another event type or is the name of a family; the ones before it stay
+    /// registered.
+    pub fn register_event_types<S: AsRef<str>>(&self, event_names: &[S]) -> Result<&Self, SsfEventTypeError> {
+        for event_name in event_names {
+            let event_name = event_name.as_ref();
+            register_alias(&self.alias_of(event_name)?, &self.event_type(event_name)?)?;
+        }
+        Ok(self)
+    }
+
+    /// The URI of an event type of this family by its name, which is what follows the namespace:
+    /// `credential-issued` is
+    /// `https://schemas.openid.net/secevent/wise/event-type/credential-issued`. The name may
+    /// begin with the separator the namespace ends with, `/credential-issued`, and may be the
+    /// whole URI, if it is one of this family.
+    ///
+    /// # Errors
+    ///
+    /// For a URI of another namespace, for a name that is empty or holds whitespace, and for one
+    /// that makes no absolute URI with the namespace, `broken%zz` for instance.
+    pub fn event_type(&self, event_name: &str) -> Result<String, SsfEventTypeError> {
+        Ok(format!("{}{}", self.namespace, self.event_name(event_name)?))
+    }
+
+    /// The name of an event type as it follows the namespace, from what a configuration may
+    /// write for it.
+    fn event_name<'a>(&self, event_name: &'a str) -> Result<&'a str, SsfEventTypeError> {
+        let mut name = event_name.trim();
+        if name.is_empty() {
+            return Err(SsfEventTypeError(
+                "The name of an event type must not be empty".to_owned(),
+            ));
+        }
+        if let Some(rest) = name.strip_prefix(self.namespace.as_ref()) {
+            name = rest;
+        } else {
+            // a URL or a URN of another namespace; a name may hold a colon itself, as
+            // prov:create:full of SCIM does
+            let urn = name.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("urn:"));
+            if name.contains("://") || urn {
+                return Err(SsfEventTypeError(format!(
+                    "The event type {name} is not one of the family {}, whose event types begin with {}",
+                    self.name, self.namespace
+                )));
+            }
+            // "/credential-issued" below a namespace that ends with "/"
+            if let Some(separator) = self.namespace.chars().next_back()
+                && let Some(rest) = name.strip_prefix(separator)
+            {
+                name = rest;
+            }
+        }
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(SsfEventTypeError(format!(
+                "The name of an event type must not be empty and not hold whitespace: '{event_name}'"
+            )));
+        }
+        if !is_absolute_uri(&format!("{}{name}", self.namespace)) {
+            return Err(SsfEventTypeError(format!(
+                "The event type of the family {} must be an absolute URI: {}{name}",
+                self.name, self.namespace
+            )));
+        }
+        Ok(name)
+    }
+
+    /// The alias of an event type of this family, as the event types of the specifications have
+    /// theirs: the name of the family and the name of the event type, each word with a capital,
+    /// without what is between the words. An alias a family of a specification has for the event
+    /// type is the answer, as some spell out more than the URI does (`SsfStreamVerification`).
+    /// `session-revoked` of `CAEP` is `CaepSessionRevoked`, `prov:create:full` of `SCIM` is
+    /// `ScimProvCreateFull`.
+    ///
+    /// `event_name` is the name of the event type, as it ends its URI, or what
+    /// [`event_type`](Self::event_type) takes for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`event_type`](Self::event_type).
+    pub fn alias_of(&self, event_name: &str) -> Result<String, SsfEventTypeError> {
+        let name = self.event_name(event_name)?;
+        if self.built_in {
+            let uri = format!("{}{name}", self.namespace);
+            let alias = alias_of(&uri);
+            if alias != uri {
+                return Ok(alias);
+            }
+        }
+        Ok(format!("{}{}", pascal_case(&self.name), pascal_case(name)))
+    }
+
     /// Whether the family is one of a specification that is final, a constant of this type, and
     /// not a registered one.
     pub fn is_built_in(&self) -> bool {
@@ -397,6 +499,26 @@ fn same_name(one: &str, other: &str) -> bool {
     others.next().is_none()
 }
 
+/// The words of a name, each with a capital, without what is between them: the letters and
+/// digits of ASCII are the words. A word in capitals is a word: `CAEP` is `Caep`.
+fn pascal_case(name: &str) -> String {
+    let mut pascal = String::new();
+    for word in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let mut characters = word.chars();
+        let Some(first) = characters.next() else {
+            continue;
+        };
+        let rest = characters.as_str();
+        pascal.push(first.to_ascii_uppercase());
+        if word.chars().any(|c| c.is_ascii_lowercase()) {
+            pascal.push_str(rest);
+        } else {
+            pascal.push_str(&rest.to_ascii_lowercase());
+        }
+    }
+    pascal
+}
+
 fn families() -> &'static RwLock<Vec<SsfEventFamily>> {
     static FAMILIES: OnceLock<RwLock<Vec<SsfEventFamily>>> = OnceLock::new();
     FAMILIES.get_or_init(|| {
@@ -420,6 +542,14 @@ fn is_absolute_uri(text: &str) -> bool {
         && characters.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
         && !rest.is_empty()
         && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        // what no part of a URI holds as it is (RFC 3986, section 2), and a percent sign that
+        // encodes nothing (section 2.1)
+        && !text.contains(['"', '<', '>', '\\', '^', '`', '{', '|', '}'])
+        && text.match_indices('%').all(|(at, _)| {
+            text.as_bytes()
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        })
 }
 
 /// The family the event type is of, by its namespace; `None` for an event type of none of them,
@@ -462,6 +592,44 @@ pub fn deliverable_event_types() -> Vec<String> {
         .filter(|uri| !uri.starts_with(SSF))
         .map(str::to_owned)
         .collect()
+}
+
+/// Resolves what names event types where several are listed, the event types a stream asks for
+/// or a transmitter supports: an alias or a URI is the event type it is, as with [`resolve`],
+/// and the name of an [event family](SsfEventFamily), in any case, is all event types of that
+/// family that are known by name, see [`event_types_of`]. So `caep` is every CAEP event type
+/// easyssf has a constant for, and the name of a family an application registered is the event
+/// types it registered for it. The event type URIs, each once, in the order they were named.
+///
+/// What a peer sent is event types and is not read this way.
+///
+/// # Errors
+///
+/// If a family is named that has no event types known by name, which would be a list of
+/// nothing.
+pub fn resolve_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, SsfEventTypeError> {
+    let mut resolved: Vec<String> = Vec::new();
+    let mut add = |event_type: String| {
+        if !resolved.contains(&event_type) {
+            resolved.push(event_type);
+        }
+    };
+    for name in names {
+        let name = name.as_ref();
+        let Some(family) = SsfEventFamily::named(name) else {
+            add(resolve(name));
+            continue;
+        };
+        let of_the_family = event_types_of(&family);
+        if of_the_family.is_empty() {
+            return Err(SsfEventTypeError(format!(
+                "The event family {} has no event types that are known by name: register them with the family",
+                family.name()
+            )));
+        }
+        of_the_family.into_iter().for_each(&mut add);
+    }
+    Ok(resolved)
 }
 
 /// The event type a configuration names: its URI, its alias, or its alias in another case than
@@ -865,5 +1033,130 @@ mod tests {
         assert!(register_alias(" padded", "https://x.example/e").is_err());
         assert!(register_alias("Ok", "not-a-uri").is_err());
         assert!(register_alias("Ok", "").is_err());
+    }
+
+    #[test]
+    fn event_types_of_a_family_get_the_aliases_the_ones_of_the_specifications_have() {
+        // as the built-in ones are named
+        assert_eq!(
+            SsfEventFamily::CAEP.alias_of("session-revoked").unwrap(),
+            "CaepSessionRevoked"
+        );
+        assert_eq!(
+            SsfEventFamily::SCIM.alias_of("prov:create:full").unwrap(),
+            "ScimProvCreateFull"
+        );
+        assert_eq!(
+            resolve(&SsfEventFamily::RISC.alias_of("account-disabled").unwrap()),
+            RISC_ACCOUNT_DISABLED
+        );
+
+        let family = SsfEventFamily::register("fleet-ops", "https://events.fleet.example/v1/").unwrap();
+        // an event type of another namespace is none of this family
+        let error = family
+            .register_event_types(&["https://events.other.example/v1/vehicle-parked"])
+            .unwrap_err();
+        assert!(error.to_string().contains("fleet-ops"), "{error}");
+        for refused in ["/", "with space", " ", "urn:other:thing", "URN:other:thing"] {
+            assert!(family.register_event_types(&[refused]).is_err(), "{refused}");
+        }
+        assert!(event_types_of(&family).is_empty());
+
+        family
+            .register_event_types(&["vehicle-parked", "vehicle:moved"])
+            .unwrap();
+        assert_eq!(
+            family.event_type("vehicle-parked").unwrap(),
+            "https://events.fleet.example/v1/vehicle-parked"
+        );
+        assert_eq!(family.alias_of("vehicle-parked").unwrap(), "FleetOpsVehicleParked");
+        assert_eq!(
+            resolve("FleetOpsVehicleParked"),
+            "https://events.fleet.example/v1/vehicle-parked"
+        );
+        assert_eq!(
+            resolve("FleetOpsVehicleMoved"),
+            "https://events.fleet.example/v1/vehicle:moved"
+        );
+        assert_eq!(
+            event_types_of(&family),
+            [
+                "https://events.fleet.example/v1/vehicle-parked",
+                "https://events.fleet.example/v1/vehicle:moved"
+            ]
+        );
+        // once more is the same, also with the separator in front and as the whole URI
+        family
+            .register_event_types(&[
+                "vehicle-parked",
+                "/vehicle-parked",
+                "https://events.fleet.example/v1/vehicle-parked",
+            ])
+            .unwrap();
+        assert_eq!(
+            family.event_type("/vehicle-parked").unwrap(),
+            "https://events.fleet.example/v1/vehicle-parked"
+        );
+        assert_eq!(
+            family
+                .alias_of("https://events.fleet.example/v1/vehicle-parked")
+                .unwrap(),
+            "FleetOpsVehicleParked"
+        );
+        assert_eq!(event_types_of(&family).len(), 2);
+    }
+
+    #[test]
+    fn event_type_whose_alias_is_taken_is_refused() {
+        // its event type "revoked" would be CaepSessionRevoked, which CAEP has
+        let family = SsfEventFamily::register("caep-session", "urn:acme:caep-session:").unwrap();
+        let error = family.register_event_types(&["revoked"]).unwrap_err();
+        assert!(error.to_string().contains("CaepSessionRevoked"), "{error}");
+        assert_eq!(resolve("CaepSessionRevoked"), CAEP_SESSION_REVOKED);
+    }
+
+    #[test]
+    fn a_malformed_event_type_is_refused_before_its_alias_is_registered() {
+        let family = SsfEventFamily::register("bad-uri-demo", "https://events.example.org/bad-uri-demo/").unwrap();
+        for refused in ["broken%zz", "broken%2", "broken%", "a{b}", "a\\b"] {
+            assert!(family.register_event_types(&[refused]).is_err(), "{refused}");
+        }
+        assert!(!is_alias("BadUriDemoBrokenZz"));
+        assert_eq!(
+            family.event_type("value%20changed").unwrap(),
+            format!("{}value%20changed", family.namespace())
+        );
+    }
+
+    #[test]
+    fn name_of_a_family_stands_for_its_event_types_where_several_are_listed() {
+        // a family nobody named event types of would be a list of nothing
+        SsfEventFamily::register("listed-empty", "urn:example:listed-empty:").unwrap();
+        let error = resolve_all(&["listed-empty"]).unwrap_err();
+        assert!(error.to_string().contains("listed-empty"), "{error}");
+
+        let family = SsfEventFamily::register("listed", "urn:example:listed:").unwrap();
+        family.register_event_types(&["one", "two"]).unwrap();
+        assert_eq!(
+            resolve_all(&["CaepSessionRevoked", "LISTED", "urn:other:thing", "ListedOne"]).unwrap(),
+            [
+                CAEP_SESSION_REVOKED,
+                "urn:example:listed:one",
+                "urn:example:listed:two",
+                "urn:other:thing"
+            ]
+        );
+        // a family of a specification is the event types easyssf has a constant for
+        assert_eq!(resolve_all(&["caep"]).unwrap(), event_types_of(&SsfEventFamily::CAEP));
+        assert_eq!(family.name(), "listed");
+    }
+
+    #[test]
+    fn family_aliases_resolve_back_to_the_built_in_event_types() {
+        for family in SsfEventFamily::values().iter().filter(|family| family.is_built_in()) {
+            for uri in event_types_of(family) {
+                assert_eq!(resolve(&family.alias_of(&uri).unwrap()), uri, "{uri}");
+            }
+        }
     }
 }

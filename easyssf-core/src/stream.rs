@@ -334,27 +334,50 @@ impl SsfStreamRequest {
     ///
     /// `endpoint_url` is the push endpoint of the receiver as the transmitter reaches it,
     /// `authorization_header` the `Authorization` header the transmitter has to send,
-    /// `events_requested` the requested event types (alias or URI).
+    /// `events_requested` the requested event types, as
+    /// [`events_requested`](Self::events_requested) takes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`events_requested`](Self::events_requested).
     pub fn push(
         endpoint_url: &Url,
         authorization_header: Option<&str>,
         events_requested: &[String],
         description: Option<&str>,
-    ) -> Self {
+    ) -> Result<Self, SsfStreamRequestError> {
         let mut request = Self::builder()
             .delivery(SsfStreamDelivery::push(endpoint_url).with_authorization_header(authorization_header))
-            .events_requested(events_requested);
+            .events_requested(events_requested)?;
         request.description = description.map(str::to_owned);
-        request
+        Ok(request)
     }
 
     /// A stream the receiver polls events from.
-    pub fn poll(events_requested: &[String], description: Option<&str>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// As [`events_requested`](Self::events_requested).
+    pub fn poll(events_requested: &[String], description: Option<&str>) -> Result<Self, SsfStreamRequestError> {
         let mut request = Self::builder()
             .delivery(SsfStreamDelivery::poll())
-            .events_requested(events_requested);
+            .events_requested(events_requested)?;
         request.description = description.map(str::to_owned);
-        request
+        Ok(request)
+    }
+
+    /// The event types a peer named, as it sent them: an alias is the event type it stands for,
+    /// as it always was, and the name of an event family is no event type. Families are for what
+    /// an application says, see [`events_requested`](Self::events_requested).
+    fn as_sent<S: AsRef<str>>(events_requested: &[S]) -> Vec<String> {
+        let mut events: Vec<String> = Vec::new();
+        for event_type in events_requested {
+            let resolved = event_types::resolve(event_type.as_ref());
+            if !events.contains(&resolved) {
+                events.push(resolved);
+            }
+        }
+        events
     }
 
     /// Reads the body of a create, update or replace request of a receiver, strictly: for a
@@ -376,7 +399,7 @@ impl SsfStreamRequest {
             None | Some(Value::Null) => {}
             Some(Value::Array(events)) if events.iter().all(Value::is_string) => {
                 let events: Vec<String> = events.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-                request = request.events_requested(&events);
+                request.events_requested = Some(Self::as_sent(&events));
             }
             Some(_) => {
                 return Err(SsfStreamRequestError::new(
@@ -399,7 +422,7 @@ impl SsfStreamRequest {
         let mut request = Self::builder();
         request.delivery = SsfStreamDelivery::from(claims.get("delivery"));
         if let Some(Value::Array(_)) = claims.get("events_requested") {
-            request = request.events_requested(&strings_member(claims, "events_requested"));
+            request.events_requested = Some(Self::as_sent(&strings_member(claims, "events_requested")));
         }
         request.description = claims.get("description").and_then(Value::as_str).map(str::to_owned);
         request
@@ -411,17 +434,18 @@ impl SsfStreamRequest {
         self
     }
 
-    /// This request with the given event types (alias or URI), each once.
-    pub fn events_requested<S: AsRef<str>>(mut self, events_requested: &[S]) -> Self {
-        let mut events: Vec<String> = Vec::new();
-        for event_type in events_requested {
-            let resolved = event_types::resolve(event_type.as_ref());
-            if !events.contains(&resolved) {
-                events.push(resolved);
-            }
-        }
+    /// This request with the given event types, each once: an alias, a URI, or the name of an
+    /// [event family](event_types::SsfEventFamily) for all its event types, see
+    /// [`event_types::resolve_all`].
+    ///
+    /// # Errors
+    ///
+    /// For `events_requested`, if a family is named that has no event types known by name.
+    pub fn events_requested<S: AsRef<str>>(mut self, events_requested: &[S]) -> Result<Self, SsfStreamRequestError> {
+        let events = event_types::resolve_all(events_requested)
+            .map_err(|e| SsfStreamRequestError::new("events_requested", e.to_string()))?;
         self.events_requested = Some(events);
-        self
+        Ok(self)
     }
 
     /// This request with the given description.
@@ -563,7 +587,12 @@ impl SsfStreamConfiguration {
         events_requested: &[String],
         description: Option<&str>,
     ) -> Self {
-        Self::new(SsfStreamRequest::push(endpoint_url, authorization_header, events_requested, description).claims())
+        let mut request = SsfStreamRequest::builder()
+            .delivery(SsfStreamDelivery::push(endpoint_url).with_authorization_header(authorization_header));
+        // as it always was: an alias or a URI, and no name of a family
+        request.events_requested = Some(SsfStreamRequest::as_sent(events_requested));
+        request.description = description.map(str::to_owned);
+        Self::new(request.claims())
     }
 
     /// What a receiver asks of a stream it polls events from.
@@ -572,7 +601,10 @@ impl SsfStreamConfiguration {
         note = "what a receiver asks for is a `SsfStreamRequest`: use `SsfStreamRequest::poll`"
     )]
     pub fn poll(events_requested: &[String], description: Option<&str>) -> Self {
-        Self::new(SsfStreamRequest::poll(events_requested, description).claims())
+        let mut request = SsfStreamRequest::builder().delivery(SsfStreamDelivery::poll());
+        request.events_requested = Some(SsfStreamRequest::as_sent(events_requested));
+        request.description = description.map(str::to_owned);
+        Self::new(request.claims())
     }
 
     /// Starts the configuration of a stream a transmitter creates or changes for the request of
@@ -1238,7 +1270,8 @@ mod tests {
                 event_types::CAEP_CREDENTIAL_CHANGE.to_owned(),
             ],
             Some("my stream"),
-        );
+        )
+        .unwrap();
         let claims = request.claims();
         assert_eq!(claims["delivery"]["method"], "urn:ietf:rfc:8935");
         assert_eq!(claims["delivery"]["endpoint_url"], "https://app.example/ssf/push");
@@ -1259,7 +1292,7 @@ mod tests {
 
     #[test]
     fn poll_request_has_no_endpoint_until_the_transmitter_assigns_one() {
-        let request = SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None);
+        let request = SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap();
         let delivery = request.requested_delivery().unwrap();
         assert_eq!(delivery.method(), "urn:ietf:rfc:8936");
         assert!(delivery.endpoint_url().is_none());
@@ -1371,47 +1404,48 @@ mod tests {
         let push = json!({ "method": "urn:ietf:rfc:8935", "endpoint_url": "https://rx.example/push" });
         let stream = returned(push.clone(), json!({}));
         // another endpoint, another method, other events
-        assert!(!stream.satisfies(&SsfStreamRequest::push(
-            &url("https://rx.example/other"),
-            None,
-            &events,
-            None
-        )));
-        assert!(!stream.satisfies(&SsfStreamRequest::poll(&events, None)));
-        assert!(!stream.satisfies(&SsfStreamRequest::push(&endpoint, None, &[], None)));
-        assert!(!stream.satisfies(&SsfStreamRequest::push(
-            &endpoint,
-            None,
-            &["CaepCredentialChange".to_owned()],
-            None
-        )));
+        assert!(
+            !stream.satisfies(&SsfStreamRequest::push(&url("https://rx.example/other"), None, &events, None).unwrap())
+        );
+        assert!(!stream.satisfies(&SsfStreamRequest::poll(&events, None).unwrap()));
+        assert!(!stream.satisfies(&SsfStreamRequest::push(&endpoint, None, &[], None).unwrap()));
+        assert!(
+            !stream.satisfies(
+                &SsfStreamRequest::push(&endpoint, None, &["CaepCredentialChange".to_owned()], None).unwrap()
+            )
+        );
         // a header the transmitter does not return leaves it open
-        assert!(!stream.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer a"), &events, None)));
+        assert!(!stream.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer a"), &events, None).unwrap()));
         let with_header = returned(
             json!({ "method": "urn:ietf:rfc:8935", "endpoint_url": "https://rx.example/push", "authorization_header": "Bearer b" }),
             json!({}),
         );
-        assert!(!with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer a"), &events, None)));
-        assert!(with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer b"), &events, None)));
+        assert!(!with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer a"), &events, None).unwrap()));
+        assert!(with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer b"), &events, None).unwrap()));
         // a stream without a delivery satisfies no request that names one
         let bare = SsfStreamConfiguration::new(object(json!({ "stream_id": "s-1" })));
-        assert!(!bare.satisfies(&SsfStreamRequest::poll(&[], None)));
+        assert!(!bare.satisfies(&SsfStreamRequest::poll(&[], None).unwrap()));
 
         // what is asked for and there
-        assert!(stream.satisfies(&SsfStreamRequest::push(&endpoint, None, &events, Some("not compared"))));
+        assert!(stream.satisfies(&SsfStreamRequest::push(&endpoint, None, &events, Some("not compared")).unwrap()));
         assert!(stream.satisfies(&SsfStreamRequest::builder()));
         // the poll endpoint is the transmitter's
         let polled = returned(
             json!({ "method": "urn:ietf:rfc:8936", "endpoint_url": "https://t.example/poll/1" }),
             json!({}),
         );
-        assert!(polled.satisfies(&SsfStreamRequest::poll(&events, None)));
+        assert!(polled.satisfies(&SsfStreamRequest::poll(&events, None).unwrap()));
     }
 
     #[test]
     fn additional_properties_are_compared_as_json() {
         let events = ["CaepSessionRevoked".to_owned()];
-        let request = |name: &str, value: Value| SsfStreamRequest::poll(&events, None).property(name, value).unwrap();
+        let request = |name: &str, value: Value| {
+            SsfStreamRequest::poll(&events, None)
+                .unwrap()
+                .property(name, value)
+                .unwrap()
+        };
         let poll = json!({ "method": "urn:ietf:rfc:8936" });
         // not returned, returned as null, returned with another value
         assert!(!returned(poll.clone(), json!({})).satisfies(&request("vendor_batch", json!(10))));
@@ -1439,13 +1473,17 @@ mod tests {
                 .satisfies(&request("vendor", json!(18446744073709551615u64)))
         );
         // what the transmitter has besides is not compared
-        assert!(returned(poll.clone(), json!({ "vendor_other": 1 })).satisfies(&SsfStreamRequest::poll(&events, None)));
+        assert!(
+            returned(poll.clone(), json!({ "vendor_other": 1 }))
+                .satisfies(&SsfStreamRequest::poll(&events, None).unwrap())
+        );
 
         // on the delivery
         let delivery = |value: Value| {
             SsfStreamRequest::builder()
                 .delivery(SsfStreamDelivery::poll().with_property("vendor_hold", value).unwrap())
                 .events_requested(&events)
+                .unwrap()
         };
         assert!(!returned(poll.clone(), json!({})).satisfies(&delivery(json!(30))));
         assert!(!returned(poll.clone(), json!({ "vendor_hold": 30 })).satisfies(&delivery(json!(30))));
@@ -1463,7 +1501,8 @@ mod tests {
             Some("Bearer s3cr3t"),
             &["CaepSessionRevoked".to_owned(), "RiscAccountDisabled".to_owned()],
             Some("mine"),
-        );
+        )
+        .unwrap();
         let stream = SsfStreamConfiguration::builder(request.clone())
             .stream_id("s-1")
             .issuer("https://tx.example")
@@ -1533,6 +1572,7 @@ mod tests {
             &["CaepSessionRevoked".to_owned()],
             Some("first"),
         )
+        .unwrap()
         .property("vendor", 1)
         .unwrap();
         let merged = stream.merge(
@@ -1545,7 +1585,7 @@ mod tests {
         assert_eq!(merged.requested_delivery(), stream.requested_delivery());
         assert_eq!(merged.requested_events(), stream.requested_events());
         assert_eq!(merged.additional_properties().len(), 2);
-        let none = stream.merge(&SsfStreamRequest::builder().events_requested::<&str>(&[]));
+        let none = stream.merge(&SsfStreamRequest::builder().events_requested::<&str>(&[]).unwrap());
         assert_eq!(none.requested_events(), Some(&[][..]));
     }
 
@@ -1588,5 +1628,45 @@ mod tests {
         assert_eq!(updated.reason(), Some("maintenance"));
         assert_eq!(updated.alias().as_deref(), Some("SsfStreamUpdated"));
         assert!(SsfStreamEvent::of("CaepSessionRevoked", None).is_none());
+    }
+
+    #[test]
+    fn name_of_an_event_family_asks_for_all_its_event_types_and_is_no_event_type_from_a_peer() {
+        use crate::event_types::SsfEventFamily;
+        // a family nobody named event types of would ask for nothing
+        SsfEventFamily::register("stream-request-empty", "urn:example:stream-request-empty:").unwrap();
+        let error = SsfStreamRequest::builder()
+            .events_requested(&["stream-request-empty"])
+            .unwrap_err();
+        assert_eq!(error.member(), "events_requested");
+        assert!(error.to_string().contains("stream-request-empty"), "{error}");
+        assert!(SsfStreamRequest::poll(&["stream-request-empty".to_owned()], None).is_err());
+
+        // what an application asks for
+        let request = SsfStreamRequest::builder()
+            .events_requested(&["risc", "CaepSessionRevoked"])
+            .unwrap();
+        let requested = request.requested_events().unwrap();
+        for event_type in event_types::event_types_of(&SsfEventFamily::RISC) {
+            assert!(requested.contains(&event_type), "{event_type}");
+        }
+        assert!(requested.contains(&event_types::CAEP_SESSION_REVOKED.to_owned()));
+        assert!(!requested.contains(&"risc".to_owned()));
+
+        // what a peer sent is event types: the name of a family is not expanded
+        let claims = json!({
+            "delivery": { "method": SsfDeliveryMethod::Poll.uri() },
+            "events_requested": ["risc", "CaepSessionRevoked"],
+        });
+        let claims = claims.as_object().unwrap();
+        let as_sent = ["risc", event_types::CAEP_SESSION_REVOKED];
+        assert_eq!(
+            SsfStreamRequest::parse(claims).unwrap().requested_events().unwrap(),
+            as_sent
+        );
+        assert_eq!(SsfStreamRequest::from(claims).requested_events().unwrap(), as_sent);
+        #[allow(deprecated)]
+        let configuration = SsfStreamConfiguration::poll(&["risc".to_owned()], None);
+        assert_eq!(configuration.events_requested(), ["risc"]);
     }
 }

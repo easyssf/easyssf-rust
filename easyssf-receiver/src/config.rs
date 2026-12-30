@@ -15,13 +15,21 @@
 //! default transmitter; `easyssf.receiver.transmitters.<name>` adds further ones, each complete
 //! on its own. Everything else is shared by all transmitters. Durations are strings such as
 //! `"30s"`, `"5m"` or `"24h"`.
+//!
+//! What is the same for a receiver and a transmitter of an application is one level up, at
+//! `easyssf` ([`SsfConfig`]): the event types of its own.
+//!
+//! ```toml
+//! [easyssf.event-aliases]
+//! AcmeLogin = "https://events.acme.example/login"
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use easyssf_core::event_types::SsfEventFamily;
+use easyssf_core::settings::{SsfSetting, SsfSettings};
 use easyssf_core::{SsfDeliveryMethod, SsfSubject, SubjectCompatibilityMode, event_types};
 use serde::Deserialize;
 use url::Url;
@@ -66,6 +74,149 @@ impl fmt::Display for SsfReceiverConfigError {
 
 impl std::error::Error for SsfReceiverConfigError {}
 
+/// The configuration section of what a receiver and a transmitter share, for messages: `easyssf`.
+pub const SHARED_CONFIGURATION_SECTION: &str = "easyssf";
+
+/// Configuration at `easyssf`: the [settings](SsfSettings) of the library that are the same for
+/// the receiver and the transmitter of an application. So far that is the event types of the
+/// application, as [`SsfEventFamily`](easyssf_core::event_types::SsfEventFamily) and
+/// [`event_types`] keep what is registered once for both. Bound from the section that holds
+/// `receiver`, whose other tables it leaves aside:
+///
+/// ```toml
+/// [easyssf]
+/// event-families = { wise = "https://schemas.openid.net/secevent/wise/event-type/" }
+/// event-aliases = { AcmeLogin = "https://events.acme.example/login" }
+/// [easyssf.receiver]
+/// transmitter-issuer = "https://idp.example"
+/// ```
+///
+/// Given to [`SsfReceiverBuilder::shared_config`](crate::receiver::SsfReceiverBuilder::shared_config),
+/// which applies it before the receiver reads a setting that names an event type or a family; an
+/// application without the configured receiver calls [`apply`](Self::apply).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+pub struct SsfConfig {
+    /// Families of event types of the application, or of a profile that is still a draft, by the
+    /// name they are referred to with: `namespace` and `event-types`
+    /// ([`SsfEventFamilyConfig`]), or the namespace alone as the value of the family, for
+    /// instance `wise = "https://schemas.openid.net/secevent/wise/event-type/"` for the draft of
+    /// OpenID WISE, whose namespace may still change. The family can then be named where `caep`
+    /// or `risc` can: in `easyssf.receiver.set-validation.event-max-age`, and for all its event
+    /// types in `easyssf.receiver.stream.events-requested`. A name or a namespace of another
+    /// family, and an alias that is taken, stop the start. In code:
+    /// [`SsfEventFamily::register`](easyssf_core::event_types::SsfEventFamily::register) and
+    /// [`register_event_types`](easyssf_core::event_types::SsfEventFamily::register_event_types).
+    /// The entries are kept in the order of the configuration.
+    #[serde(deserialize_with = "families_in_order")]
+    pub event_families: Vec<(String, SsfEventFamilyConfig)>,
+    /// Aliases for event type URIs, e.g. `AcmeLogin = "https://events.acme.example/login"`, usable
+    /// wherever an event type is named, by the receiver and by the transmitter. They add to the
+    /// built-in aliases of the SSF, CAEP, RISC and SCIM event types and cannot redefine one. The
+    /// entries are kept in the order of the configuration.
+    #[serde(deserialize_with = "entries_in_order")]
+    pub event_aliases: Vec<(String, String)>,
+}
+
+/// A family of event types in the configuration: `namespace` and `event-types`, or the namespace
+/// alone as the value of the family.
+///
+/// ```toml
+/// [easyssf.event-families.wise]
+/// namespace = "https://schemas.openid.net/secevent/wise/event-type/"
+/// event-types = ["workload-disabled", "credential-revoked"]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsfEventFamilyConfig {
+    /// What the URIs of the event types of the family start with, ending in `/` or `:`.
+    pub namespace: String,
+    /// The event types of the family, each by what follows the namespace in its URI,
+    /// `workload-disabled` for instance. Each gets an alias, the name of the family and its own
+    /// in Pascal case (`WiseWorkloadDisabled`), and all of them are named together by the name
+    /// of the family where event types are listed. A list, or one text with commas between the
+    /// names, as an environment variable has it.
+    pub event_types: Vec<String>,
+}
+
+impl SsfEventFamilyConfig {
+    /// A family that is given by its namespace alone.
+    pub fn of(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            event_types: Vec::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SsfEventFamilyConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Names {
+            Listed(Vec<String>),
+            Text(String),
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+        struct Table {
+            namespace: String,
+            #[serde(default)]
+            event_types: Option<Names>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Namespace(String),
+            Table(Table),
+        }
+        Ok(match Written::deserialize(deserializer)? {
+            Written::Namespace(namespace) => Self::of(namespace),
+            Written::Table(table) => Self {
+                namespace: table.namespace,
+                event_types: match table.event_types {
+                    None => Vec::new(),
+                    Some(Names::Listed(names)) => names,
+                    Some(Names::Text(names)) => names
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            },
+        })
+    }
+}
+
+impl SsfConfig {
+    /// This configuration as the settings of the library.
+    pub fn to_settings(&self) -> SsfSettings {
+        let mut settings = SsfSettings::builder().event_aliases(self.event_aliases.iter().cloned());
+        for (name, family) in &self.event_families {
+            settings =
+                settings.event_family_with_event_types(name, &family.namespace, family.event_types.iter().cloned());
+        }
+        settings.build()
+    }
+
+    /// [Applies](SsfSettings::apply) the settings, which has to happen before anything resolves
+    /// an event type or reads a setting that names a family. What is applied already with the
+    /// same value, for the transmitter of the application for instance, is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// For what the library refuses, said with the key of its setting.
+    pub fn apply(&self) -> Result<(), SsfReceiverConfigError> {
+        self.to_settings().apply().map_err(|e| {
+            let key = match e.setting() {
+                SsfSetting::EventFamily => "event-families",
+                SsfSetting::EventAlias => "event-aliases",
+            };
+            SsfReceiverConfigError::new(format!("{SHARED_CONFIGURATION_SECTION}.{key}.{}: {e}", e.name()))
+        })
+    }
+}
+
 /// Configuration of the receiver, bound from `easyssf.receiver`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
@@ -75,16 +226,11 @@ pub struct SsfReceiverConfig {
     /// The settings of the default transmitter.
     #[serde(flatten)]
     pub transmitter: SsfTransmitterConfig,
-    /// Aliases for event type URIs, e.g. `AcmeLogin = "https://events.acme.example/login"`, usable
-    /// wherever an event type is named. They add to the built-in aliases and cannot redefine one.
+    /// Deprecated since 0.10.0, use `easyssf.event-aliases` ([`SsfConfig::event_aliases`]): where
+    /// the aliases for event type URIs were before. Aliases are kept once for an application and
+    /// are the same for its transmitter. Still registered, after the ones of
+    /// `easyssf.event-aliases`, and removed in 0.11.0; an alias may be at both with the same URI.
     pub event_aliases: BTreeMap<String, String>,
-    /// Families of event types of the application, or of a profile that is still a draft, by the
-    /// name they are referred to with: what the URIs of their event types start with, ending in
-    /// `/` or `:`, for instance `wise = "https://schemas.openid.net/secevent/wise/event-type/"`
-    /// for the draft of OpenID WISE, whose namespace may still change. The family can then be
-    /// named where `caep` or `risc` can, in `set-validation.event-max-age` for instance. A name
-    /// or a namespace of another family stops the start. In code: [`SsfEventFamily::register`].
-    pub event_families: BTreeMap<String, String>,
     /// What an event does, by its alias or URI: `CaepSessionRevoked = "terminate-session"`. To
     /// the local sessions of an application that logs users in and gives the receiver a session
     /// terminator: `terminate-session` (the session the event names, or all sessions of the user
@@ -130,7 +276,6 @@ impl Default for SsfReceiverConfig {
             enabled: true,
             transmitter: SsfTransmitterConfig::default(),
             event_aliases: BTreeMap::new(),
-            event_families: BTreeMap::new(),
             event_actions: Vec::new(),
             understood_subject_members: Vec::new(),
             transmitters: BTreeMap::new(),
@@ -204,9 +349,16 @@ impl SsfReceiverConfig {
         Ok(configured)
     }
 
-    /// Registers the configured event type aliases, so that they resolve wherever an event type
-    /// is named. Returns the aliases that could not be registered, with the reason.
+    /// Registers the event type aliases of `easyssf.receiver.event-aliases`, the deprecated place
+    /// for them, so that they resolve wherever an event type is named. Returns the aliases that
+    /// could not be registered, with the reason.
     pub fn register_event_aliases(&self) -> Vec<String> {
+        if !self.event_aliases.is_empty() {
+            tracing::warn!(
+                "{CONFIGURATION_SECTION}.event-aliases is deprecated since 0.10.0 and will be removed in 0.11.0: \
+                 use {SHARED_CONFIGURATION_SECTION}.event-aliases"
+            );
+        }
         self.event_aliases
             .iter()
             .filter_map(|(alias, uri)| {
@@ -288,21 +440,9 @@ impl SsfReceiverConfig {
         Ok(configured)
     }
 
-    /// Registers the configured event families, so that a setting can name them. Returns the
-    /// families that could not be registered, with the reason.
-    pub fn register_event_families(&self) -> Vec<String> {
-        self.event_families
-            .iter()
-            .filter_map(|(name, namespace)| {
-                SsfEventFamily::register(name, namespace)
-                    .err()
-                    .map(|e| format!("{CONFIGURATION_SECTION}.event-families.{name}: {e}"))
-            })
-            .collect()
-    }
-
     /// Checks the configuration the way the receiver does when it is built, and registers the
-    /// event families and aliases.
+    /// aliases of the deprecated `event-aliases`. The event types of the application
+    /// ([`SsfConfig`]) are to be applied before.
     ///
     /// # Errors
     ///
@@ -312,8 +452,7 @@ impl SsfReceiverConfig {
             return Ok(());
         }
         // before anything that names an event type or a family is read
-        let mut failures = self.register_event_families();
-        failures.extend(self.register_event_aliases());
+        let mut failures = self.register_event_aliases();
         if let Err(failure) = self.resolved_event_actions() {
             failures.push(failure);
         }
@@ -548,6 +687,9 @@ impl SsfTransmitterConfig {
         }
         if let Err(e) = self.set_validation.max_age_policy() {
             failures.push(format!("{prefix}set-validation.event-max-age: {e}"));
+        }
+        if let Err(e) = self.stream.resolved_events_requested() {
+            failures.push(format!("{prefix}stream.events-requested: {e}"));
         }
         if self.expected_audience.as_deref().is_none_or(|a| a.trim().is_empty())
             && !self.registers_stream()
@@ -818,6 +960,18 @@ impl SsfStreamConfig {
             self.events_requested.clone()
         }
     }
+
+    /// The [requested event types](Self::effective_events_requested) as URIs, each once: an
+    /// alias or a URI is its event type, and the name of a family (`caep`, `risc`, `scim`, or one
+    /// of `easyssf.event-families`) is all its event types that are known by name, see
+    /// [`event_types::resolve_all`].
+    ///
+    /// # Errors
+    ///
+    /// If a family is named that has no event types known by name.
+    pub fn resolved_events_requested(&self) -> Result<Vec<String>, event_types::SsfEventTypeError> {
+        event_types::resolve_all(&self.effective_events_requested())
+    }
 }
 
 /// Who manages the stream of the receiver.
@@ -934,7 +1088,7 @@ pub struct SsfSetValidationConfig {
     #[serde(with = "humantime_serde::option")]
     pub max_age: Option<Duration>,
     /// The same for the SETs with an event of one type, by its alias or URI, of one family
-    /// (`caep`, `risc`, `scim`, `ssf`, or one of `event-families`), or of an application, by what
+    /// (`caep`, `risc`, `scim`, `ssf`, or one of `easyssf.event-families`), or of an application, by what
     /// the URIs of its event types start with, ending in `/` or `:`, in place of `max-age`: the
     /// event type comes before such a start, the longest first, that before its family, and that
     /// before `max-age`. A SET with several events is held to the shortest. A name that is none
@@ -946,9 +1100,21 @@ pub struct SsfSetValidationConfig {
 
 /// The entries of a table in the order of the configuration.
 fn entries_in_order<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<(String, String)>, D::Error> {
-    struct Entries;
-    impl<'de> serde::de::Visitor<'de> for Entries {
-        type Value = Vec<(String, String)>;
+    values_in_order(deserializer)
+}
+
+fn families_in_order<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, SsfEventFamilyConfig)>, D::Error> {
+    values_in_order(deserializer)
+}
+
+fn values_in_order<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, V)>, D::Error> {
+    struct Entries<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Entries<V> {
+        type Value = Vec<(String, V)>;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a table of names")
@@ -956,13 +1122,13 @@ fn entries_in_order<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut entries = Vec::new();
-            while let Some(entry) = map.next_entry::<String, String>()? {
+            while let Some(entry) = map.next_entry::<String, V>()? {
                 entries.push(entry);
             }
             Ok(entries)
         }
     }
-    deserializer.deserialize_map(Entries)
+    deserializer.deserialize_map(Entries(std::marker::PhantomData))
 }
 
 fn durations_by_name<'de, D: serde::Deserializer<'de>>(
