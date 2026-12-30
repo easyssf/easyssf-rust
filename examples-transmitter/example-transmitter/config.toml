@@ -19,6 +19,7 @@ insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 [transmitter.receiver]
 name = "demo"
 access-token = "${RECEIVER_TOKEN:demo-token}"
+events = ["CaepSessionRevoked", "CaepCredentialChange"]
 
 # a push that failed is tried again after these, and given up after the fourth attempt
 [transmitter.outbox]

@@ -16,9 +16,10 @@ on axum. Not published, like the [transmitter](../easyssf-transmitter) they show
 
 `easyssf-transmitter` is a proof of concept. It has no configuration of its own and no crate for a
 web framework, so `example-transmitter-support` brings both, and it keeps streams, SETs and its
-signing key in memory: all of it is gone when an application stops. The Java examples that are not
-here need what it does not have: an authorization server with its client, a transmitter for each
-tenant, a database.
+signing key in memory in these examples: all of it is gone when an application stops
+([`easyssf-transmitter-sqlx`](../easyssf-transmitter-sqlx) has stores for a database, which the
+examples do not use). The Java examples that are not here need what there is no counterpart of: an
+authorization server with its client, and a transmitter for each tenant.
 
 ## Just a transmitter
 
@@ -82,11 +83,9 @@ STREAM=$(curl -s -X POST $T/streams -H 'Authorization: Bearer demo-token' -H 'Co
   -d '{"delivery":{"method":"urn:ietf:rfc:8936"}}')
 ID=$(echo "$STREAM" | jq -r .stream_id); POLL=$(echo "$STREAM" | jq -r .delivery.endpoint_url)
 
-# the relying party follows a workload, and the trust domain for what is about it as a whole
-for URI in wimse://trust.example.com/workload/payment-service wimse://trust.example.com; do
-  curl -s -X POST $T/subjects/add -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
-    -d "{\"stream_id\":\"$ID\",\"subject\":{\"format\":\"uri\",\"uri\":\"$URI\"}}"
-done
+# the relying party follows the trust domain, and with it every workload of the trust domain
+curl -s -X POST $T/subjects/add -H 'Authorization: Bearer demo-token' -H 'Content-Type: application/json' \
+  -d "{\"stream_id\":\"$ID\",\"subject\":{\"format\":\"uri\",\"uri\":\"wimse://trust.example.com\"}}"
 
 # the workload is disabled and its credential revoked with it: two SETs with one txn
 curl -s -X POST "$T/workloads/payment-service/disable?reason=compromise" | jq
@@ -101,9 +100,9 @@ curl -s -X POST "$POLL" -H 'Authorization: Bearer demo-token' -H 'Content-Type: 
   | jq -r '.sets[]' | cut -d. -f2 | jq -R 'gsub("-";"+") | gsub("_";"/") | @base64d | fromjson'
 ```
 
-In the Java example a relying party follows the trust domain and gets the events of every workload
-under it (`match-subjects-by-origin`). The transmitter here compares whole subjects, so a relying
-party adds each workload it follows.
+The relying party follows the trust domain and gets the events of every workload under it
+(`match-subjects-by-origin = true`): `wimse://trust.example.com` stands for
+`wimse://trust.example.com/workload/...`.
 
 ## Receiver and transmitter in one
 

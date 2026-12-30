@@ -14,8 +14,9 @@ use easyssf_core::BoxError;
 use easyssf_core::http::ReqwestSsfHttpClient;
 use easyssf_core::settings::SsfSettings;
 use easyssf_transmitter::{
-    FixedTokenSsfReceiverAuthenticator, JwtSsfSetSigner, SsfDefaultSubjects, SsfEndpointRequest, SsfTransmitter,
-    SsfTransmitterEndpoints, SsfTransmitterSettings,
+    FixedTokenSsfReceiverAuthenticator, InMemorySsfReceiverRegistrationStore, JwtSsfSetSigner, SsfDefaultSubjects,
+    SsfEndpointRequest, SsfReceiverRegistration, SsfTransmitter, SsfTransmitterEndpoints, SsfTransmitterSettings,
+    SsfUriOriginSubjectMatcher,
 };
 use http::{HeaderName, HeaderValue, StatusCode, header};
 use serde::Deserialize;
@@ -33,6 +34,10 @@ pub struct TransmitterConfig {
     pub events_supported: Vec<String>,
     /// `all` or `none`: which subjects a stream gets the events of before its receiver says so.
     pub default_subjects: String,
+    /// Whether a `uri` subject without a path, a trust domain, stands for every `uri` subject
+    /// under it, its workloads: a receiver that added `wimse://trust.example.com` gets the
+    /// events of `wimse://trust.example.com/workload/...`.
+    pub match_subjects_by_origin: bool,
     /// The `http` URLs SETs are pushed to, as patterns; none, and a transmitter pushes over
     /// https only.
     pub insecure_push_endpoint_urls: Vec<String>,
@@ -48,6 +53,7 @@ impl Default for TransmitterConfig {
             issuer: String::new(),
             events_supported: Vec::new(),
             default_subjects: "all".to_owned(),
+            match_subjects_by_origin: false,
             insecure_push_endpoint_urls: Vec::new(),
             receiver: ReceiverConfig::default(),
             outbox: OutboxConfig::default(),
@@ -63,6 +69,9 @@ pub struct ReceiverConfig {
     pub name: String,
     /// The token it calls the transmitter with.
     pub access_token: String,
+    /// The event types the receiver may get, of the ones the transmitter supports: aliases,
+    /// URIs and names of event families. Empty for all of them.
+    pub events: Vec<String>,
 }
 
 impl Default for ReceiverConfig {
@@ -70,6 +79,7 @@ impl Default for ReceiverConfig {
         Self {
             name: "demo".to_owned(),
             access_token: "demo-token".to_owned(),
+            events: Vec::new(),
         }
     }
 }
@@ -126,9 +136,18 @@ impl TransmitterConfig {
     /// for instance.
     pub fn build(&self) -> Result<SsfTransmitterEndpoints, BoxError> {
         // a key of its own with every start: streams and SETs are in memory as well
-        let transmitter = SsfTransmitter::builder(self.settings()?, JwtSsfSetSigner::generate())
+        let mut registration = SsfReceiverRegistration::builder(&self.receiver.name);
+        if !self.receiver.events.is_empty() {
+            registration = registration.events(&self.receiver.events)?;
+        }
+        let registrations = InMemorySsfReceiverRegistrationStore::of(&self.settings()?.issuer, [registration])?;
+        let mut transmitter = SsfTransmitter::builder(self.settings()?, JwtSsfSetSigner::generate())
             .http_client(ReqwestSsfHttpClient::new())
-            .build()?;
+            .receiver_registration_store(registrations);
+        if self.match_subjects_by_origin {
+            transmitter = transmitter.subject_matcher(SsfUriOriginSubjectMatcher);
+        }
+        let transmitter = transmitter.build()?;
         Ok(SsfTransmitterEndpoints::new(
             transmitter,
             FixedTokenSsfReceiverAuthenticator::new(&self.receiver.name, &self.receiver.access_token),
@@ -206,8 +225,17 @@ async fn handle(State(endpoints): State<SsfTransmitterEndpoints>, request: Reque
         .headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    // the proof of a token that is bound to a key (RFC 9449); several are none
+    let proofs: Vec<&str> = parts
+        .headers
+        .get_all("dpop")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let proof = (!proofs.is_empty()).then(|| proofs.join(","));
     let request = SsfEndpointRequest::new(parts.method.as_str(), url)
         .with_authorization(authorization)
+        .with_dpop(proof.as_deref())
         .with_body((!body.is_empty()).then_some(body.as_str()));
     let answer = endpoints.handle(request).await;
     let mut response = Response::new(Body::from(answer.body.unwrap_or_default()));

@@ -59,9 +59,11 @@ issuer = "${BASE_URL:http://localhost:9005}"
 # the name of the family stands for all its event types
 events-supported = ["wise"]
 # "Transmitters MUST verify that Receivers are authorized to receive events for the specified
-# subjects" (Authorization): a stream gets nothing until its receiver has added a subject, a
-# workload (wimse://trust.example.com/workload/...) or the trust domain (wimse://trust.example.com)
+# subjects" (Authorization): a stream gets nothing until its receiver has added a subject ...
 default-subjects = "none"
+# ... and a trust domain it added (wimse://trust.example.com, the Workload Identifier Origin)
+# stands for every workload under it (wimse://trust.example.com/workload/...)
+match-subjects-by-origin = true
 # SETs are pushed over https and nothing else, unless a URL is named here. Not for production
 insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 

@@ -49,6 +49,7 @@ insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 [transmitter.receiver]
 name = "example-resource-server"
 access-token = "${RESOURCE_SERVER_TOKEN:example-resource-server-token}"
+events = ["CaepSessionRevoked", "CaepCredentialChange"]
 
 [transmitter.outbox]
 max-attempts = 4

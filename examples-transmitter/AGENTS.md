@@ -11,9 +11,10 @@ they share. Workspace members, `publish = false`. The README walks through runni
   their `[transmitter]` table, with the names of `easyssf.transmitter.*` of the Spring Boot
   starter, and `router` hands the requests of axum to `SsfTransmitterEndpoints`. When the
   transmitter gets either of its own, the examples use that and the support crate shrinks.
-- Left out because the transmitter here cannot do them: `example-authorization-server` with
-  `example-oauth2-client` (no authorization server), `example-multi-tenant-transmitter`
-  (a transmitter for each tenant), and a database under any of them. Do not fake them.
+- Left out: `example-authorization-server` with `example-oauth2-client` (there is no
+  authorization server here) and `example-multi-tenant-transmitter` (a transmitter for each
+  tenant). Do not fake them. The examples keep their state in memory; `easyssf-transmitter-sqlx`
+  has the stores for a database, which an example may use when it is to show a restart.
 - Each example is a library with `build`, so that its test starts it on a port of its own, and a
   `main.rs`. The test is the walk through its README section; change the two together.
 - `example-transmitter` is the simplest thing: configuration and two routes that publish. Keep
@@ -22,8 +23,8 @@ they share. Workspace members, `publish = false`. The README walks through runni
   event types, and the example is how an application does without. The event types are in two
   places that have to agree, `config.toml` (the family `wise` with its event types) and `wise.rs`
   (subject and required members): when the draft changes, change both. Keep the event types out
-  of `easyssf-core` until the profile is final. The Java example matches subjects by their
-  origin, which the transmitter here does not: its test follows each workload.
+  of `easyssf-core` until the profile is final. Like the Java example it matches subjects by
+  their origin (`match-subjects-by-origin`), so its test follows the trust domain.
 - `example-relay` is the one application with a receiver and a transmitter. Its `relay` handler
   is its only SSF code. It takes the place of `example-oidc-client` of `examples-receiver` behind
   Keycloak (that client, port 8082): a change to that client in the realm export is a change to

@@ -117,7 +117,7 @@ async fn event_that_the_profile_does_not_have_or_that_lacks_what_it_needs_is_ref
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn relying_party_follows_a_workload_and_the_trust_domain_and_learns_what_happens_to_them() {
+async fn relying_party_follows_a_trust_domain_and_learns_what_happens_to_its_workloads() {
     let app = start().await;
     let metadata: Value = app
         .http
@@ -151,8 +151,8 @@ async fn relying_party_follows_a_workload_and_the_trust_domain_and_learns_what_h
         .unwrap();
     assert_eq!(unknown["sets"], json!([]));
 
-    app.follow(&stream, "wimse://trust.example.com/workload/payment-service")
-        .await;
+    // it follows the trust domain, by its Workload Identifier Origin, and with it every
+    // workload of the trust domain
     app.follow(&stream, "wimse://trust.example.com").await;
     let disabled = app
         .post("/workloads/payment-service/disable?reason=compromise", None, json!({}))
@@ -223,7 +223,6 @@ async fn every_event_type_of_the_profile_is_delivered_to_a_stream_that_follows_i
     let app = start().await;
     // without events_requested a stream asks for every event type
     let stream = app.new_stream(None).await;
-    app.follow(&stream, "wimse://trust.example.com/workload/ledger").await;
     app.follow(&stream, "wimse://trust.example.com").await;
     // the partner of a federation is another trust domain
     app.follow(&stream, "wimse://partner.example.org").await;
@@ -278,7 +277,7 @@ async fn every_event_type_of_the_profile_is_delivered_to_a_stream_that_follows_i
 async fn publication_always_adds_a_numeric_event_timestamp() {
     let app = start().await;
     let stream = app.new_stream(None).await;
-    app.follow(&stream, "wimse://trust.example.com/workload/ledger").await;
+    app.follow(&stream, "wimse://trust.example.com").await;
     for value in [Value::Null, json!("yesterday")] {
         let published = app
             .post(
