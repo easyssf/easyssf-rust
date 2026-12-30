@@ -29,18 +29,89 @@ pub struct JwtSsfSetSigner {
 }
 
 impl JwtSsfSetSigner {
-    /// A signer with a key that is loaded already. `public_jwk` is the public key as a JWK (RFC
-    /// 7517), which is published with the `kid`, `use` and `alg` of the signer.
-    pub fn new(key: EncodingKey, algorithm: Algorithm, key_id: &str, mut public_jwk: Map<String, Value>) -> Self {
-        public_jwk.insert("kid".to_owned(), key_id.into());
-        public_jwk.insert("use".to_owned(), "sig".into());
-        public_jwk.insert("alg".to_owned(), json!(algorithm));
-        Self {
+    /// The members of a JWK that are the private part of a key (RFC 7518, sections 6.2.2 and
+    /// 6.3.2), which is never published.
+    const PRIVATE_MEMBERS: [&'static str; 7] = ["d", "p", "q", "dp", "dq", "qi", "oth"];
+
+    /// A signer with a key that is loaded already. `jwk` is the key as a JWK (RFC 7517), which
+    /// is published with the `kid`, `use` and `alg` of the signer and without its private part.
+    ///
+    /// A key may say what it is for with `key_ops` (RFC 7517, section 4.3), and what a private
+    /// key is for, its public part is not: a key that signs is published as one that verifies.
+    /// A receiver that goes by them, Web Crypto for instance, refuses to verify with a key that
+    /// says `sign`.
+    ///
+    /// # Errors
+    ///
+    /// If the key is no RSA or EC key, says that it is for encryption (`use`, RFC 7517, section
+    /// 4.2), or lists operations (`key_ops`) that have neither `sign` nor `verify`: what
+    /// `key_ops` lists is all the key is for.
+    pub fn new(
+        key: EncodingKey,
+        algorithm: Algorithm,
+        key_id: &str,
+        mut jwk: Map<String, Value>,
+    ) -> Result<Self, String> {
+        match jwk.get("kty").and_then(Value::as_str) {
+            Some("RSA" | "EC") => {}
+            other => {
+                return Err(format!(
+                    "A SET is signed with an RSA or an EC key, not with one of the type {}",
+                    other.unwrap_or("that is not said")
+                ));
+            }
+        }
+        match jwk.get("use") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(key_use)) if key_use == "sig" => {}
+            Some(other) => {
+                return Err(format!(
+                    "A SET is signed with a key whose use is sig or not said, not {other}"
+                ));
+            }
+        }
+        match jwk.get("key_ops") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(operations))
+                if operations
+                    .iter()
+                    .any(|operation| matches!(operation.as_str(), Some("sign" | "verify"))) =>
+            {
+                // of what the key is for, what its public part is for
+                let mut published: Vec<&str> = Vec::new();
+                for operation in operations.iter().filter_map(Value::as_str) {
+                    let public = match operation {
+                        "sign" | "verify" => "verify",
+                        "decrypt" | "encrypt" => "encrypt",
+                        "unwrapKey" | "wrapKey" => "wrapKey",
+                        // what is derived with both parts of a key is nothing its public
+                        // part does
+                        _ => continue,
+                    };
+                    if !published.contains(&public) {
+                        published.push(public);
+                    }
+                }
+                jwk.insert("key_ops".to_owned(), json!(published));
+            }
+            Some(other) => {
+                return Err(format!(
+                    "A SET is signed with a key whose key_ops have sign or are not said, not {other}"
+                ));
+            }
+        }
+        for private in Self::PRIVATE_MEMBERS {
+            jwk.remove(private);
+        }
+        jwk.insert("kid".to_owned(), key_id.into());
+        jwk.insert("use".to_owned(), "sig".into());
+        jwk.insert("alg".to_owned(), json!(algorithm));
+        Ok(Self {
             key,
             algorithm,
             key_id: key_id.to_owned(),
-            public_jwk: Value::Object(public_jwk),
-        }
+            public_jwk: Value::Object(jwk),
+        })
     }
 
     /// A signer with a new key of the curve P-384, which signs with `ES384`: an algorithm a
@@ -62,6 +133,7 @@ impl JwtSsfSetSigner {
             &uuid::Uuid::new_v4().to_string(),
             jwk.as_object().cloned().unwrap_or_default(),
         )
+        .expect("an EC key without a use")
     }
 
     /// The `kid` of the key.
@@ -89,5 +161,86 @@ impl std::fmt::Debug for JwtSsfSetSigner {
             .field("algorithm", &self.algorithm)
             .field("key_id", &self.key_id)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signer(change: impl FnOnce(&mut Map<String, Value>)) -> Result<JwtSsfSetSigner, String> {
+        let generated = JwtSsfSetSigner::generate();
+        let mut jwk = generated.public_jwk.as_object().cloned().unwrap();
+        for member in ["kid", "use", "alg"] {
+            jwk.remove(member);
+        }
+        change(&mut jwk);
+        JwtSsfSetSigner::new(generated.key, Algorithm::ES384, "key-1", jwk)
+    }
+
+    fn published(signer: &JwtSsfSetSigner) -> Value {
+        signer.jwk_set()["keys"][0].clone()
+    }
+
+    #[test]
+    fn key_that_is_for_encryption_or_for_other_operations_does_not_sign() {
+        // RFC 7517, section 4.2
+        let error = signer(|jwk| {
+            jwk.insert("use".into(), json!("enc"));
+        })
+        .unwrap_err();
+        assert!(error.contains("enc"), "{error}");
+        // section 4.3: what key_ops lists is all the key is for, also where it has no use
+        for operations in [
+            json!(["deriveKey"]),
+            json!(["encrypt", "wrapKey"]),
+            json!([]),
+            json!("sign"),
+        ] {
+            let error = signer(|jwk| {
+                jwk.insert("key_ops".into(), operations.clone());
+            })
+            .unwrap_err();
+            assert!(error.contains("key_ops"), "{operations}: {error}");
+        }
+        // and a key that is neither an RSA nor an EC key
+        assert!(
+            signer(|jwk| {
+                jwk.insert("kty".into(), json!("oct"));
+            })
+            .is_err()
+        );
+        assert!(
+            signer(|jwk| {
+                jwk.remove("kty");
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn key_that_signs_is_published_as_a_key_that_verifies() {
+        let plain = signer(|_| {}).unwrap();
+        let key = published(&plain);
+        assert_eq!(
+            (&key["kid"], &key["use"], &key["alg"]),
+            (&json!("key-1"), &json!("sig"), &json!("ES384"))
+        );
+        // without key_ops it says nothing of them
+        assert!(key.get("key_ops").is_none());
+
+        let signing = signer(|jwk| {
+            jwk.insert("use".into(), json!("sig"));
+            jwk.insert("key_ops".into(), json!(["sign", "verify", "deriveBits", "sign"]));
+            // the private part has no place in what is published
+            jwk.insert("d".into(), json!("AAAA"));
+        })
+        .unwrap();
+        let key = published(&signing);
+        assert_eq!(key["key_ops"], json!(["verify"]));
+        assert!(key.get("d").is_none());
+        // and it signs
+        let set = signing.sign(&Map::new()).unwrap();
+        assert_eq!(set.split('.').count(), 3);
     }
 }
