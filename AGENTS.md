@@ -33,6 +33,7 @@ Cargo workspace, edition 2024. Crates, in dependency order:
 | `easyssf-receiver-actix-web` | `configure_push`, `SsfRevocation`, the actix-session middleware | receiver, `actix-web` |
 | `easyssf-transmitter` | **Not published.** A minimal transmitter in memory: metadata, stream management, receiver authentication, signing, outbox with push and poll; its README says what it leaves out | core, `jsonwebtoken`, `tokio` (dev-depends on receiver and test, which do not depend on it) |
 | `examples-receiver/*` | The port of the Spring Boot examples (resource server, OIDC client, SCIM provisioning, Keycloak compose), not published; see `examples-receiver/AGENTS.md` | receiver, axum crate, test |
+| `examples-transmitter/*` | Three of the transmitter examples of the Java library (plain transmitter, WISE transmitter, relay) and what they share, not published; see `examples-transmitter/AGENTS.md` | transmitter, core; the relay also receiver and axum crate |
 
 New protocol behaviour goes into `easyssf-receiver`, new vocabulary into `easyssf-core`, framework
 code only into the framework crates. Nothing that is published depends on `easyssf-transmitter`:
@@ -57,8 +58,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   crate builds on its own (`cargo package` verifies every crate standalone); switching to
   `aws-lc-rs` means turning the defaults off on every easyssf crate at once.
 
-- The examples are workspace members and build with everything else; only
-  `example-scim-provisioning` has tests, and they run in-process. The two Keycloak examples are
+- The examples are workspace members and build with everything else; `example-scim-provisioning`
+  and the three of `examples-transmitter` have tests, and they run in-process. The two Keycloak examples are
   verified by hand against the compose setup in `examples-receiver/keycloak`, see
   `examples-receiver/AGENTS.md` before starting it.
 - The tests need no network and no Docker: `TestTransmitter` answers in-process and the sqlx tests

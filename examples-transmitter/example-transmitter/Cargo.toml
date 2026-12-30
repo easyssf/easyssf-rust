@@ -1,0 +1,28 @@
+[package]
+name = "example-transmitter"
+description = "Example: an application that is an SSF transmitter and nothing else, with one receiver. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+example-support.workspace = true
+example-transmitter-support.workspace = true
+easyssf-core.workspace = true
+easyssf-transmitter.workspace = true
+axum = { workspace = true, features = ["tokio", "http1", "json"] }
+http.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }
+base64.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+
+[lints]
+workspace = true

@@ -205,6 +205,11 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   `easyssf-core` from the producing side before 1.0, and the receiver is tested against it. It is
   built with the workspace and not released to crates.io; nothing published changes. The
   transmitter plans of the OpenID conformance suite were not run.
+- **Examples of a transmitter**, in [`examples-transmitter/`](examples-transmitter), not
+  published: an application that is a transmitter and nothing else, a transmitter for the
+  workload identity events of the OpenID WISE profile (a draft), whose event types are a family
+  of the configuration, and an application that is a receiver of its identity provider and a
+  transmitter for the services behind it. Each has a test that is the walk through its README.
 
 ### Changed
 

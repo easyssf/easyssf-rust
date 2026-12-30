@@ -1,0 +1,71 @@
+# The configuration of the WISE transmitter example.
+
+[server]
+# SERVER_PORT overrides the port
+port = ${SERVER_PORT:9005}
+
+# the trust domain the application is the authority of; its workloads are under it
+[example]
+trust-domain = "${TRUST_DOMAIN:trust.example.com}"
+
+# The Workload Identity Shared Events profile (OpenID WISE) is a draft: easyssf has no constants
+# for its event types, as their names and their namespace may still change. An application names
+# the family and its event types, here or with
+# SsfEventFamily::register(...)?.register_event_types(...), and follows the draft by changing
+# these lines. Each event type is named by what follows the namespace in its URI and gets an
+# alias, WiseWorkloadDisabled for workload-disabled. All event types of the draft are here;
+# WiseEventType in the application says what each is about.
+[easyssf.event-families.wise]
+namespace = "https://schemas.openid.net/secevent/wise/event-type/"
+event-types = [
+    # Workload credential lifecycle
+    "credential-issued",
+    "credential-rotated",
+    "credential-revoked",
+    "credential-compromised",
+    "credential-renewal-failure",
+    # Workload lifecycle
+    "workload-disabled",
+    "workload-enabled",
+    "workload-degraded",
+    "workload-restored",
+    "workload-purged",
+    # Trust and federation, about the trust domain as a whole
+    "trust-anchor-added",
+    "trust-anchor-rotated",
+    "trust-anchor-revoked",
+    "trust-domain-federation-established",
+    "trust-domain-federation-updated",
+    "trust-domain-federation-revoked",
+    # Policy and posture evaluation; the policies are about the trust domain
+    "issuance-policy-changed",
+    "posture-evaluation-policy-changed",
+    "validation-policy-changed",
+    "posture-evaluation-failed",
+    "posture-evaluation-succeeded",
+    # Runtime posture
+    "workload-baseline-changed",
+    "workload-compromised",
+    "anomalous-behavior-detected",
+    # Supply chain
+    "workload-provenance-changed",
+    "workload-vulnerability-status-changed",
+]
+
+# the table of the examples, see example-transmitter/config.toml
+[transmitter]
+# where the receivers reach the application; http is accepted for a loopback address only
+issuer = "${BASE_URL:http://localhost:9005}"
+# the name of the family stands for all its event types
+events-supported = ["wise"]
+# "Transmitters MUST verify that Receivers are authorized to receive events for the specified
+# subjects" (Authorization): a stream gets nothing until its receiver has added a subject, a
+# workload (wimse://trust.example.com/workload/...) or the trust domain (wimse://trust.example.com)
+default-subjects = "none"
+# SETs are pushed over https and nothing else, unless a URL is named here. Not for production
+insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
+
+# one receiver, known by a token, which may get every event type the transmitter supports
+[transmitter.receiver]
+name = "demo"
+access-token = "${RECEIVER_TOKEN:demo-token}"

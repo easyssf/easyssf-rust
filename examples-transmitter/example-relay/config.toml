@@ -1,0 +1,55 @@
+# The configuration of the relay example: a receiver of an identity provider and a transmitter
+# for the services behind it, in one application.
+
+[server]
+# SERVER_PORT overrides the port. The application takes the place of example-oidc-client of
+# ../../examples-receiver, as the client of that name and on its port, so that the realm of the
+# Keycloak there needs no change. Do not run the two at the same time.
+port = ${SERVER_PORT:8082}
+
+# Upstream: the application is a receiver of its identity provider, as example-oidc-client is
+[easyssf.receiver]
+transmitter-issuer = "${KEYCLOAK_ISSUER:http://localhost:8080/realms/ssf-demo}"
+
+[easyssf.receiver.stream]
+management = "receiver"
+events-requested = ["CaepSessionRevoked", "CaepCredentialChange"]
+description = "example-relay"
+
+[easyssf.receiver.push]
+endpoint-path = "/ssf/push"
+# how Keycloak (in Docker) reaches the push endpoint, as 'ssf.validPushUrls' of the client allows
+delivery-endpoint-url = "${SSF_PUSH_URL:http://host.docker.internal:8082/ssf/push}"
+expected-auth-header = "Bearer example-oidc-client-push-secret"
+
+# the service account of the client manages the stream
+[easyssf.receiver.oauth2]
+token-uri = "${KEYCLOAK_ISSUER:http://localhost:8080/realms/ssf-demo}/protocol/openid-connect/token"
+client-id = "example-oidc-client"
+client-secret = "${KEYCLOAK_CLIENT_SECRET:example-oidc-client-secret}"
+scopes = ["ssf.read", "ssf.manage"]
+
+# The application logs nobody in, so it has no sessions to end: what the defaults would do with
+# the two events is switched off, and the relay is the handler
+[easyssf.receiver.event-actions]
+CaepSessionRevoked = "ignore"
+CaepCredentialChange = "ignore"
+
+# Downstream: the same application is a transmitter, with an issuer of its own. Its receivers are
+# the services behind it, which the identity provider does not know and need not reach. The
+# table of the examples, see example-transmitter/config.toml
+[transmitter]
+issuer = "${BASE_URL:http://localhost:8082}"
+# what it passes on; an event of another type is received and stays here
+events-supported = ["CaepSessionRevoked", "CaepCredentialChange"]
+# the services of this example are on the same machine and have no certificate: a service that
+# wants its SETs pushed gets them without TLS. Not for production
+insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
+
+[transmitter.receiver]
+name = "example-resource-server"
+access-token = "${RESOURCE_SERVER_TOKEN:example-resource-server-token}"
+
+[transmitter.outbox]
+max-attempts = 4
+backoff = ["2s", "10s", "1m"]

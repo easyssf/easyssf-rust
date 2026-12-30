@@ -544,6 +544,11 @@ client on axum that receive events from a Keycloak transmitter (with the Docker 
 Keycloak), and a SCIM provisioning example that mirrors `Users` from SCIM Events against the
 in-process `TestTransmitter`. See [`examples-receiver/README.md`](examples-receiver/README.md).
 
+[`examples-transmitter/`](examples-transmitter) has applications on the unpublished
+`easyssf-transmitter`: a transmitter and nothing else, a transmitter for the events of the OpenID
+WISE profile (a draft), and a relay that is a receiver and a transmitter in one. See
+[`examples-transmitter/README.md`](examples-transmitter/README.md).
+
 ## Build
 
 ```sh
