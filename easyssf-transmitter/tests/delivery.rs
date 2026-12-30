@@ -36,9 +36,11 @@ async fn publish(transmitter: &SsfTransmitter) -> String {
     jtis[0].clone()
 }
 
-fn statuses(transmitter: &SsfTransmitter, stream_id: &str) -> Vec<SsfOutboxStatus> {
+async fn statuses(transmitter: &SsfTransmitter, stream_id: &str) -> Vec<SsfOutboxStatus> {
     transmitter
         .outbox_entries(stream_id)
+        .await
+        .unwrap()
         .iter()
         .map(|entry| entry.status)
         .collect()
@@ -68,7 +70,7 @@ async fn event_goes_to_the_streams_that_have_the_subject_and_the_event_type() {
     // an event type the stream does not deliver
     let disabled = SsfGenericEvent::of("RiscAccountDisabled", None).unwrap();
     assert!(transmitter.publish(&disabled, &alice()).await.unwrap().is_empty());
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
 
     let jti = publish(&transmitter).await;
     let response = poll(&endpoints, &stream_id, json!({})).await;
@@ -112,7 +114,7 @@ async fn set_larger_than_the_transmitter_allows_is_refused() {
     .unwrap();
     let error = transmitter.publish(&large, &alice()).await.unwrap_err();
     assert!(matches!(error, SsfPublishError::TooLarge { max: 1000, .. }), "{error}");
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
     publish(&transmitter).await;
 }
 
@@ -234,7 +236,7 @@ async fn event_published_under_an_idempotency_key_is_the_same_set_however_often_
     let first = transmitter.publish_with(logout()).await.unwrap();
     let again = transmitter.publish_with(logout()).await.unwrap();
     assert_eq!(first, again);
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 1);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 1);
     // the jti tells nothing of the key
     assert_eq!(first[0].len(), 64);
     assert!(!first[0].contains("logout"));
@@ -242,7 +244,7 @@ async fn event_published_under_an_idempotency_key_is_the_same_set_however_often_
     poll(&endpoints, &stream_id, json!({})).await;
     poll(&endpoints, &stream_id, json!({ "ack": first })).await;
     assert_eq!(transmitter.publish_with(logout()).await.unwrap(), first);
-    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Delivered]);
+    assert_eq!(statuses(&transmitter, &stream_id).await, [SsfOutboxStatus::Delivered]);
     // another key, another event type: another SET
     let other_key = SsfPublication::of(&session_revoked(), &alice()).idempotency_key("logout-session-2");
     assert_ne!(transmitter.publish_with(other_key).await.unwrap(), first);
@@ -301,7 +303,7 @@ async fn poll_request_that_is_refused_has_acknowledged_nothing() {
         assert_eq!(response.status, 400, "{request}");
         assert_eq!(json_of(&response)["err"], "invalid_request");
     }
-    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Pending]);
+    assert_eq!(statuses(&transmitter, &stream_id).await, [SsfOutboxStatus::Pending]);
     // a stream that is pushed to has no poll endpoint
     let pushed = common::endpoints(&common::transmitter());
     let pushed_stream = create_stream(&pushed, push_delivery()).await;
@@ -348,7 +350,7 @@ async fn polled_sets_are_handed_out_until_acknowledged_and_not_again_once_an_err
     .await;
     assert_eq!(jtis(&response), std::slice::from_ref(&third));
     assert_eq!(response["moreAvailable"], false);
-    let entries = transmitter.outbox_entries(&stream_id);
+    let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
     assert_eq!(entries[0].status, SsfOutboxStatus::Delivered);
     assert_eq!(entries[1].status, SsfOutboxStatus::DeadLetter);
     assert_eq!(entries[1].dead_letter_cause, Some(SsfDeadLetterCause::ReceiverError));
@@ -385,7 +387,7 @@ async fn paused_stream_holds_its_events_and_a_disabled_one_drops_them() {
     set_status("paused").await;
     let during = publish(&transmitter).await;
     assert_eq!(
-        statuses(&transmitter, &stream_id),
+        statuses(&transmitter, &stream_id).await,
         [SsfOutboxStatus::Held, SsfOutboxStatus::Held]
     );
     // a paused stream hands out nothing
@@ -398,7 +400,7 @@ async fn paused_stream_holds_its_events_and_a_disabled_one_drops_them() {
 
     // a disabled stream keeps nothing, and gets nothing
     set_status("disabled").await;
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
     assert!(
         transmitter
             .publish(&session_revoked(), &alice())
@@ -409,7 +411,7 @@ async fn paused_stream_holds_its_events_and_a_disabled_one_drops_them() {
     // a verification that is asked for is answered and not sent
     let verify = call(&endpoints, "POST", "/verify", Some(json!({ "stream_id": stream_id }))).await;
     assert_eq!(verify.status, 204);
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
     set_status("enabled").await;
     assert!(jtis(&poll(&endpoints, &stream_id, json!({})).await).is_empty());
     let after = publish(&transmitter).await;
@@ -459,7 +461,7 @@ async fn stream_whose_status_the_transmitter_set_hands_out_the_event_that_says_s
         .set_stream_status(&stream_id, SsfStreamState::Paused, None)
         .await
         .unwrap();
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 2);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 2);
 
     // disabled: what waited is dropped, and the event that says so is handed out
     transmitter
@@ -474,6 +476,8 @@ async fn stream_whose_status_the_transmitter_set_hands_out_the_event_that_says_s
     assert!(
         !transmitter
             .outbox_entries(&stream_id)
+            .await
+            .unwrap()
             .iter()
             .any(|entry| entry.jti == waiting)
     );
@@ -534,7 +538,7 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_handed_
     let endpoints = endpoints(&transmitter);
     let stream_id = create_stream(&endpoints, poll_delivery()).await;
     // the publisher reads its stream
-    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    let read_before = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     assert_eq!(read_before.generation(), 0);
     for status in ["disabled", "enabled"] {
         call(
@@ -545,7 +549,15 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_handed_
         )
         .await;
     }
-    assert_eq!(transmitter.event_stream(&stream_id).unwrap().generation(), 1);
+    assert_eq!(
+        transmitter
+            .event_stream(&stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation(),
+        1
+    );
     // and queues its SETs only now, for the stream as it read it
     let payload = Map::new();
     let subject = subjects::opaque("session-1");
@@ -561,7 +573,7 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_handed_
     }
     let fresh = publish(&transmitter).await;
     let also_fresh = publish(&transmitter).await;
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 5);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 5);
     // a receiver that asks for one SET gets the first that is of the stream as it is: the poll
     // reads again for the places the dropped SETs took
     let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await;
@@ -570,6 +582,8 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_handed_
     // the SETs of before are dropped, not kept
     let left: Vec<String> = transmitter
         .outbox_entries(&stream_id)
+        .await
+        .unwrap()
         .iter()
         .map(|entry| entry.jti.clone())
         .collect();
@@ -586,7 +600,7 @@ async fn poll_reads_again_a_bounded_number_of_times() {
     let transmitter = transmitter();
     let endpoints = endpoints(&transmitter);
     let stream_id = create_stream(&endpoints, poll_delivery()).await;
-    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    let read_before = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     for status in ["disabled", "enabled"] {
         call(
             &endpoints,
@@ -607,7 +621,7 @@ async fn poll_reads_again_a_bounded_number_of_times() {
     // four reads of one place each: four of the six are dropped, and the answer is empty
     let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await;
     assert!(jtis(&response).is_empty());
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 3);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 3);
     assert_eq!(response["moreAvailable"], true);
     // the next poll finds the SET
     assert_eq!(
@@ -622,7 +636,7 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_pushed(
     let transmitter = transmitter_with(settings(), &receiver);
     let endpoints = endpoints(&transmitter);
     let stream_id = create_stream(&endpoints, push_delivery()).await;
-    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    let read_before = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     for status in ["disabled", "enabled"] {
         call(
             &endpoints,
@@ -647,7 +661,7 @@ async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_pushed(
     assert_eq!((summary.delivered, summary.given_up), (1, 1));
     assert_eq!(receiver.pushed(), 1);
     assert_eq!(claims_of(receiver.requests()[0].body.as_deref().unwrap())["jti"], fresh);
-    let entries = transmitter.outbox_entries(&stream_id);
+    let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
     assert_eq!(entries[0].jti, stale);
     assert_eq!(entries[0].dead_letter_cause, Some(SsfDeadLetterCause::Orphaned));
     assert_eq!(
@@ -663,7 +677,7 @@ async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_p
     let transmitter = transmitter();
     let endpoints = endpoints(&transmitter);
     let stream_id = create_stream(&endpoints, poll_delivery()).await;
-    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    let read_before = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     call(
         &endpoints,
         "POST",
@@ -680,7 +694,7 @@ async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_p
         )
         .await
         .unwrap();
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
     // and for one that was paused meanwhile, it is held
     call(
         &endpoints,
@@ -689,7 +703,7 @@ async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_p
         Some(json!({ "stream_id": stream_id, "status": "enabled" })),
     )
     .await;
-    let read_enabled = transmitter.event_stream(&stream_id).unwrap();
+    let read_enabled = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     call(
         &endpoints,
         "POST",
@@ -706,9 +720,9 @@ async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_p
         )
         .await
         .unwrap();
-    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Held]);
+    assert_eq!(statuses(&transmitter, &stream_id).await, [SsfOutboxStatus::Held]);
     // a stream that was deleted meanwhile keeps nothing
-    let read_paused = transmitter.event_stream(&stream_id).unwrap();
+    let read_paused = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     call(&endpoints, "DELETE", &format!("/streams?stream_id={stream_id}"), None).await;
     transmitter
         .dispatch(
@@ -719,7 +733,7 @@ async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_p
         )
         .await
         .unwrap();
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
 }
 
 // ---- push delivery
@@ -741,7 +755,7 @@ async fn set_is_pushed_to_the_endpoint_of_its_stream_with_the_header_the_receive
     assert_eq!(request.header("Accept"), Some("application/json"));
     assert_eq!(request.header("Authorization"), Some("Bearer push-secret"));
     assert_eq!(claims_of(request.body.as_deref().unwrap())["jti"], jti);
-    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Delivered]);
+    assert_eq!(statuses(&transmitter, &stream_id).await, [SsfOutboxStatus::Delivered]);
     // delivered: not pushed again
     assert_eq!(transmitter.drain_now().await, Default::default());
     assert_eq!(receiver.pushed(), 1);
@@ -757,7 +771,7 @@ async fn set_the_receiver_refuses_is_given_up_and_not_pushed_again() {
     let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
     publish(&transmitter).await;
     assert_eq!(transmitter.drain_now().await.given_up, 1);
-    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(entry.status, SsfOutboxStatus::DeadLetter);
     assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::Refused));
     assert_eq!(
@@ -801,7 +815,7 @@ async fn failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_a
             attempt + 2
         );
     }
-    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(entry.attempts, 9);
     assert_eq!(entry.status, SsfOutboxStatus::DeadLetter);
     assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::AttemptsExhausted));
@@ -810,10 +824,10 @@ async fn failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_a
     transmitter.drain_now().await;
     assert_eq!(receiver.pushed(), 9);
     // kept for whoever operates the transmitter, for a week
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 1);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 1);
     clock.advance(Duration::from_secs(7 * 24 * 3600));
     transmitter.drain_now().await;
-    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -834,7 +848,7 @@ async fn receiver_that_asks_to_wait_is_waited_for_and_no_attempt_is_counted() {
     assert_eq!(summary.deferred, 1);
     // a receiver that cannot take a SET is tried once per look, not once per SET
     assert_eq!(receiver.pushed(), 1);
-    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!((entry.attempts, entry.status), (0, SsfOutboxStatus::Pending));
     clock.advance(Duration::from_secs(119));
     // the second SET was not put off itself: it is tried, and put off as well
@@ -858,7 +872,9 @@ async fn receiver_that_asks_to_wait_is_waited_for_and_no_attempt_is_counted() {
     let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
     publish(&transmitter).await;
     transmitter.drain_now().await;
-    let next = transmitter.outbox_entries(&stream_id)[0].next_attempt_at.unwrap();
+    let next = transmitter.outbox_entries(&stream_id).await.unwrap()[0]
+        .next_attempt_at
+        .unwrap();
     assert!(next.duration_since(std::time::SystemTime::now()).unwrap() <= Duration::from_secs(3600));
 }
 
@@ -869,7 +885,7 @@ async fn receiver_that_cannot_be_reached_is_tried_again() {
     let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
     publish(&transmitter).await;
     assert_eq!(transmitter.drain_now().await.retried, 1);
-    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(entry.attempts, 1);
     assert!(entry.last_error.as_deref().unwrap().contains("cannot be reached"));
 }
@@ -893,7 +909,7 @@ async fn set_for_an_endpoint_the_transmitter_no_longer_pushes_to_is_given_up() {
     allowed.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(transmitter.drain_now().await.given_up, 1);
     assert_eq!(receiver.pushed(), 0);
-    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(
         entry.last_error.as_deref(),
         Some("the push endpoint is not allowed: the host is not one of this receiver")

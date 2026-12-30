@@ -13,6 +13,9 @@ pub enum SsfTransmitterErrorReason {
     Conflict,
     /// 429: asked too often, see [`SsfTransmitterError::retry_after`].
     TooManyRequests,
+    /// 503: what the transmitter keeps its state in did not answer; the request changed nothing
+    /// it could not finish.
+    Unavailable,
 }
 
 impl SsfTransmitterErrorReason {
@@ -23,6 +26,7 @@ impl SsfTransmitterErrorReason {
             Self::NotFound => 404,
             Self::Conflict => 409,
             Self::TooManyRequests => 429,
+            Self::Unavailable => 503,
         }
     }
 
@@ -33,6 +37,7 @@ impl SsfTransmitterErrorReason {
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::TooManyRequests => "too_many_requests",
+            Self::Unavailable => "temporarily_unavailable",
         }
     }
 }
@@ -60,6 +65,15 @@ impl SsfTransmitterError {
         Self::new(SsfTransmitterErrorReason::InvalidRequest, message)
     }
 
+    /// A store failed: logged with what it said, which the receiver is not told.
+    pub(crate) fn unavailable(what: &str, error: &(dyn std::error::Error + 'static)) -> Self {
+        tracing::error!(error, "{what}");
+        Self::new(
+            SsfTransmitterErrorReason::Unavailable,
+            "The transmitter cannot answer right now",
+        )
+    }
+
     pub(crate) fn not_found() -> Self {
         Self::new(SsfTransmitterErrorReason::NotFound, "There is no such stream")
     }
@@ -80,6 +94,13 @@ impl SsfTransmitterError {
     /// When the receiver may ask again, for [`SsfTransmitterErrorReason::TooManyRequests`].
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
+    }
+}
+
+/// A store that failed: the request is refused as one the transmitter cannot answer right now.
+impl From<easyssf_core::BoxError> for SsfTransmitterError {
+    fn from(error: easyssf_core::BoxError) -> Self {
+        Self::unavailable("A store of the transmitter failed", &*error)
     }
 }
 

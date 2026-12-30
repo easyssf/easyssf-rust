@@ -93,11 +93,11 @@ fn alice() -> SsfSubject {
 }
 
 async fn registered(transmitter: &SsfTransmitter) -> String {
-    eventually(Duration::from_secs(3), "the receiver registers its stream", || {
-        !transmitter.event_streams().is_empty()
+    until("the receiver registers its stream", || async {
+        !transmitter.event_streams().await.unwrap().is_empty()
     })
     .await;
-    transmitter.event_streams()[0].stream_id().to_owned()
+    transmitter.event_streams().await.unwrap()[0].stream_id().to_owned()
 }
 
 #[tokio::test]
@@ -108,7 +108,7 @@ async fn receiver_registers_its_stream_polls_verifies_and_acknowledges() {
     let receiver = receiver(&endpoints, &handled, "poll");
     receiver.start();
     let stream_id = registered(&transmitter).await;
-    let stream = transmitter.event_stream(&stream_id).unwrap();
+    let stream = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     assert_eq!(stream.receiver(), RECEIVER);
     assert!(!stream.is_push());
     assert_eq!(
@@ -118,18 +118,15 @@ async fn receiver_registers_its_stream_polls_verifies_and_acknowledges() {
 
     let event = SsfGenericEvent::of("CaepSessionRevoked", None).unwrap();
     let jtis = transmitter.publish(&event, &alice()).await.unwrap();
-    eventually(Duration::from_secs(3), "the receiver handles the SET", || {
-        handled.jtis() == jtis
-    })
-    .await;
+    until("the receiver handles the SET", || async { handled.jtis() == jtis }).await;
     // signed by the transmitter, verified with its keys, with the subject as it was published
     let context = handled.0.lock().unwrap()[0].clone();
     assert_eq!(context.event_token().issuer(), ISSUER);
     assert_eq!(context.subject().session_id(), Some("session-1"));
     assert_eq!(context.subject().subject(), Some("alice"));
     // acknowledged: delivered, and not handed out again
-    eventually(Duration::from_secs(3), "the receiver acknowledges the SET", || {
-        transmitter.outbox_entries(&stream_id)[0].status == SsfOutboxStatus::Delivered
+    until("the receiver acknowledges the SET", || async {
+        transmitter.outbox_entries(&stream_id).await.unwrap()[0].status == SsfOutboxStatus::Delivered
     })
     .await;
     // a transmitter speaks for its own issuer only: this one is not the issuer of the subject,
@@ -152,7 +149,7 @@ async fn receiver_registers_its_stream_polls_verifies_and_acknowledges() {
         .await
         .unwrap();
     assert!(verification.is_pending());
-    eventually(Duration::from_secs(3), "the verification event arrives", || {
+    until("the verification event arrives", || async {
         !verification.is_pending()
     })
     .await;
@@ -173,7 +170,7 @@ async fn transmitter_pushes_to_the_receiver_which_verifies_and_handles() {
     receiver.start();
     transmitter.start();
     let stream_id = registered(&transmitter).await;
-    assert!(transmitter.event_stream(&stream_id).unwrap().is_push());
+    assert!(transmitter.event_stream(&stream_id).await.unwrap().unwrap().is_push());
     // the stream is known to the receiver, with its audience
     eventually(Duration::from_secs(3), "the receiver knows its stream", || {
         receiver.transmitters().all()[0].receiver_stream().stream_id().is_some()
@@ -182,12 +179,12 @@ async fn transmitter_pushes_to_the_receiver_which_verifies_and_handles() {
 
     let event = SsfGenericEvent::of("CaepSessionRevoked", None).unwrap();
     let jtis = transmitter.publish(&event, &alice()).await.unwrap();
-    eventually(Duration::from_secs(3), "the receiver handles the pushed SET", || {
+    until("the receiver handles the pushed SET", || async {
         handled.jtis() == jtis
     })
     .await;
-    eventually(Duration::from_secs(3), "the push is recorded", || {
-        transmitter.outbox_entries(&stream_id)[0].status == SsfOutboxStatus::Delivered
+    until("the push is recorded", || async {
+        transmitter.outbox_entries(&stream_id).await.unwrap()[0].status == SsfOutboxStatus::Delivered
     })
     .await;
     transmitter.stop().await;
@@ -224,11 +221,11 @@ async fn set_the_receiver_rejects_is_given_up_by_the_transmitter() {
     let refused = easyssf_transmitter::SsfPublication::of(&event, &alice()).transaction_id("refused");
     transmitter.publish_with(refused).await.unwrap();
     let accepted = transmitter.publish(&event, &alice()).await.unwrap();
-    eventually(Duration::from_secs(3), "the receiver reports the SET", || {
-        transmitter.outbox_entries(&stream_id)[0].status == SsfOutboxStatus::DeadLetter
+    until("the receiver reports the SET", || async {
+        transmitter.outbox_entries(&stream_id).await.unwrap()[0].status == SsfOutboxStatus::DeadLetter
     })
     .await;
-    let entry = transmitter.outbox_entries(&stream_id)[0].clone();
+    let entry = transmitter.outbox_entries(&stream_id).await.unwrap()[0].clone();
     assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::ReceiverError));
     assert!(
         entry.last_error.as_deref().unwrap().contains("access_denied"),

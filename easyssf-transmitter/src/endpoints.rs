@@ -42,6 +42,13 @@ pub struct SsfEndpointRequest {
     pub url: Url,
     /// The `Authorization` header, if any.
     pub authorization: Option<String>,
+    /// The `DPoP` header (RFC 9449, section 4.1), if any: the proof of a request with a token
+    /// that is bound to a key. The values of several such headers with a comma between them.
+    pub dpop: Option<String>,
+    /// The certificate the client presented in the TLS handshake, in DER, if whatever ends TLS
+    /// hands one over: for a token that is bound to it (RFC 8705). Only from where the
+    /// application trusts it, not from a header any caller can send.
+    pub client_certificate: Option<Vec<u8>>,
     /// The body, if any.
     pub body: Option<String>,
 }
@@ -53,8 +60,22 @@ impl SsfEndpointRequest {
             method: method.to_ascii_uppercase(),
             url,
             authorization: None,
+            dpop: None,
+            client_certificate: None,
             body: None,
         }
+    }
+
+    /// The request with a `DPoP` header.
+    pub fn with_dpop(mut self, dpop: Option<&str>) -> Self {
+        self.dpop = dpop.map(str::to_owned);
+        self
+    }
+
+    /// The request with the certificate of the client, in DER.
+    pub fn with_client_certificate(mut self, certificate: Option<&[u8]>) -> Self {
+        self.client_certificate = certificate.map(<[u8]>::to_vec);
+        self
     }
 
     /// The request with an `Authorization` header.
@@ -235,6 +256,8 @@ impl SsfTransmitterEndpoints {
                 method,
                 url: &request.url,
                 authorization: request.authorization.as_deref(),
+                dpop: request.dpop.as_deref(),
+                client_certificate: request.client_certificate.as_deref(),
             })
             .await;
         let (receiver, access) = match authentication {
@@ -296,7 +319,7 @@ impl SsfTransmitterEndpoints {
         Ok(match (target, method) {
             (Target::Configuration, "GET") => match queried {
                 Some(stream_id) => {
-                    let stream = transmitter.stream_configuration(receiver, Some(&stream_id))?;
+                    let stream = transmitter.stream_configuration(receiver, Some(&stream_id)).await?;
                     SsfEndpointResponse::json(200, &claims(stream.claims().clone()))
                 }
                 // SSF 1.0, section 8.1.1.2: without a stream_id all streams of the receiver, an
@@ -306,6 +329,7 @@ impl SsfTransmitterEndpoints {
                     &Value::Array(
                         transmitter
                             .stream_configurations(receiver)
+                            .await?
                             .iter()
                             .map(|stream| claims(stream.claims().clone()))
                             .collect(),
@@ -324,7 +348,7 @@ impl SsfTransmitterEndpoints {
                 let stream_id = string(&body, "stream_id")?;
                 // members the transmitter supplies may come back, but they have to match (SSF
                 // 1.0, sections 8.1.1.3 and 8.1.1.4)
-                let existing = transmitter.stream_configuration(receiver, stream_id)?;
+                let existing = transmitter.stream_configuration(receiver, stream_id).await?;
                 if let Some(mismatch) = existing.mismatch_of_transmitter_supplied(&body) {
                     return Err(SsfTransmitterError::invalid(format!("{mismatch} does not match")));
                 }
@@ -342,7 +366,7 @@ impl SsfTransmitterEndpoints {
             }
             (Target::Configuration, _) => SsfEndpointResponse::method_not_allowed("GET, POST, PATCH, PUT, DELETE"),
             (Target::Status, "GET") => {
-                let status = transmitter.stream_status(receiver, queried.as_deref())?;
+                let status = transmitter.stream_status(receiver, queried.as_deref()).await?;
                 SsfEndpointResponse::json(200, &claims(status.claims()))
             }
             (Target::Status, "POST") => {
@@ -366,11 +390,11 @@ impl SsfTransmitterEndpoints {
                 let stream_id = string(&body, "stream_id")?;
                 if matches!(target, Target::AddSubject) {
                     // SSF 1.0, section 8.1.3.2: 200 for an added subject
-                    transmitter.add_subject(receiver, stream_id, subject)?;
+                    transmitter.add_subject(receiver, stream_id, subject).await?;
                     SsfEndpointResponse::empty(200)
                 } else {
                     // SSF 1.0, section 8.1.3.3: 204 for a removed subject
-                    transmitter.remove_subject(receiver, stream_id, subject)?;
+                    transmitter.remove_subject(receiver, stream_id, subject).await?;
                     SsfEndpointResponse::empty(204)
                 }
             }
@@ -421,6 +445,8 @@ impl SsfHttpClient for SsfTransmitterEndpoints {
             .handle(SsfEndpointRequest {
                 method: request.method.to_ascii_uppercase(),
                 authorization: request.header("Authorization").map(str::to_owned),
+                dpop: request.header("DPoP").map(str::to_owned),
+                client_certificate: None,
                 url: request.url,
                 body: request.body,
             })

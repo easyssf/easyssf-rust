@@ -15,8 +15,13 @@ What it does:
   add and remove subjects, and ask for a verification event (section 8.1). Requests are read
   with the strict parser of the core, `SsfStreamRequest::parse`, which names the member it
   refuses;
-- authenticates receivers by a fixed bearer token or by a JWT access token (RFC 9068), with read
-  or manage access (`ssf.read`, `ssf.manage`, CAEP Interoperability Profile 1.0, section 2.7);
+- authenticates receivers by a fixed bearer token or by a JWT access token (RFC 9068), also one
+  that is bound to a certificate or a key (RFC 8705, DPoP of RFC 9449), with read or manage
+  access (`ssf.read`, `ssf.manage`, CAEP Interoperability Profile 1.0, section 2.7);
+- knows what a receiver may get, how and where, by its registration, and which subjects stand for
+  another, a trust domain for its workloads;
+- keeps its streams, their subjects and its outbox in memory or, with
+  [`easyssf-transmitter-sqlx`](../easyssf-transmitter-sqlx), in a database;
 - signs one SET per event and stream (RFC 8417), typed `secevent+jwt`, and delivers it **polled**
   (RFC 8936) or **pushed** (RFC 8935) through an outbox.
 
@@ -75,9 +80,39 @@ reading the configuration and the status of its streams and for polling them, `M
   with one of its keys and an asymmetric algorithm, typed `at+jwt` or `application/at+jwt` (`JWT`
   or no type as older authorization servers have it), has its issuer and an `exp`, which is
   required, and names its client, which is the receiver. Only a token the client got for itself
-  is taken unless told otherwise, and a token that is bound to a certificate or a key (`cnf`) is
-  refused, as this authenticator cannot tell that its holder presents it.
+  is taken unless told otherwise.
 - `AnyOfSsfReceiverAuthenticator` for several.
+
+**Bound tokens.** A token that names its holder in `cnf` is taken from that holder only. One that
+is bound to a client certificate (RFC 8705, `cnf.x5t#S256`) comes with that certificate in the TLS
+handshake: whatever ends TLS hands it over in `SsfEndpointRequest::with_client_certificate`, in
+DER, and only from where the application trusts it, not from a header any caller can send. One
+that is bound to a key (DPoP, RFC 9449, `cnf.jkt`) comes with the `DPoP` scheme and a proof for
+the request in `SsfEndpointRequest::with_dpop`, which
+`JwtSsfReceiverAuthenticator::with_dpop_proof_verifier(JwtSsfDpopProofVerifier::new())` verifies:
+a `dpop+jwt` signed with the RSA or EC key it names, for the method and the URL of the request,
+made in the last minute, for this token (`ath`), and not seen before. Without a verifier a token
+that is bound to a key is refused. A member of `cnf` that is no confirmation method is left aside
+(Keycloak writes `kc-jkt-type`); a token that names another method of RFC 7800 (`jwk`, `jwe`,
+`kid`, `jku`, `osc`) is refused. The transmitter gives out no nonce, and the proofs it has seen
+are remembered in memory, for one instance.
+
+**Receivers that are known.** A `SsfReceiverRegistration` says what a receiver may have: the
+client it is, the audience of its SETs, the event types it may get of the ones the transmitter
+supports, the delivery methods it may ask for, where it may be pushed to (`https://rx.example/*`),
+how often it may ask for a verification, and the most it may do. The transmitter reads it from an
+`SsfReceiverRegistrationStore` (`SsfTransmitterBuilder::receiver_registration_store`) when a
+stream is created or changed and again before every push; a receiver without one gets what every
+receiver gets. `JwtSsfReceiverAuthenticator::with_receiver_registrations` makes a client the
+receiver of its registration, with the less of what its token and its registration allow, and
+`configured_clients_only()` leaves the others with a good token that is not for the transmitter.
+
+**Subjects that stand for another.** SSF 1.0 matches a subject with itself, and a complex subject
+with its members. `SsfTransmitterBuilder::subject_matcher(SsfUriOriginSubjectMatcher)` lets a
+`uri` subject without a path, a trust domain, stand for every `uri` subject under it:
+a receiver that added `wimse://trust.example.com` gets the events of
+`wimse://trust.example.com/workload/payment`. A closure names other subjects, a tenant for its
+users for instance.
 
 ## Delivery
 
@@ -157,19 +192,26 @@ streams that were missed.
 
 ## Limits, and what the Java transmitter has that this one has not
 
-- **Everything is in memory**: streams and undelivered SETs are gone with the process. There are
-  no store traits yet, and no stores for a database; that is the second step.
-- **Publishing inside a transaction of the application** is not there for that reason: nothing is
-  queued with a transaction, so there is no push after a commit to wait for. What it needs is in
-  place: the SET is queued before it is pushed, and what a failure leaves behind is picked up by
+- **In memory unless it is given stores**: `SsfStreamStore`, `SsfStreamSubjectStore`,
+  `SsfOutboxStore` and `SsfReceiverRegistrationStore` are in memory by default, and streams and
+  undelivered SETs are gone with the process then.
+  [`easyssf-transmitter-sqlx`](../easyssf-transmitter-sqlx) has them on a database, with the
+  schema and the migrations of the Java library. A store that fails makes the transmitter answer
+  503 and leave what it was delivering for its next look. The signing key is not kept: a
+  transmitter that is to keep its key over a restart is given one.
+- **Several instances** on one database hand each SET that is due to one of them, but nothing
+  keeps two of them from changing the same stream at the same moment.
+- **Publishing inside a transaction of the application** is not there: a store does not take
+  part in a transaction of the caller, so there is no push after a commit to wait for. The SET
+  is queued before it is pushed, and what a failure leaves behind is picked up by
   `reconcile_streams()`.
 - **One stream per receiver**, a second `POST` is answered with 409.
-- No registrations of receivers (what a receiver may get, where it may be pushed to, how its
-  stream starts), no legacy profile of the SSE drafts: a delivery method named as the drafts did
-  is refused.
-- No access tokens bound to a certificate or a key (RFC 8705, RFC 9449), no token introspection.
-- No mappers for subjects and payloads, no event filter, no subject matcher: a stream gets the
-  subject and the payload as they are published.
+- A registration does not say how a stream starts, when it is given up for inactivity, or that
+  a verification goes out whatever the status, as the one of the Java library does. No legacy
+  profile of the SSE drafts: a delivery method named as the drafts did is refused.
+- No token introspection, and no nonce for DPoP proofs.
+- No mappers for subjects and payloads and no event filter: a stream gets the subject and the
+  payload as they are published.
 - No inactivity timeout, no verification after creation, no metrics, no tracing, no operator API
   beyond `outbox_entries`, no change of the signing key while SETs are on their way.
 - A `Retry-After` that is a date is not read; the push is tried again with the backoff.

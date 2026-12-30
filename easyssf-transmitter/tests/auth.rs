@@ -43,12 +43,12 @@ fn token(key: &TestSigningKey, claims: &Map<String, Value>) -> String {
 async fn authenticate(authenticator: &JwtSsfReceiverAuthenticator, token: &str) -> SsfAuthentication {
     let url = Url::parse(&format!("{ISSUER}/streams")).unwrap();
     authenticator
-        .authenticate(SsfAuthenticationRequest {
-            issuer: ISSUER,
-            method: "GET",
-            url: &url,
-            authorization: Some(&format!("Bearer {token}")),
-        })
+        .authenticate(SsfAuthenticationRequest::new(
+            ISSUER,
+            "GET",
+            &url,
+            Some(&format!("Bearer {token}")),
+        ))
         .await
 }
 
@@ -188,12 +188,7 @@ async fn token_that_is_not_one_of_the_authorization_server_for_the_client_itself
         );
     }
     let url = Url::parse(&format!("{ISSUER}/streams")).unwrap();
-    let request = |authorization| SsfAuthenticationRequest {
-        issuer: ISSUER,
-        method: "GET",
-        url: &url,
-        authorization,
-    };
+    let request = |authorization| SsfAuthenticationRequest::new(ISSUER, "GET", &url, authorization);
     assert_eq!(
         authenticator.authenticate(request(None)).await,
         SsfAuthentication::Missing
@@ -352,7 +347,10 @@ async fn receiver_manages_its_stream_with_an_access_token() {
     let created = call_as(&endpoints, Some(&manage), "POST", "/streams", Some(stream)).await;
     assert_eq!(created.status, 201);
     // the receiver is the client of the token
-    assert_eq!(transmitter.event_streams()[0].receiver(), "receiver-client");
+    assert_eq!(
+        transmitter.event_streams().await.unwrap()[0].receiver(),
+        "receiver-client"
+    );
     assert_eq!(
         json_of(&call_as(&endpoints, Some(&read), "GET", "/streams", None).await)
             .as_array()

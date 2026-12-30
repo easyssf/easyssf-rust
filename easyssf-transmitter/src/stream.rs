@@ -24,6 +24,38 @@ pub struct SsfEventStream {
 }
 
 impl SsfEventStream {
+    /// A stream as a store kept it: the receiver it is of, the configuration the transmitter
+    /// returns, what the receiver supplied, its status, how often it was disabled, when it was
+    /// created and last changed, and when its receiver last asked for a verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of(
+        receiver: &str,
+        configuration: SsfStreamConfiguration,
+        request: SsfStreamRequest,
+        status: SsfStreamStatus,
+        generation: u64,
+        created_at: SystemTime,
+        updated_at: SystemTime,
+        verification_requested_at: Option<SystemTime>,
+    ) -> Self {
+        Self {
+            receiver: receiver.to_owned(),
+            configuration,
+            request,
+            status,
+            generation,
+            created_at,
+            updated_at,
+            verification_requested_at,
+        }
+    }
+
+    /// When the receiver last asked for a verification that was sent, for
+    /// [`min_verification_interval`](crate::SsfTransmitterSettings::min_verification_interval).
+    pub fn verification_requested_at(&self) -> Option<SystemTime> {
+        self.verification_requested_at
+    }
+
     /// The identifier of the stream.
     pub fn stream_id(&self) -> &str {
         self.configuration.stream_id().unwrap_or_default()

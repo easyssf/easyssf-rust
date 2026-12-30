@@ -4,15 +4,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use easyssf_core::http::{SsfHttpClient, SsfHttpRequest};
 use easyssf_core::uris;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
+use crate::dpop::SsfDpopProofVerifier;
 use crate::patterns;
+use crate::registration::SsfReceiverRegistrationStore;
 
 /// What a receiver may do at a transmitter (CAEP Interoperability Profile 1.0, section 2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,6 +54,26 @@ pub struct SsfAuthenticationRequest<'a> {
     pub url: &'a Url,
     /// The `Authorization` header, if any.
     pub authorization: Option<&'a str>,
+    /// The `DPoP` header (RFC 9449, section 4.1), if any; the values of several with a comma
+    /// between them, which is no proof.
+    pub dpop: Option<&'a str>,
+    /// The certificate the client presented in the TLS handshake, in DER (RFC 8705), if whatever
+    /// ends TLS for the application hands one over.
+    pub client_certificate: Option<&'a [u8]>,
+}
+
+impl<'a> SsfAuthenticationRequest<'a> {
+    /// A request with its `Authorization` header, without a proof and without a certificate.
+    pub fn new(issuer: &'a str, method: &'a str, url: &'a Url, authorization: Option<&'a str>) -> Self {
+        Self {
+            issuer,
+            method,
+            url,
+            authorization,
+            dpop: None,
+            client_certificate: None,
+        }
+    }
 }
 
 /// What an authenticator found.
@@ -91,6 +116,16 @@ impl SsfReceiverAuthenticator for Arc<dyn SsfReceiverAuthenticator> {
 /// The token of a `Bearer` authorization header (RFC 6750, section 2.1): `Err` with what the
 /// request is answered with if there is none.
 fn bearer_token(authorization: Option<&str>) -> Result<&str, SsfAuthentication> {
+    match access_token(authorization)? {
+        (false, token) => Ok(token),
+        (true, _) => Err(SsfAuthentication::Rejected),
+    }
+}
+
+/// The token of an authorization header, and whether it came with the `DPoP` scheme (RFC 9449,
+/// section 7.1) and not with `Bearer`: `Err` with what the request is answered with if there is
+/// none.
+fn access_token(authorization: Option<&str>) -> Result<(bool, &str), SsfAuthentication> {
     let Some(header) = authorization.filter(|header| !header.trim().is_empty()) else {
         return Err(SsfAuthentication::Missing);
     };
@@ -98,10 +133,11 @@ fn bearer_token(authorization: Option<&str>) -> Result<&str, SsfAuthentication> 
         return Err(SsfAuthentication::Rejected);
     };
     let token = token.trim();
-    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() {
+    let dpop = scheme.eq_ignore_ascii_case("DPoP");
+    if (!dpop && !scheme.eq_ignore_ascii_case("Bearer")) || token.is_empty() {
         return Err(SsfAuthentication::Rejected);
     }
-    Ok(token)
+    Ok((dpop, token))
 }
 
 /// One receiver with one fixed access token, compared in constant time. It may do everything
@@ -193,9 +229,15 @@ enum AccessTokenKeys {
 /// algorithm, is typed `at+jwt` or `application/at+jwt` (RFC 9068, section 2.1; `JWT` or no type
 /// as older authorization servers have it), has the issuer of the authorization server as `iss`,
 /// an `exp` that is not over, names its client (`client_id`, or `azp`), and, if an
-/// [audience](Self::with_audience) is expected, has it as `aud`. A token that is bound to a
-/// certificate or a key (`cnf`: RFC 8705, RFC 9449) is refused, as this authenticator cannot tell
-/// that it is presented by its holder.
+/// [audience](Self::with_audience) is expected, has it as `aud`.
+///
+/// **Bound tokens.** A token that names its holder in `cnf` is taken from that holder only: one
+/// bound to a client certificate (RFC 8705, `cnf.x5t#S256`) with that certificate in the TLS
+/// handshake ([`SsfAuthenticationRequest::client_certificate`]), one bound to a key (DPoP, RFC
+/// 9449, `cnf.jkt`) with the `DPoP` scheme and a proof for the request, which an
+/// [`SsfDpopProofVerifier`] verifies ([`with_dpop_proof_verifier`](Self::with_dpop_proof_verifier)).
+/// A token bound in a way that is not known here is refused, and so is one bound to a key where
+/// there is no such verifier.
 ///
 /// The receiver is the client of the token, and what it may do follows from its scopes (`scope`
 /// or `scp`): `ssf.manage` for everything, `ssf.read` for reading and polling, nothing
@@ -208,9 +250,22 @@ pub struct JwtSsfReceiverAuthenticator {
     audience: Option<String>,
     own_token_claims: Vec<(String, String)>,
     client_credentials_only: bool,
+    dpop_proof_verifier: Option<Arc<dyn SsfDpopProofVerifier>>,
+    registrations: Option<Arc<dyn SsfReceiverRegistrationStore>>,
+    configured_clients_only: bool,
 }
 
 impl JwtSsfReceiverAuthenticator {
+    /// RFC 8705, section 3.1.
+    const CERTIFICATE_THUMBPRINT: &'static str = "x5t#S256";
+    /// RFC 9449, section 6.1.
+    const KEY_THUMBPRINT: &'static str = "jkt";
+    /// The confirmation methods of the registry "JWT Confirmation Methods" (RFC 7800, section
+    /// 6.2) that are not checked here: a key or a reference to one (RFC 7800, sections 3.2 to
+    /// 3.5) and an OSCORE context (RFC 9203). A token that names one of them is bound in a way
+    /// that is not checked here, whatever else it names.
+    const OTHER_CONFIRMATION_METHODS: [&'static str; 5] = ["jwk", "jwe", "kid", "jku", "osc"];
+
     const ALGORITHMS: [Algorithm; 9] = [
         Algorithm::RS256,
         Algorithm::RS384,
@@ -269,7 +324,108 @@ impl JwtSsfReceiverAuthenticator {
             audience: None,
             own_token_claims: vec![("sub".to_owned(), "{client_id}".to_owned())],
             client_credentials_only: true,
+            dpop_proof_verifier: None,
+            registrations: None,
+            configured_clients_only: false,
         }
+    }
+
+    /// Where receivers are registered. A client that is registered there as a receiver of the
+    /// transmitter that is called has the name and at most the access of its
+    /// [registration](crate::SsfReceiverRegistration); a client that is not is a receiver of its client
+    /// identifier, with what its token allows.
+    pub fn with_receiver_registrations(mut self, registrations: impl SsfReceiverRegistrationStore) -> Self {
+        self.registrations = Some(Arc::new(registrations));
+        self
+    }
+
+    /// Only the clients that are registered as receivers may call the transmitter. A token of
+    /// another client, with whatever scopes, is then a good token that is not for the
+    /// transmitter. Off by default.
+    pub fn configured_clients_only(mut self) -> Self {
+        self.configured_clients_only = true;
+        self
+    }
+
+    /// What verifies the DPoP proof of a request (RFC 9449), a
+    /// [`JwtSsfDpopProofVerifier`](crate::JwtSsfDpopProofVerifier) for instance. Without it,
+    /// which is the default, a token that is bound to a key is refused.
+    pub fn with_dpop_proof_verifier(mut self, verifier: impl SsfDpopProofVerifier) -> Self {
+        self.dpop_proof_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// RFC 8705, section 3 and RFC 9449, section 7.1: a token that names its holder in `cnf` is
+    /// a token for that holder only, and a token that names none is a bearer token.
+    fn is_presented_by_its_holder(
+        &self,
+        token: &str,
+        confirmation: Option<&Value>,
+        dpop: bool,
+        request: &SsfAuthenticationRequest<'_>,
+    ) -> bool {
+        let confirmation = match confirmation {
+            // RFC 9449, section 7.1: the DPoP scheme is for tokens that are bound
+            None | Some(Value::Null) => return !dpop,
+            Some(Value::Object(confirmation)) if !confirmation.is_empty() => confirmation,
+            Some(_) => return false,
+        };
+        // bound in a way that cannot be checked here: by another confirmation method than the
+        // two, or by none that is known. A member that is no confirmation method says nothing
+        // of the holder and is left aside: Keycloak names what a jkt is for next to it
+        // ("kc-jkt-type": "DPoP")
+        let certificate_thumbprint = confirmation.get(Self::CERTIFICATE_THUMBPRINT);
+        let key_thumbprint = confirmation.get(Self::KEY_THUMBPRINT);
+        if Self::OTHER_CONFIRMATION_METHODS
+            .iter()
+            .any(|method| confirmation.contains_key(*method))
+            || (certificate_thumbprint.is_none() && key_thumbprint.is_none())
+        {
+            return false;
+        }
+        if let Some(thumbprint) = certificate_thumbprint {
+            let presented = match (thumbprint.as_str(), request.client_certificate) {
+                (Some(thumbprint), Some(certificate)) => {
+                    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(certificate));
+                    bool::from(digest.as_bytes().ct_eq(thumbprint.as_bytes()))
+                }
+                _ => false,
+            };
+            if !presented {
+                return false;
+            }
+        }
+        match key_thumbprint {
+            Some(thumbprint) => {
+                dpop && thumbprint
+                    .as_str()
+                    .is_some_and(|jkt| self.has_proof(token, jkt, request))
+            }
+            None => !dpop,
+        }
+    }
+
+    /// RFC 9449, section 7.1 with section 4.3: the request has one proof, made for its method
+    /// and URL and for this token, not seen before, and signed with the key the token is bound
+    /// to.
+    fn has_proof(&self, token: &str, key_thumbprint: &str, request: &SsfAuthenticationRequest<'_>) -> bool {
+        let (Some(verifier), Some(proof)) = (&self.dpop_proof_verifier, request.dpop) else {
+            return false;
+        };
+        if proof.trim().is_empty() || proof.contains(',') || !request.url.has_host() {
+            return false;
+        }
+        // without query and fragment, RFC 9449, section 4.2
+        let mut target_uri = request.url.clone();
+        target_uri.set_query(None);
+        target_uri.set_fragment(None);
+        let Some(verified) = verifier.verify(proof, request.method, target_uri.as_str(), Some(key_thumbprint)) else {
+            return false;
+        };
+        // checked here, whatever the verifier makes of the thumbprint it was given
+        let token_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(token));
+        crate::dpop::jwk_thumbprint(&verified.jwk).as_deref() == Some(key_thumbprint)
+            && verified.claims.get("ath").and_then(Value::as_str) == Some(token_hash.as_str())
     }
 
     /// Expects the tokens to be for the given audience (`aud`), the issuer of the transmitter
@@ -367,7 +523,7 @@ impl JwtSsfReceiverAuthenticator {
 #[async_trait]
 impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
     async fn authenticate(&self, request: SsfAuthenticationRequest<'_>) -> SsfAuthentication {
-        let token = match bearer_token(request.authorization) {
+        let (dpop, token) = match access_token(request.authorization) {
             Ok(token) => token,
             Err(refused) => return refused,
         };
@@ -383,9 +539,7 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
         if string("iss") != Some(self.issuer.as_str()) {
             return SsfAuthentication::Rejected;
         }
-        // bound to a certificate or a key (RFC 8705, RFC 9449): whether it is presented by its
-        // holder cannot be told here
-        if claims.contains_key("cnf") {
+        if !self.is_presented_by_its_holder(token, claims.get("cnf"), dpop, &request) {
             return SsfAuthentication::Rejected;
         }
         if let Some(expected) = &self.audience {
@@ -420,9 +574,32 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
         } else {
             SsfReceiverAccess::None
         };
-        SsfAuthentication::Authenticated {
-            receiver: client_id.to_owned(),
-            access,
+        let registration = match &self.registrations {
+            Some(registrations) => match registrations.find_by_client_id(request.issuer, client_id).await {
+                Ok(registration) => registration,
+                Err(error) => {
+                    // who the client is cannot be told: nobody, rather than somebody with
+                    // more than its registration allows
+                    tracing::error!(%error, "Could not read the registration of a receiver");
+                    return SsfAuthentication::Rejected;
+                }
+            },
+            None => None,
+        };
+        match registration {
+            // the less of what the token and the registration allow
+            Some(registration) => SsfAuthentication::Authenticated {
+                receiver: registration.name().to_owned(),
+                access: access.min(registration.registered_access()),
+            },
+            None => SsfAuthentication::Authenticated {
+                receiver: client_id.to_owned(),
+                access: if self.configured_clients_only {
+                    SsfReceiverAccess::None
+                } else {
+                    access
+                },
+            },
         }
     }
 }

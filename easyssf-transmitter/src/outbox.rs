@@ -1,12 +1,8 @@
 //! The SETs that wait for delivery and what became of them.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 use easyssf_core::SsfDeliveryMethod;
-
-use crate::settings::SsfOutboxSettings;
 
 /// What became of a SET in the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,7 +39,8 @@ pub enum SsfDeadLetterCause {
 /// A SET in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsfOutboxEntry {
-    pub(crate) id: u64,
+    /// What the outbox knows the entry by.
+    pub id: String,
     /// The stream the SET is for.
     pub stream_id: String,
     /// How it is delivered.
@@ -74,237 +71,120 @@ pub struct SsfOutboxEntry {
 }
 
 impl SsfOutboxEntry {
-    fn waits(&self) -> bool {
+    /// Whether the SET still waits, to be delivered or for its stream to be enabled again.
+    pub fn waits(&self) -> bool {
         matches!(self.status, SsfOutboxStatus::Pending | SsfOutboxStatus::Held)
     }
 }
 
-/// The outbox, in memory: gone with the process.
-#[derive(Default)]
-pub(crate) struct Outbox {
-    entries: Mutex<Entries>,
+/// What became of a push, for the entry of the SET.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsfOutboxUpdate {
+    /// The receiver accepted it.
+    Delivered {
+        /// When.
+        at: SystemTime,
+    },
+    /// It is not sent again.
+    GivenUp {
+        /// Why.
+        cause: SsfDeadLetterCause,
+        /// What the last attempt failed with.
+        reason: String,
+        /// How often a push of it failed by now.
+        attempts: u32,
+        /// When.
+        at: SystemTime,
+    },
+    /// Its stream is paused: it waits until the stream is enabled.
+    Held,
+    /// It is tried again.
+    Retry {
+        /// How often a push of it failed by now.
+        attempts: u32,
+        /// When it is pushed next.
+        next_attempt_at: SystemTime,
+        /// Why it was not delivered this time.
+        error: String,
+    },
 }
 
-#[derive(Default)]
-struct Entries {
-    /// In the order they were queued in.
-    entries: Vec<SsfOutboxEntry>,
-    next_id: u64,
-}
-
-impl Outbox {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
-        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Queues a SET unless its stream has one with that `jti`, whatever became of it. Returns
-    /// whether it was queued.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn enqueue_if_absent(
-        &self,
-        stream_id: &str,
-        delivery: SsfDeliveryMethod,
-        jti: &str,
-        event_type: &str,
-        set: String,
-        due: bool,
-        generation: u64,
-        now: SystemTime,
-    ) -> bool {
-        let mut outbox = self.lock();
-        if outbox
-            .entries
-            .iter()
-            .any(|entry| entry.stream_id == stream_id && entry.jti == jti)
-        {
-            return false;
-        }
-        outbox.next_id += 1;
-        let id = outbox.next_id;
-        outbox.entries.push(SsfOutboxEntry {
-            id,
-            stream_id: stream_id.to_owned(),
-            delivery,
-            jti: jti.to_owned(),
-            event_type: event_type.to_owned(),
-            set,
-            status: if due {
-                SsfOutboxStatus::Pending
-            } else {
-                SsfOutboxStatus::Held
-            },
-            attempts: 0,
-            next_attempt_at: None,
-            last_error: None,
-            dead_letter_cause: None,
-            generation,
-            queued_at: now,
-            settled_at: None,
-        });
-        true
-    }
-
-    pub(crate) fn has(&self, stream_id: &str, jti: &str) -> bool {
-        self.lock()
-            .entries
-            .iter()
-            .any(|entry| entry.stream_id == stream_id && entry.jti == jti)
-    }
-
-    pub(crate) fn entries(&self, stream_id: &str) -> Vec<SsfOutboxEntry> {
-        self.lock()
-            .entries
-            .iter()
-            .filter(|entry| entry.stream_id == stream_id)
-            .cloned()
-            .collect()
-    }
-
-    /// The SETs of a stream the receiver acknowledged become delivered. Returns how many.
-    pub(crate) fn acknowledge(&self, stream_id: &str, jtis: &[String], now: SystemTime) -> usize {
-        let mut settled = 0;
-        for entry in &mut self.lock().entries {
-            if entry.stream_id == stream_id
-                && entry.delivery == SsfDeliveryMethod::Poll
-                && entry.waits()
-                && jtis.contains(&entry.jti)
-            {
+impl SsfOutboxUpdate {
+    /// Makes the entry what the update says.
+    pub fn apply(&self, entry: &mut SsfOutboxEntry) {
+        match self {
+            Self::Delivered { at } => {
                 entry.status = SsfOutboxStatus::Delivered;
-                entry.settled_at = Some(now);
-                settled += 1;
+                entry.settled_at = Some(*at);
+                entry.last_error = None;
             }
-        }
-        settled
-    }
-
-    /// The SETs of a stream the receiver reported an error for are given up. Returns them.
-    pub(crate) fn reject(
-        &self,
-        stream_id: &str,
-        reasons: &HashMap<String, String>,
-        now: SystemTime,
-    ) -> Vec<SsfOutboxEntry> {
-        let mut refused = Vec::new();
-        for entry in &mut self.lock().entries {
-            if entry.stream_id == stream_id
-                && entry.delivery == SsfDeliveryMethod::Poll
-                && entry.waits()
-                && let Some(reason) = reasons.get(&entry.jti)
-            {
+            Self::GivenUp {
+                cause,
+                reason,
+                attempts,
+                at,
+            } => {
                 entry.status = SsfOutboxStatus::DeadLetter;
-                entry.dead_letter_cause = Some(SsfDeadLetterCause::ReceiverError);
+                entry.dead_letter_cause = Some(*cause);
                 entry.last_error = Some(reason.clone());
-                entry.settled_at = Some(now);
-                refused.push(entry.clone());
+                entry.attempts = *attempts;
+                entry.settled_at = Some(*at);
             }
-        }
-        refused
-    }
-
-    /// The SETs of a stream that wait to be fetched, the oldest first.
-    pub(crate) fn pending_polls(&self, stream_id: &str, limit: usize) -> Vec<SsfOutboxEntry> {
-        self.lock()
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.stream_id == stream_id
-                    && entry.delivery == SsfDeliveryMethod::Poll
-                    && entry.status == SsfOutboxStatus::Pending
-            })
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn count_pending_polls(&self, stream_id: &str) -> usize {
-        self.pending_polls(stream_id, usize::MAX).len()
-    }
-
-    /// The SETs that are due to be pushed, the oldest first.
-    pub(crate) fn due_pushes(&self, now: SystemTime, limit: usize) -> Vec<SsfOutboxEntry> {
-        self.lock()
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.delivery == SsfDeliveryMethod::Push
-                    && entry.status == SsfOutboxStatus::Pending
-                    && entry.next_attempt_at.is_none_or(|at| at <= now)
-            })
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
-    /// Changes an entry that still waits; one that was settled or dropped meanwhile is left.
-    pub(crate) fn update(&self, id: u64, change: impl FnOnce(&mut SsfOutboxEntry)) {
-        if let Some(entry) = self
-            .lock()
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id == id && entry.waits())
-        {
-            change(entry);
-        }
-    }
-
-    pub(crate) fn delete(&self, ids: &[u64]) {
-        self.lock().entries.retain(|entry| !ids.contains(&entry.id));
-    }
-
-    /// What waits for a paused stream is held, but for the given event types.
-    pub(crate) fn hold(&self, stream_id: &str, except: &[&str]) {
-        for entry in &mut self.lock().entries {
-            if entry.stream_id == stream_id
-                && entry.status == SsfOutboxStatus::Pending
-                && !except.contains(&entry.event_type.as_str())
-            {
-                entry.status = SsfOutboxStatus::Held;
+            Self::Held => entry.status = SsfOutboxStatus::Held,
+            Self::Retry {
+                attempts,
+                next_attempt_at,
+                error,
+            } => {
+                entry.attempts = *attempts;
+                entry.next_attempt_at = Some(*next_attempt_at);
+                entry.last_error = Some(error.clone());
             }
         }
     }
+}
 
-    /// What was held for a stream is due again.
-    pub(crate) fn release(&self, stream_id: &str) {
-        for entry in &mut self.lock().entries {
-            if entry.stream_id == stream_id && entry.status == SsfOutboxStatus::Held {
-                entry.status = SsfOutboxStatus::Pending;
-            }
+impl SsfOutboxStatus {
+    /// The name a store keeps the status by.
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Held => "HELD",
+            Self::Delivered => "DELIVERED",
+            Self::DeadLetter => "DEAD_LETTER",
         }
     }
 
-    /// What waits for a stream is dropped, but for the given event types.
-    pub(crate) fn discard_queued(&self, stream_id: &str, except: &[&str]) {
-        self.lock().entries.retain(|entry| {
-            !(entry.stream_id == stream_id && entry.waits() && !except.contains(&entry.event_type.as_str()))
-        });
+    /// The status of a name a store kept, `None` for any other text.
+    pub fn from_value(value: &str) -> Option<Self> {
+        [Self::Pending, Self::Held, Self::Delivered, Self::DeadLetter]
+            .into_iter()
+            .find(|status| status.value() == value)
     }
+}
 
-    /// What waits for a stream goes the way the stream is delivered now.
-    pub(crate) fn change_delivery(&self, stream_id: &str, delivery: SsfDeliveryMethod) {
-        for entry in &mut self.lock().entries {
-            if entry.stream_id == stream_id && entry.waits() && entry.delivery != delivery {
-                entry.delivery = delivery;
-                entry.attempts = 0;
-                entry.next_attempt_at = None;
-            }
+impl SsfDeadLetterCause {
+    /// The name a store keeps the cause by.
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::AttemptsExhausted => "ATTEMPTS_EXHAUSTED",
+            Self::Refused => "REFUSED",
+            Self::Orphaned => "ORPHANED",
+            Self::PendingMaxAge => "PENDING_MAX_AGE",
+            Self::ReceiverError => "RECEIVER_ERROR",
         }
     }
 
-    /// Gives up what waited too long and forgets what was settled long enough ago.
-    pub(crate) fn tidy(&self, settings: &SsfOutboxSettings, now: SystemTime) {
-        let older = |since: SystemTime, age| now.duration_since(since).is_ok_and(|waited| waited > age);
-        let mut outbox = self.lock();
-        for entry in &mut outbox.entries {
-            if entry.waits() && older(entry.queued_at, settings.pending_max_age) {
-                entry.status = SsfOutboxStatus::DeadLetter;
-                entry.dead_letter_cause = Some(SsfDeadLetterCause::PendingMaxAge);
-                entry.settled_at = Some(now);
-            }
-        }
-        outbox.entries.retain(|entry| match (entry.status, entry.settled_at) {
-            (SsfOutboxStatus::Delivered, Some(at)) => !older(at, settings.delivered_retention),
-            (SsfOutboxStatus::DeadLetter, Some(at)) => !older(at, settings.dead_letter_retention),
-            _ => true,
-        });
+    /// The cause of a name a store kept, `None` for any other text.
+    pub fn from_value(value: &str) -> Option<Self> {
+        [
+            Self::AttemptsExhausted,
+            Self::Refused,
+            Self::Orphaned,
+            Self::PendingMaxAge,
+            Self::ReceiverError,
+        ]
+        .into_iter()
+        .find(|cause| cause.value() == value)
     }
 }

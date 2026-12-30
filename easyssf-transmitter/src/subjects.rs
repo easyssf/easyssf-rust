@@ -1,71 +1,70 @@
-//! Which stream follows or leaves out which subject, asked from the subject.
-
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+//! Which subjects count for the subject of an event.
 
 use easyssf_core::SsfSubject;
 use easyssf_core::event::subjects;
 use serde_json::{Map, Value};
 
-/// The subjects the receivers added and removed, in memory. A subject is compared as a whole:
-/// two subject identifiers are the same if they have the same members with the same values,
-/// whatever their order.
-#[derive(Default)]
-pub(crate) struct Subjects {
-    /// By stream: the subjects its receiver added (`default_subjects` `NONE`) or removed (`ALL`).
-    registered: Mutex<HashMap<String, HashSet<String>>>,
+/// Says which subjects a receiver may have added to or removed from its stream that stand for the
+/// subject of an event, besides that subject itself: a group for its members, a tenant for its
+/// users, a trust domain for its workloads. SSF 1.0 matches a subject with itself, and a complex
+/// subject with its members (section 8.1.3.1), which the transmitter does without being told;
+/// what else counts is the application's to say.
+///
+/// A matcher does not compare: it names the subjects, and the transmitter looks for the streams
+/// that registered one of them, as it does for the subject of the event. With `default_subjects`
+/// `NONE` a stream that added one of the subjects gets the event; with `ALL` a stream that
+/// removed one of them does not. A closure is a matcher.
+pub trait SsfSubjectMatcher: Send + Sync + 'static {
+    /// The subject identifiers that stand for the subject of an event, as a receiver would have
+    /// registered them; empty if there are none. The subject itself needs not be among them.
+    fn standing_for(&self, subject: &SsfSubject) -> Vec<Map<String, Value>>;
 }
 
-impl Subjects {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<String>>> {
-        self.registered.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(crate) fn register(&self, stream_id: &str, subject: &Map<String, Value>) {
-        self.lock()
-            .entry(stream_id.to_owned())
-            .or_default()
-            .insert(key(subject));
-    }
-
-    pub(crate) fn unregister(&self, stream_id: &str, subject: &Map<String, Value>) {
-        if let Some(subjects) = self.lock().get_mut(stream_id) {
-            subjects.remove(&key(subject));
-        }
-    }
-
-    pub(crate) fn clear(&self, stream_id: &str) {
-        self.lock().remove(stream_id);
-    }
-
-    /// Whether the stream has one of the given subjects registered.
-    pub(crate) fn has_any(&self, stream_id: &str, subjects: &[Map<String, Value>]) -> bool {
-        let registered = self.lock();
-        registered
-            .get(stream_id)
-            .is_some_and(|known| subjects.iter().any(|subject| known.contains(&key(subject))))
+impl<F> SsfSubjectMatcher for F
+where
+    F: Fn(&SsfSubject) -> Vec<Map<String, Value>> + Send + Sync + 'static,
+{
+    fn standing_for(&self, subject: &SsfSubject) -> Vec<Map<String, Value>> {
+        self(subject)
     }
 }
 
-/// A subject as text that is the same for the same members, whatever their order.
-fn key(subject: &Map<String, Value>) -> String {
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(members) => {
-                let mut names: Vec<&String> = members.keys().collect();
-                names.sort();
-                Value::Object(
-                    names
-                        .into_iter()
-                        .map(|name| (name.clone(), canonical(&members[name])))
-                        .collect(),
-                )
-            }
-            Value::Array(elements) => Value::Array(elements.iter().map(canonical).collect()),
-            other => other.clone(),
+/// A `uri` subject without a path stands for every `uri` subject under it: the origin, a scheme
+/// and an authority, as the subject of a trust domain is written (`wimse://trust.example.com`
+/// for `wimse://trust.example.com/workload/payment`), with and without a slash at its end.
+/// Nothing stands for a subject of another format, a URI without an authority, or one that is an
+/// origin itself; a path prefix (`wimse://trust.example.com/workload`) stands for nothing, and a
+/// `uri` member of a complex subject is not looked at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SsfUriOriginSubjectMatcher;
+
+impl SsfSubjectMatcher for SsfUriOriginSubjectMatcher {
+    fn standing_for(&self, subject: &SsfSubject) -> Vec<Map<String, Value>> {
+        let raw = subject.raw();
+        let (Some("uri"), Some(uri)) = (
+            raw.get("format").and_then(Value::as_str),
+            raw.get("uri").and_then(Value::as_str),
+        ) else {
+            return Vec::new();
+        };
+        // as it is written: scheme, "://", authority, and a path that names something
+        let Some((scheme, rest)) = uri.split_once("://") else {
+            return Vec::new();
+        };
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, after) = rest.split_at(authority_end);
+        let path = after.split(['?', '#']).next().unwrap_or_default();
+        let is_scheme = scheme.chars().next().is_some_and(|first| first.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !is_scheme || authority.is_empty() || path.is_empty() || path == "/" || uri.chars().any(char::is_whitespace)
+        {
+            return Vec::new();
         }
+        let origin = format!("{scheme}://{authority}");
+        vec![subjects::uri(&origin), subjects::uri(&format!("{origin}/"))]
     }
-    canonical(&Value::Object(subject.clone())).to_string()
 }
 
 /// The subjects a registration may name that count for the subject of an event: the subject
@@ -98,47 +97,13 @@ pub(crate) fn matching(subject: &SsfSubject) -> Vec<Map<String, Value>> {
 mod tests {
     use serde_json::json;
 
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::store::subject_key;
 
     fn object(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
-    }
-
-    #[test]
-    fn subject_is_compared_as_a_whole_whatever_the_order_of_its_members() {
-        let subjects = Subjects::default();
-        subjects.register(
-            "s",
-            &object(json!({ "format": "iss_sub", "iss": "https://idp", "sub": "alice" })),
-        );
-        assert!(subjects.has_any(
-            "s",
-            &[object(
-                json!({ "sub": "alice", "iss": "https://idp", "format": "iss_sub" })
-            )]
-        ));
-        assert!(!subjects.has_any(
-            "s",
-            &[object(
-                json!({ "format": "iss_sub", "iss": "https://idp", "sub": "Alice" })
-            )]
-        ));
-        assert!(!subjects.has_any(
-            "other",
-            &[object(
-                json!({ "format": "iss_sub", "iss": "https://idp", "sub": "alice" })
-            )]
-        ));
-        subjects.unregister(
-            "s",
-            &object(json!({ "format": "iss_sub", "sub": "alice", "iss": "https://idp" })),
-        );
-        assert!(!subjects.has_any(
-            "s",
-            &[object(
-                json!({ "format": "iss_sub", "iss": "https://idp", "sub": "alice" })
-            )]
-        ));
     }
 
     #[test]
@@ -147,12 +112,42 @@ mod tests {
         let session = subjects::opaque("s1");
         let complex = subjects::complex(Some(user.clone()), Some(session.clone()));
         let matching = matching(&SsfSubject::from(Some(&complex)));
-        let keys: HashSet<String> = matching.iter().map(key).collect();
-        assert!(keys.contains(&key(&complex)));
-        assert!(keys.contains(&key(&user)));
-        assert!(keys.contains(&key(&session)));
-        assert!(keys.contains(&key(&subjects::complex(Some(user.clone()), None))));
+        let keys: HashSet<String> = matching.iter().map(subject_key).collect();
+        assert!(keys.contains(&subject_key(&complex)));
+        assert!(keys.contains(&subject_key(&user)));
+        assert!(keys.contains(&subject_key(&session)));
+        assert!(keys.contains(&subject_key(&subjects::complex(Some(user.clone()), None))));
         // a simple subject counts for itself only
         assert_eq!(super::matching(&SsfSubject::from(Some(&user))).len(), 1);
+    }
+
+    #[test]
+    fn origin_of_a_uri_subject_stands_for_what_is_under_it() {
+        let standing_for =
+            |subject: Value| SsfUriOriginSubjectMatcher.standing_for(&SsfSubject::from(Some(&object(subject))));
+        // nothing stands for a subject of another format, a URI without an authority, an
+        // origin itself, and a uri member of a complex subject
+        for nothing in [
+            json!({ "format": "opaque", "id": "wimse://trust.example.com/workload/payment" }),
+            json!({ "format": "uri", "uri": "urn:example:workload:payment" }),
+            json!({ "format": "uri", "uri": "wimse://trust.example.com" }),
+            json!({ "format": "uri", "uri": "wimse://trust.example.com/" }),
+            json!({ "format": "uri", "uri": "wimse:///workload/payment" }),
+            json!({ "format": "uri", "uri": "not a uri://host/path" }),
+            json!({ "format": "uri", "uri": 1 }),
+            json!({ "user": { "format": "uri", "uri": "wimse://trust.example.com/workload/payment" } }),
+        ] {
+            assert!(standing_for(nothing.clone()).is_empty(), "{nothing}");
+        }
+        assert_eq!(
+            standing_for(json!({ "format": "uri", "uri": "wimse://trust.example.com/workload/payment?x=1" })),
+            [
+                object(json!({ "format": "uri", "uri": "wimse://trust.example.com" })),
+                object(json!({ "format": "uri", "uri": "wimse://trust.example.com/" })),
+            ]
+        );
+        // a closure is a matcher
+        let tenant = |_: &SsfSubject| vec![object(json!({ "format": "opaque", "id": "tenant-1" }))];
+        assert_eq!(tenant.standing_for(&SsfSubject::empty()).len(), 1);
     }
 }

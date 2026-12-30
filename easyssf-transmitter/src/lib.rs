@@ -3,16 +3,18 @@
 //! **A proof of concept, not published.** Its purpose is to use the types of `easyssf-core` from
 //! the producing side before easyssf 1.0 fixes them, and to be something the receiver can be
 //! tested against. It is built and tested with the workspace and not released to crates.io;
-//! nothing about it is stable. Everything is in memory: streams and undelivered SETs are gone
-//! with the process.
+//! nothing about it is stable. Its streams, their subjects, its outbox and what it knows of its
+//! receivers are in stores, in memory by default, where they are gone with the process;
+//! `easyssf-transmitter-sqlx` has them on a database.
 //!
 //! What it does:
 //!
 //! - publishes the transmitter metadata (SSF 1.0, section 7) and its JWK Set;
 //! - lets a receiver create, read, update, replace and delete its stream, read and set its
 //!   status, add and remove subjects, and ask for a verification event (section 8.1);
-//! - authenticates receivers by a fixed bearer token or by a JWT access token (RFC 9068), with
-//!   read or manage access (`ssf.read`, `ssf.manage`);
+//! - authenticates receivers by a fixed bearer token or by a JWT access token (RFC 9068), also
+//!   one bound to a certificate or a key (RFC 8705, RFC 9449), with read or manage access
+//!   (`ssf.read`, `ssf.manage`), and limits a receiver to what its registration allows;
 //! - signs one SET per event and stream (RFC 8417) and delivers it polled (RFC 8936) or pushed
 //!   (RFC 8935), through an outbox: a failed push is tried again with a backoff, a receiver that
 //!   answers `Retry-After` is waited for, a SET that cannot be delivered is given up and kept for
@@ -53,12 +55,15 @@
 //! See the README of the crate for what it leaves out.
 
 mod auth;
+mod dpop;
 pub mod endpoints;
 mod error;
 mod outbox;
 pub mod patterns;
+mod registration;
 mod settings;
 mod signer;
+mod store;
 mod stream;
 mod subjects;
 mod transmitter;
@@ -67,12 +72,22 @@ pub use auth::{
     AnyOfSsfReceiverAuthenticator, FixedTokenSsfReceiverAuthenticator, JwtSsfReceiverAuthenticator, SsfAuthentication,
     SsfAuthenticationRequest, SsfAuthorizationServerMetadata, SsfReceiverAccess, SsfReceiverAuthenticator, allows_url,
 };
+pub use dpop::{
+    InMemorySsfDpopProofStore, JwtSsfDpopProofVerifier, SsfDpopProof, SsfDpopProofStore, SsfDpopProofVerifier,
+    jwk_thumbprint,
+};
 pub use endpoints::{SsfEndpointRequest, SsfEndpointResponse, SsfTransmitterEndpoints};
 pub use error::{SsfTransmitterError, SsfTransmitterErrorReason};
-pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus};
+pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
+pub use registration::{InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore};
 pub use settings::{Clock, SsfDefaultSubjects, SsfOutboxSettings, SsfTransmitterSettings};
 pub use signer::{JwtSsfSetSigner, SsfSetSigner};
+pub use store::{
+    InMemorySsfOutboxStore, InMemorySsfStreamStore, InMemorySsfStreamSubjectStore, SsfOutboxStore, SsfStreamStore,
+    SsfStreamSubjectStore, subject_key,
+};
 pub use stream::SsfEventStream;
+pub use subjects::{SsfSubjectMatcher, SsfUriOriginSubjectMatcher};
 pub use transmitter::{
     SsfDrainSummary, SsfPublication, SsfPublishError, SsfPushEndpointPolicy, SsfTransmitter, SsfTransmitterBuilder,
 };

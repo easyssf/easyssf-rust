@@ -9,7 +9,7 @@ use url::Url;
 use crate::patterns;
 
 /// A clock: the time now. Tests replace it. The same type as the clock of `easyssf-receiver`.
-pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+pub use easyssf_core::Clock;
 
 /// Which subjects a stream gets the events of before its receiver says so (SSF 1.0, section
 /// 7.1, `default_subjects`).

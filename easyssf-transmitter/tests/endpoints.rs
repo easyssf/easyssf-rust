@@ -210,7 +210,14 @@ async fn receiver_with_read_access_reads_and_polls_and_changes_nothing() {
             Some("Bearer error=\"insufficient_scope\"")
         );
     }
-    assert!(transmitter.event_stream(&stream_id).unwrap().is_enabled());
+    assert!(
+        transmitter
+            .event_stream(&stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_enabled()
+    );
     // allowed: reading the configuration and the status, and polling
     assert_eq!(call(&read, "GET", "/streams", None).await.status, 200);
     assert_eq!(
@@ -261,7 +268,7 @@ async fn request_that_cannot_be_read_is_refused_with_the_member_that_is_wrong() 
     // no body, and a body that is no JSON object
     assert_eq!(call(&endpoints, "POST", "/streams", None).await.status, 400);
     assert_eq!(call(&endpoints, "POST", "/streams", Some(json!([]))).await.status, 400);
-    assert!(endpoints.transmitter().event_streams().is_empty());
+    assert!(endpoints.transmitter().event_streams().await.unwrap().is_empty());
     // more than a request may have
     let large = json!({ "description": "d".repeat(300 * 1024) });
     assert_eq!(call(&endpoints, "POST", "/streams", Some(large)).await.status, 413);
@@ -286,7 +293,7 @@ async fn transmitter_delivers_as_it_offers_and_pushes_over_https_only() {
         assert_eq!(response.status, 400, "{delivery}");
         assert_eq!(json_of(&response)["err"], "invalid_request");
     }
-    assert!(endpoints.transmitter().event_streams().is_empty());
+    assert!(endpoints.transmitter().event_streams().await.unwrap().is_empty());
 
     // a transmitter that polls only
     let poll_only = common::endpoints(&transmitter_with(
@@ -415,7 +422,14 @@ async fn stream_of_another_receiver_is_not_found() {
         json_of(&call_as(&other, as_other, "GET", "/streams", None).await),
         json!([])
     );
-    assert!(transmitter.event_stream(&stream_id).unwrap().is_enabled());
+    assert!(
+        transmitter
+            .event_stream(&stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_enabled()
+    );
     // a stream nobody has, and none named
     assert_eq!(call(&mine, "GET", "/streams?stream_id=nope", None).await.status, 404);
     assert_eq!(call(&mine, "DELETE", "/streams", None).await.status, 400);
@@ -491,7 +505,7 @@ async fn receiver_creates_reads_updates_replaces_and_deletes_its_stream() {
     assert_eq!(updated.status, 200);
     assert_eq!(json_of(&updated)["description"], "changed");
     assert_eq!(json_of(&updated)["events_requested"].as_array().unwrap().len(), 2);
-    let kept = transmitter.event_stream(&stream_id).unwrap();
+    let kept = transmitter.event_stream(&stream_id).await.unwrap().unwrap();
     assert_eq!(
         kept.request().requested_delivery().unwrap().authorization_header(),
         Some("Bearer push-secret")
@@ -539,7 +553,7 @@ async fn receiver_creates_reads_updates_replaces_and_deletes_its_stream() {
             .status,
         404
     );
-    assert!(transmitter.event_streams().is_empty());
+    assert!(transmitter.event_streams().await.unwrap().is_empty());
     // and the receiver may have a stream again
     create_stream(&endpoints, poll_delivery()).await;
 }
@@ -573,7 +587,15 @@ async fn receiver_reads_and_sets_the_status_of_its_stream() {
         json_of(&paused),
         json!({ "stream_id": stream_id, "status": "paused", "reason": "maintenance" })
     );
-    assert!(endpoints.transmitter().event_stream(&stream_id).unwrap().is_paused());
+    assert!(
+        endpoints
+            .transmitter()
+            .event_stream(&stream_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_paused()
+    );
     assert_eq!(call(&endpoints, "PUT", "/status", None).await.status, 405);
 }
 
@@ -594,6 +616,8 @@ async fn receiver_may_ask_for_a_verification_once_in_the_interval() {
     assert_eq!(
         transmitter
             .event_stream(&stream_id)
+            .await
+            .unwrap()
             .unwrap()
             .configuration()
             .min_verification_interval(),
@@ -609,7 +633,7 @@ async fn receiver_may_ask_for_a_verification_once_in_the_interval() {
     assert_eq!(sooner.status, 429);
     // whole seconds, and not sooner than it is true (RFC 9110, section 10.2.3)
     assert_eq!(header(&sooner, "Retry-After"), Some("40"));
-    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 1);
+    assert_eq!(transmitter.outbox_entries(&stream_id).await.unwrap().len(), 1);
     // what the transmitter sends by itself does not count
     transmitter.send_verification(&stream_id).await.unwrap();
     clock.advance(Duration::from_secs(40));

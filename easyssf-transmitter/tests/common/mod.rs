@@ -202,3 +202,17 @@ pub fn claims_of(set: &str) -> Map<String, Value> {
         .unwrap();
     serde_json::from_slice(&payload).unwrap()
 }
+
+/// Waits until a condition that has to be asked for holds, three seconds at most.
+#[allow(dead_code)]
+pub async fn until<F, Fut>(what: &str, condition: F)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !condition().await {
+        assert!(tokio::time::Instant::now() < deadline, "Timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
