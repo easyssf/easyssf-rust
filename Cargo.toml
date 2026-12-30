@@ -7,6 +7,8 @@ members = [
     "easyssf-receiver-axum",
     "easyssf-receiver-actix-web",
     "easyssf-test",
+    # a proof of concept, not published
+    "easyssf-transmitter",
     # the example applications, not published
     "examples-receiver/example-support",
     "examples-receiver/example-resource-server",

@@ -1,0 +1,994 @@
+//! Publishing and delivery through the outbox, polled (RFC 8936) and pushed (RFC 8935), and what
+//! the status of a stream does to it (SSF 1.0, section 8.1.2). After `SsfLocalTransmitterTests`,
+//! `SsfPushDeliveryTests`, `SsfIdempotentPublishTests`, `SsfTransactionIdTests` and
+//! `SsfStreamRulesTests` of the Java library.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use easyssf_core::event::subjects;
+use easyssf_core::http::SsfHttpResponse;
+use easyssf_core::stream::SsfStreamState;
+use easyssf_core::{SsfGenericEvent, SsfSubject, event_types};
+use easyssf_transmitter::{
+    SsfDeadLetterCause, SsfDefaultSubjects, SsfOutboxStatus, SsfPublication, SsfPublishError, SsfTransmitter,
+    SsfTransmitterSettings,
+};
+use serde_json::{Map, json};
+
+fn alice() -> SsfSubject {
+    SsfSubject::from(Some(&subjects::iss_sub("https://idp.example", "alice")))
+}
+
+fn session_revoked() -> SsfGenericEvent {
+    SsfGenericEvent::of(
+        "CaepSessionRevoked",
+        Some(&object(json!({ "event_timestamp": 1_700_000_000 }))),
+    )
+    .unwrap()
+}
+
+async fn publish(transmitter: &SsfTransmitter) -> String {
+    let jtis = transmitter.publish(&session_revoked(), &alice()).await.unwrap();
+    assert_eq!(jtis.len(), 1);
+    jtis[0].clone()
+}
+
+fn statuses(transmitter: &SsfTransmitter, stream_id: &str) -> Vec<SsfOutboxStatus> {
+    transmitter
+        .outbox_entries(stream_id)
+        .iter()
+        .map(|entry| entry.status)
+        .collect()
+}
+
+// ---- publishing
+
+#[tokio::test]
+async fn event_goes_to_the_streams_that_have_the_subject_and_the_event_type() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    // no stream: published to nobody
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &alice())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    // refused: an event without a subject
+    let nobody = SsfSubject::from(None);
+    assert!(matches!(
+        transmitter.publish(&session_revoked(), &nobody).await,
+        Err(SsfPublishError::InvalidEvent(_))
+    ));
+    // an event type the stream does not deliver
+    let disabled = SsfGenericEvent::of("RiscAccountDisabled", None).unwrap();
+    assert!(transmitter.publish(&disabled, &alice()).await.unwrap().is_empty());
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+
+    let jti = publish(&transmitter).await;
+    let response = poll(&endpoints, &stream_id, json!({})).await;
+    assert_eq!(jtis(&response), std::slice::from_ref(&jti));
+    assert_eq!(response["moreAvailable"], false);
+    let set = response["sets"][&jti].as_str().unwrap();
+    // typed as a SET, with the key of the JWK Set
+    let header = jsonwebtoken::decode_header(set).unwrap();
+    assert_eq!(header.typ.as_deref(), Some("secevent+jwt"));
+    assert_eq!(header.kid.as_deref(), transmitter.jwk_set()["keys"][0]["kid"].as_str());
+    let claims = claims_of(set);
+    assert_eq!(claims["iss"], ISSUER);
+    assert_eq!(claims["jti"], jti);
+    assert_eq!(claims["aud"], RECEIVER);
+    assert_eq!(
+        claims["sub_id"],
+        json!({ "format": "iss_sub", "iss": "https://idp.example", "sub": "alice" })
+    );
+    assert_eq!(
+        claims["events"][event_types::CAEP_SESSION_REVOKED]["event_timestamp"],
+        1_700_000_000
+    );
+    assert!(claims["txn"].as_str().is_some_and(|txn| !txn.is_empty()));
+    assert!(claims["iat"].is_u64());
+}
+
+#[tokio::test]
+async fn set_larger_than_the_transmitter_allows_is_refused() {
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            max_set_size: 1000,
+            ..settings()
+        },
+        &PushReceiver::accepting(),
+    );
+    let stream_id = create_stream(&endpoints(&transmitter), poll_delivery()).await;
+    let large = SsfGenericEvent::of(
+        "CaepSessionRevoked",
+        Some(&object(json!({ "padding": "x".repeat(1000) }))),
+    )
+    .unwrap();
+    let error = transmitter.publish(&large, &alice()).await.unwrap_err();
+    assert!(matches!(error, SsfPublishError::TooLarge { max: 1000, .. }), "{error}");
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    publish(&transmitter).await;
+}
+
+#[tokio::test]
+async fn stream_gets_the_events_of_all_subjects_but_the_ones_its_receiver_removed() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let subject = json!({ "format": "iss_sub", "iss": "https://idp.example", "sub": "alice" });
+    // what is no subject identifier
+    for no_subject in [json!({}), json!({ "sub": "alice" }), json!("alice")] {
+        let response = call(
+            &endpoints,
+            "POST",
+            "/subjects/remove",
+            Some(json!({ "stream_id": stream_id, "subject": no_subject })),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{no_subject}");
+    }
+    let removed = call(
+        &endpoints,
+        "POST",
+        "/subjects/remove",
+        Some(json!({ "stream_id": stream_id, "subject": subject })),
+    )
+    .await;
+    assert_eq!(removed.status, 204);
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &alice())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // also where the subject is a member of the subject of the event
+    let with_session = SsfSubject::from(Some(&subjects::complex(
+        Some(subjects::iss_sub("https://idp.example", "alice")),
+        Some(subjects::opaque("s1")),
+    )));
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &with_session)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // another subject is not affected
+    let bob = SsfSubject::from(Some(&subjects::iss_sub("https://idp.example", "bob")));
+    assert_eq!(transmitter.publish(&session_revoked(), &bob).await.unwrap().len(), 1);
+    // added again (SSF 1.0, section 8.1.3.2: 200)
+    let added = call(
+        &endpoints,
+        "POST",
+        "/subjects/add",
+        Some(json!({ "stream_id": stream_id, "subject": subject, "verified": true })),
+    )
+    .await;
+    assert_eq!(added.status, 200);
+    assert_eq!(
+        transmitter.publish(&session_revoked(), &alice()).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stream_of_a_transmitter_without_default_subjects_gets_the_events_of_the_subjects_its_receiver_added() {
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            default_subjects: SsfDefaultSubjects::None,
+            ..settings()
+        },
+        &PushReceiver::accepting(),
+    );
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    assert_eq!(transmitter.metadata().default_subjects(), Some("NONE"));
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &alice())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let subject = json!({ "format": "iss_sub", "iss": "https://idp.example", "sub": "alice" });
+    call(
+        &endpoints,
+        "POST",
+        "/subjects/add",
+        Some(json!({ "stream_id": stream_id, "subject": subject })),
+    )
+    .await;
+    assert_eq!(
+        transmitter.publish(&session_revoked(), &alice()).await.unwrap().len(),
+        1
+    );
+    call(
+        &endpoints,
+        "POST",
+        "/subjects/remove",
+        Some(json!({ "stream_id": stream_id, "subject": subject })),
+    )
+    .await;
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &alice())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn event_published_under_an_idempotency_key_is_the_same_set_however_often_it_is_published() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let logout = || SsfPublication::of(&session_revoked(), &alice()).idempotency_key("logout-session-1");
+    let first = transmitter.publish_with(logout()).await.unwrap();
+    let again = transmitter.publish_with(logout()).await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 1);
+    // the jti tells nothing of the key
+    assert_eq!(first[0].len(), 64);
+    assert!(!first[0].contains("logout"));
+    // also once it was delivered, for as long as the outbox keeps it
+    poll(&endpoints, &stream_id, json!({})).await;
+    poll(&endpoints, &stream_id, json!({ "ack": first })).await;
+    assert_eq!(transmitter.publish_with(logout()).await.unwrap(), first);
+    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Delivered]);
+    // another key, another event type: another SET
+    let other_key = SsfPublication::of(&session_revoked(), &alice()).idempotency_key("logout-session-2");
+    assert_ne!(transmitter.publish_with(other_key).await.unwrap(), first);
+    let other_type = SsfGenericEvent::of("CaepCredentialChange", None).unwrap();
+    let other_type = SsfPublication::of(&other_type, &alice()).idempotency_key("logout-session-1");
+    assert_ne!(transmitter.publish_with(other_type).await.unwrap(), first);
+    // without a key every publication is a new SET
+    assert_ne!(publish(&transmitter).await, publish(&transmitter).await);
+}
+
+#[tokio::test]
+async fn events_of_one_occurrence_are_published_with_one_txn() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let credential_change = SsfGenericEvent::of("CaepCredentialChange", None).unwrap();
+    transmitter
+        .publish_with(SsfPublication::of(&session_revoked(), &alice()).transaction_id("txn-1"))
+        .await
+        .unwrap();
+    transmitter
+        .publish_with(SsfPublication::of(&credential_change, &alice()).transaction_id("txn-1"))
+        .await
+        .unwrap();
+    publish(&transmitter).await;
+    let response = poll(&endpoints, &stream_id, json!({})).await;
+    let txns: Vec<String> = response["sets"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|set| claims_of(set.as_str().unwrap())["txn"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(txns[0], "txn-1");
+    assert_eq!(txns[1], "txn-1");
+    // an event that names none gets one of its own
+    assert_ne!(txns[2], "txn-1");
+}
+
+// ---- poll delivery
+
+#[tokio::test]
+async fn poll_request_that_is_refused_has_acknowledged_nothing() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let jti = publish(&transmitter).await;
+    for request in [
+        json!({ "ack": [jti], "maxEvents": -1 }),
+        json!({ "ack": [jti], "maxEvents": 0.5 }),
+        json!({ "ack": [jti], "maxEvents": "1" }),
+        json!({ "ack": [jti], "setErrs": [] }),
+        json!({ "ack": jti }),
+        json!({ "ack": [jti, 1] }),
+    ] {
+        let response = call(&endpoints, "POST", &format!("/poll/{stream_id}"), Some(request.clone())).await;
+        assert_eq!(response.status, 400, "{request}");
+        assert_eq!(json_of(&response)["err"], "invalid_request");
+    }
+    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Pending]);
+    // a stream that is pushed to has no poll endpoint
+    let pushed = common::endpoints(&common::transmitter());
+    let pushed_stream = create_stream(&pushed, push_delivery()).await;
+    assert_eq!(
+        call(&pushed, "POST", &format!("/poll/{pushed_stream}"), Some(json!({})))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        call(&endpoints, "GET", &format!("/poll/{stream_id}"), None)
+            .await
+            .status,
+        405
+    );
+}
+
+#[tokio::test]
+async fn polled_sets_are_handed_out_until_acknowledged_and_not_again_once_an_error_is_reported() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let first = publish(&transmitter).await;
+    let second = publish(&transmitter).await;
+    let third = publish(&transmitter).await;
+    // the oldest first, as many as asked for, and whether more wait
+    let response = poll(
+        &endpoints,
+        &stream_id,
+        json!({ "maxEvents": 2, "returnImmediately": false }),
+    )
+    .await;
+    assert_eq!(jtis(&response), [first.clone(), second.clone()]);
+    assert_eq!(response["moreAvailable"], true);
+    // not acknowledged: handed out again
+    let again = poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await;
+    assert_eq!(jtis(&again), std::slice::from_ref(&first));
+    // acknowledged and reported: settled, the rest is handed out
+    let response = poll(
+        &endpoints,
+        &stream_id,
+        json!({ "ack": [first, "unknown-jti"], "setErrs": { second.clone(): { "err": "invalid_key", "description": "unknown key" } } }),
+    )
+    .await;
+    assert_eq!(jtis(&response), std::slice::from_ref(&third));
+    assert_eq!(response["moreAvailable"], false);
+    let entries = transmitter.outbox_entries(&stream_id);
+    assert_eq!(entries[0].status, SsfOutboxStatus::Delivered);
+    assert_eq!(entries[1].status, SsfOutboxStatus::DeadLetter);
+    assert_eq!(entries[1].dead_letter_cause, Some(SsfDeadLetterCause::ReceiverError));
+    assert!(entries[1].last_error.as_deref().unwrap().contains("invalid_key"));
+    assert_eq!(entries[2].status, SsfOutboxStatus::Pending);
+    // asking for no SETs acknowledges all the same
+    let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 0, "ack": [third] })).await;
+    assert!(jtis(&response).is_empty());
+    assert!(jtis(&poll(&endpoints, &stream_id, json!({})).await).is_empty());
+    // never more than the transmitter hands out at once
+    for _ in 0..105 {
+        publish(&transmitter).await;
+    }
+    let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 100000000000000000000.0 })).await;
+    assert_eq!(jtis(&response).len(), 100);
+    assert_eq!(response["moreAvailable"], true);
+}
+
+// ---- the status of a stream
+
+#[tokio::test]
+async fn paused_stream_holds_its_events_and_a_disabled_one_drops_them() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let set_status = |status: &'static str| {
+        let (endpoints, stream_id) = (endpoints.clone(), stream_id.clone());
+        async move {
+            let body = json!({ "stream_id": stream_id, "status": status });
+            assert_eq!(call(&endpoints, "POST", "/status", Some(body)).await.status, 200);
+        }
+    };
+    let before = publish(&transmitter).await;
+    set_status("paused").await;
+    let during = publish(&transmitter).await;
+    assert_eq!(
+        statuses(&transmitter, &stream_id),
+        [SsfOutboxStatus::Held, SsfOutboxStatus::Held]
+    );
+    // a paused stream hands out nothing
+    let response = poll(&endpoints, &stream_id, json!({})).await;
+    assert!(jtis(&response).is_empty());
+    assert_eq!(response["moreAvailable"], false);
+    // and what waited is there when it is enabled again (SSF 1.0, section 8.1.2)
+    set_status("enabled").await;
+    assert_eq!(jtis(&poll(&endpoints, &stream_id, json!({})).await), [before, during]);
+
+    // a disabled stream keeps nothing, and gets nothing
+    set_status("disabled").await;
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    assert!(
+        transmitter
+            .publish(&session_revoked(), &alice())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // a verification that is asked for is answered and not sent
+    let verify = call(&endpoints, "POST", "/verify", Some(json!({ "stream_id": stream_id }))).await;
+    assert_eq!(verify.status, 204);
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    set_status("enabled").await;
+    assert!(jtis(&poll(&endpoints, &stream_id, json!({})).await).is_empty());
+    let after = publish(&transmitter).await;
+    assert_eq!(jtis(&poll(&endpoints, &stream_id, json!({})).await), [after]);
+}
+
+/// SSF 1.0, section 8.1.5: the event that tells the receiver of a status is the one event a
+/// paused or disabled stream still gets.
+#[tokio::test]
+async fn stream_whose_status_the_transmitter_set_hands_out_the_event_that_says_so_and_nothing_else() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let waiting = publish(&transmitter).await;
+    assert!(
+        transmitter
+            .set_stream_status("no-such-stream", SsfStreamState::Paused, None)
+            .await
+            .is_err()
+    );
+    let status = transmitter
+        .set_stream_status(&stream_id, SsfStreamState::Paused, Some("maintenance"))
+        .await
+        .unwrap();
+    assert!(status.is_paused());
+    let response = poll(&endpoints, &stream_id, json!({})).await;
+    let handed_out = jtis(&response);
+    assert_eq!(handed_out.len(), 1);
+    assert_ne!(handed_out[0], waiting);
+    let claims = claims_of(response["sets"][&handed_out[0]].as_str().unwrap());
+    assert_eq!(
+        claims["events"][event_types::SSF_STREAM_UPDATED],
+        json!({ "status": "paused", "reason": "maintenance" })
+    );
+    assert_eq!(claims["sub_id"], json!({ "format": "opaque", "id": stream_id }));
+    // the receiver changes its stream before it fetched: the event is still there
+    call(
+        &endpoints,
+        "PATCH",
+        "/streams",
+        Some(json!({ "stream_id": stream_id, "description": "changed" })),
+    )
+    .await;
+    assert_eq!(jtis(&poll(&endpoints, &stream_id, json!({})).await), handed_out);
+    // the same status again tells nothing new
+    transmitter
+        .set_stream_status(&stream_id, SsfStreamState::Paused, None)
+        .await
+        .unwrap();
+    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 2);
+
+    // disabled: what waited is dropped, and the event that says so is handed out
+    transmitter
+        .set_stream_status(&stream_id, SsfStreamState::Disabled, None)
+        .await
+        .unwrap();
+    let response = poll(&endpoints, &stream_id, json!({ "ack": handed_out })).await;
+    let disabled = jtis(&response);
+    assert_eq!(disabled.len(), 1);
+    let claims = claims_of(response["sets"][&disabled[0]].as_str().unwrap());
+    assert_eq!(claims["events"][event_types::SSF_STREAM_UPDATED]["status"], "disabled");
+    assert!(
+        !transmitter
+            .outbox_entries(&stream_id)
+            .iter()
+            .any(|entry| entry.jti == waiting)
+    );
+    // the receiver may enable it again itself
+    let enabled = call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "enabled" })),
+    )
+    .await;
+    assert_eq!(enabled.status, 200);
+}
+
+#[tokio::test]
+async fn verification_is_sent_to_a_paused_and_a_disabled_stream_where_the_transmitter_says_so() {
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            verification_regardless_of_status: true,
+            ..settings()
+        },
+        &PushReceiver::accepting(),
+    );
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    for status in ["paused", "disabled"] {
+        call(
+            &endpoints,
+            "POST",
+            "/status",
+            Some(json!({ "stream_id": stream_id, "status": status })),
+        )
+        .await;
+        call(
+            &endpoints,
+            "POST",
+            "/verify",
+            Some(json!({ "stream_id": stream_id, "state": status })),
+        )
+        .await;
+        let response = poll(&endpoints, &stream_id, json!({})).await;
+        let handed_out = jtis(&response);
+        assert_eq!(handed_out.len(), 1, "{status}");
+        let claims = claims_of(response["sets"][&handed_out[0]].as_str().unwrap());
+        assert_eq!(claims["events"][event_types::SSF_STREAM_VERIFICATION]["state"], status);
+        poll(&endpoints, &stream_id, json!({ "ack": handed_out })).await;
+    }
+}
+
+// ---- a stream that is disabled and enabled again
+
+/// A publisher that read its stream before it was disabled queues a SET for it. If the stream is
+/// enabled again by then, the SET would be delivered: an event of before the stream was
+/// disabled, which keeps nothing for later.
+#[tokio::test]
+async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_handed_out() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    // the publisher reads its stream
+    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    assert_eq!(read_before.generation(), 0);
+    for status in ["disabled", "enabled"] {
+        call(
+            &endpoints,
+            "POST",
+            "/status",
+            Some(json!({ "stream_id": stream_id, "status": status })),
+        )
+        .await;
+    }
+    assert_eq!(transmitter.event_stream(&stream_id).unwrap().generation(), 1);
+    // and queues its SETs only now, for the stream as it read it
+    let payload = Map::new();
+    let subject = subjects::opaque("session-1");
+    let mut stale = Vec::new();
+    for _ in 0..3 {
+        stale.push(
+            transmitter
+                .dispatch(&read_before, "CaepSessionRevoked", &subject, &payload)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let fresh = publish(&transmitter).await;
+    let also_fresh = publish(&transmitter).await;
+    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 5);
+    // a receiver that asks for one SET gets the first that is of the stream as it is: the poll
+    // reads again for the places the dropped SETs took
+    let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await;
+    assert_eq!(jtis(&response), std::slice::from_ref(&fresh));
+    assert_eq!(response["moreAvailable"], true);
+    // the SETs of before are dropped, not kept
+    let left: Vec<String> = transmitter
+        .outbox_entries(&stream_id)
+        .iter()
+        .map(|entry| entry.jti.clone())
+        .collect();
+    assert_eq!(left, [fresh.clone(), also_fresh.clone()]);
+    assert!(stale.iter().all(|jti| !left.contains(jti)));
+    assert_eq!(
+        jtis(&poll(&endpoints, &stream_id, json!({ "ack": [fresh] })).await),
+        [also_fresh]
+    );
+}
+
+#[tokio::test]
+async fn poll_reads_again_a_bounded_number_of_times() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    for status in ["disabled", "enabled"] {
+        call(
+            &endpoints,
+            "POST",
+            "/status",
+            Some(json!({ "stream_id": stream_id, "status": status })),
+        )
+        .await;
+    }
+    let subject = subjects::opaque("session-1");
+    for _ in 0..6 {
+        transmitter
+            .dispatch(&read_before, "CaepSessionRevoked", &subject, &Map::new())
+            .await
+            .unwrap();
+    }
+    let fresh = publish(&transmitter).await;
+    // four reads of one place each: four of the six are dropped, and the answer is empty
+    let response = poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await;
+    assert!(jtis(&response).is_empty());
+    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 3);
+    assert_eq!(response["moreAvailable"], true);
+    // the next poll finds the SET
+    assert_eq!(
+        jtis(&poll(&endpoints, &stream_id, json!({ "maxEvents": 1 })).await),
+        [fresh]
+    );
+}
+
+#[tokio::test]
+async fn set_queued_for_a_stream_as_it_was_before_it_was_disabled_is_not_pushed() {
+    let receiver = PushReceiver::accepting();
+    let transmitter = transmitter_with(settings(), &receiver);
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, push_delivery()).await;
+    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    for status in ["disabled", "enabled"] {
+        call(
+            &endpoints,
+            "POST",
+            "/status",
+            Some(json!({ "stream_id": stream_id, "status": status })),
+        )
+        .await;
+    }
+    let stale = transmitter
+        .dispatch(
+            &read_before,
+            "CaepSessionRevoked",
+            &subjects::opaque("session-1"),
+            &Map::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh = publish(&transmitter).await;
+    let summary = transmitter.drain_now().await;
+    assert_eq!((summary.delivered, summary.given_up), (1, 1));
+    assert_eq!(receiver.pushed(), 1);
+    assert_eq!(claims_of(receiver.requests()[0].body.as_deref().unwrap())["jti"], fresh);
+    let entries = transmitter.outbox_entries(&stream_id);
+    assert_eq!(entries[0].jti, stale);
+    assert_eq!(entries[0].dead_letter_cause, Some(SsfDeadLetterCause::Orphaned));
+    assert_eq!(
+        entries[0].last_error.as_deref(),
+        Some("queued before the stream was disabled")
+    );
+}
+
+/// A stream that is disabled while a publisher has it in its hands: the publisher looks at the
+/// stream again once its SET is queued, and what waits is put right.
+#[tokio::test]
+async fn set_queued_for_a_stream_that_was_disabled_meanwhile_is_dropped_by_its_publisher() {
+    let transmitter = transmitter();
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, poll_delivery()).await;
+    let read_before = transmitter.event_stream(&stream_id).unwrap();
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "disabled" })),
+    )
+    .await;
+    transmitter
+        .dispatch(
+            &read_before,
+            "CaepSessionRevoked",
+            &subjects::opaque("session-1"),
+            &Map::new(),
+        )
+        .await
+        .unwrap();
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+    // and for one that was paused meanwhile, it is held
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "enabled" })),
+    )
+    .await;
+    let read_enabled = transmitter.event_stream(&stream_id).unwrap();
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "paused" })),
+    )
+    .await;
+    transmitter
+        .dispatch(
+            &read_enabled,
+            "CaepSessionRevoked",
+            &subjects::opaque("session-1"),
+            &Map::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Held]);
+    // a stream that was deleted meanwhile keeps nothing
+    let read_paused = transmitter.event_stream(&stream_id).unwrap();
+    call(&endpoints, "DELETE", &format!("/streams?stream_id={stream_id}"), None).await;
+    transmitter
+        .dispatch(
+            &read_paused,
+            "SsfStreamUpdated",
+            &subjects::opaque(&stream_id),
+            &Map::new(),
+        )
+        .await
+        .unwrap();
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+}
+
+// ---- push delivery
+
+#[tokio::test]
+async fn set_is_pushed_to_the_endpoint_of_its_stream_with_the_header_the_receiver_asked_for() {
+    let receiver = PushReceiver::accepting();
+    let transmitter = transmitter_with(settings(), &receiver);
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    let jti = publish(&transmitter).await;
+    assert_eq!(receiver.pushed(), 0);
+    let summary = transmitter.drain_now().await;
+    assert_eq!(summary.delivered, 1);
+    let request = &receiver.requests()[0];
+    // RFC 8935, section 2
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.url.as_str(), "https://rx.example/ssf/push");
+    assert_eq!(request.header("Content-Type"), Some("application/secevent+jwt"));
+    assert_eq!(request.header("Accept"), Some("application/json"));
+    assert_eq!(request.header("Authorization"), Some("Bearer push-secret"));
+    assert_eq!(claims_of(request.body.as_deref().unwrap())["jti"], jti);
+    assert_eq!(statuses(&transmitter, &stream_id), [SsfOutboxStatus::Delivered]);
+    // delivered: not pushed again
+    assert_eq!(transmitter.drain_now().await, Default::default());
+    assert_eq!(receiver.pushed(), 1);
+}
+
+#[tokio::test]
+async fn set_the_receiver_refuses_is_given_up_and_not_pushed_again() {
+    let receiver = PushReceiver::default().respond(SsfHttpResponse::new(
+        400,
+        json!({ "err": "invalid_audience", "description": "not for me" }).to_string(),
+    ));
+    let transmitter = transmitter_with(settings(), &receiver);
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    assert_eq!(transmitter.drain_now().await.given_up, 1);
+    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    assert_eq!(entry.status, SsfOutboxStatus::DeadLetter);
+    assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::Refused));
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("HTTP 400 invalid_audience: not for me")
+    );
+    transmitter.drain_now().await;
+    assert_eq!(receiver.pushed(), 1);
+}
+
+#[tokio::test]
+async fn failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_attempt() {
+    let clock = TestClock::new();
+    let receiver = PushReceiver::default().respond(SsfHttpResponse::new(500, ""));
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            clock: clock.clock(),
+            ..settings()
+        },
+        &receiver,
+    );
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    assert_eq!(transmitter.drain_now().await.retried, 1);
+    // not before its time
+    transmitter.drain_now().await;
+    assert_eq!(receiver.pushed(), 1);
+    let waits = [1, 5, 30, 120, 600, 3600, 6 * 3600, 24 * 3600];
+    for (attempt, wait) in waits.iter().enumerate() {
+        clock.advance(Duration::from_secs(*wait) - Duration::from_millis(10));
+        transmitter.drain_now().await;
+        assert_eq!(receiver.pushed(), attempt + 1, "before the wait of {wait} s is over");
+        clock.advance(Duration::from_millis(10));
+        let summary = transmitter.drain_now().await;
+        assert_eq!(receiver.pushed(), attempt + 2);
+        // given up after the ninth attempt, when the last wait was waited as well
+        assert_eq!(
+            summary.given_up,
+            usize::from(attempt == waits.len() - 1),
+            "attempt {}",
+            attempt + 2
+        );
+    }
+    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    assert_eq!(entry.attempts, 9);
+    assert_eq!(entry.status, SsfOutboxStatus::DeadLetter);
+    assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::AttemptsExhausted));
+    assert_eq!(entry.last_error.as_deref(), Some("HTTP 500"));
+    clock.advance(Duration::from_secs(24 * 3600));
+    transmitter.drain_now().await;
+    assert_eq!(receiver.pushed(), 9);
+    // kept for whoever operates the transmitter, for a week
+    assert_eq!(transmitter.outbox_entries(&stream_id).len(), 1);
+    clock.advance(Duration::from_secs(7 * 24 * 3600));
+    transmitter.drain_now().await;
+    assert!(transmitter.outbox_entries(&stream_id).is_empty());
+}
+
+#[tokio::test]
+async fn receiver_that_asks_to_wait_is_waited_for_and_no_attempt_is_counted() {
+    let clock = TestClock::new();
+    let receiver = PushReceiver::default().respond(SsfHttpResponse::new(429, "").with_header("Retry-After", "120"));
+    let transmitter = transmitter_with(
+        SsfTransmitterSettings {
+            clock: clock.clock(),
+            ..settings()
+        },
+        &receiver,
+    );
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    let first = publish(&transmitter).await;
+    let second = publish(&transmitter).await;
+    let summary = transmitter.drain_now().await;
+    assert_eq!(summary.deferred, 1);
+    // a receiver that cannot take a SET is tried once per look, not once per SET
+    assert_eq!(receiver.pushed(), 1);
+    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    assert_eq!((entry.attempts, entry.status), (0, SsfOutboxStatus::Pending));
+    clock.advance(Duration::from_secs(119));
+    // the second SET was not put off itself: it is tried, and put off as well
+    transmitter.drain_now().await;
+    assert_eq!(
+        claims_of(receiver.requests()[1].body.as_deref().unwrap())["jti"],
+        second
+    );
+    receiver.then(SsfHttpResponse::new(202, ""));
+    clock.advance(Duration::from_secs(121));
+    assert_eq!(transmitter.drain_now().await.delivered, 2);
+    // in the order they were queued
+    let pushed: Vec<_> = receiver.requests()[2..]
+        .iter()
+        .map(|request| claims_of(request.body.as_deref().unwrap())["jti"].clone())
+        .collect();
+    assert_eq!(pushed, [json!(first), json!(second)]);
+    // more than an hour is not waited
+    let patient = PushReceiver::default().respond(SsfHttpResponse::new(503, "").with_header("Retry-After", "86400"));
+    let transmitter = transmitter_with(settings(), &patient);
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    transmitter.drain_now().await;
+    let next = transmitter.outbox_entries(&stream_id)[0].next_attempt_at.unwrap();
+    assert!(next.duration_since(std::time::SystemTime::now()).unwrap() <= Duration::from_secs(3600));
+}
+
+#[tokio::test]
+async fn receiver_that_cannot_be_reached_is_tried_again() {
+    let receiver = PushReceiver::default();
+    let transmitter = transmitter_with(settings(), &receiver);
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    assert_eq!(transmitter.drain_now().await.retried, 1);
+    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    assert_eq!(entry.attempts, 1);
+    assert!(entry.last_error.as_deref().unwrap().contains("cannot be reached"));
+}
+
+/// The endpoint policy is asked again right before every push.
+#[tokio::test]
+async fn set_for_an_endpoint_the_transmitter_no_longer_pushes_to_is_given_up() {
+    let receiver = PushReceiver::accepting();
+    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let asked = allowed.clone();
+    let transmitter = SsfTransmitter::builder(settings(), easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(receiver.clone())
+        .push_endpoint_policy(move |_, _| {
+            (!asked.load(std::sync::atomic::Ordering::SeqCst))
+                .then(|| "the host is not one of this receiver".to_owned())
+        })
+        .build()
+        .unwrap();
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(transmitter.drain_now().await.given_up, 1);
+    assert_eq!(receiver.pushed(), 0);
+    let entry = &transmitter.outbox_entries(&stream_id)[0];
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("the push endpoint is not allowed: the host is not one of this receiver")
+    );
+}
+
+#[tokio::test]
+async fn pushed_stream_that_is_paused_holds_and_one_that_changes_to_poll_hands_out_what_waited() {
+    let receiver = PushReceiver::accepting();
+    let transmitter = transmitter_with(settings(), &receiver);
+    let endpoints = endpoints(&transmitter);
+    let stream_id = create_stream(&endpoints, push_delivery()).await;
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "paused" })),
+    )
+    .await;
+    let held = publish(&transmitter).await;
+    assert_eq!(transmitter.drain_now().await, Default::default());
+    assert_eq!(receiver.pushed(), 0);
+    // the transmitter pauses by itself: the event that says so is pushed all the same
+    transmitter
+        .set_stream_status(&stream_id, SsfStreamState::Enabled, None)
+        .await
+        .unwrap();
+    transmitter
+        .set_stream_status(&stream_id, SsfStreamState::Paused, None)
+        .await
+        .unwrap();
+    transmitter.drain_now().await;
+    let pushed: Vec<_> = receiver
+        .requests()
+        .iter()
+        .map(|request| claims_of(request.body.as_deref().unwrap()))
+        .collect();
+    // the events about the status go out, and nothing else: no look through the outbox fell
+    // into the moment the stream was enabled
+    assert_eq!(pushed.len(), 2);
+    assert_eq!(
+        pushed[0]["events"][event_types::SSF_STREAM_UPDATED]["status"],
+        "enabled"
+    );
+    assert_eq!(pushed[1]["events"][event_types::SSF_STREAM_UPDATED]["status"], "paused");
+    // what waits for a stream goes the way the stream is delivered now
+    let waiting = publish(&transmitter).await;
+    call(
+        &endpoints,
+        "PATCH",
+        "/streams",
+        Some(json!({ "stream_id": stream_id, "delivery": poll_delivery() })),
+    )
+    .await;
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "enabled" })),
+    )
+    .await;
+    assert_eq!(jtis(&poll(&endpoints, &stream_id, json!({})).await), [held, waiting]);
+    assert_eq!(receiver.pushed(), 2);
+}
+
+#[tokio::test]
+async fn delivery_in_the_background_pushes_when_a_set_is_queued() {
+    let receiver = PushReceiver::accepting();
+    let transmitter = transmitter_with(settings(), &receiver);
+    create_stream(&endpoints(&transmitter), push_delivery()).await;
+    transmitter.start();
+    transmitter.start();
+    assert!(transmitter.is_running());
+    publish(&transmitter).await;
+    easyssf_test::eventually(Duration::from_secs(2), "the push", || receiver.pushed() == 1).await;
+    transmitter.stop().await;
+    assert!(!transmitter.is_running());
+    publish(&transmitter).await;
+    easyssf_test::during(Duration::from_millis(100), "no push while stopped", || {
+        receiver.pushed() == 1
+    })
+    .await;
+}
+
+#[test]
+fn transmitter_that_offers_push_needs_something_to_push_with() {
+    let built = SsfTransmitter::builder(settings(), easyssf_transmitter::JwtSsfSetSigner::generate()).build();
+    assert!(built.err().unwrap().contains("HTTP client"));
+    let poll_only = SsfTransmitterSettings {
+        delivery_methods: vec![easyssf_core::SsfDeliveryMethod::Poll],
+        ..settings()
+    };
+    assert!(
+        SsfTransmitter::builder(poll_only, easyssf_transmitter::JwtSsfSetSigner::generate())
+            .build()
+            .is_ok()
+    );
+}

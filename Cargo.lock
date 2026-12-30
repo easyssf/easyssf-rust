@@ -1069,6 +1069,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "easyssf-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-receiver",
+ "easyssf-test",
+ "getrandom 0.4.4",
+ "jsonwebtoken",
+ "p384",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
