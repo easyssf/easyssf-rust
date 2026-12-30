@@ -307,6 +307,81 @@ fn charset_of(content_type: Option<&str>) -> &'static encoding_rs::Encoding {
         .unwrap_or(encoding_rs::UTF_8)
 }
 
+/// The time an HTTP date names (RFC 9110, section 5.6.7), as a `Retry-After` header may have
+/// it: `Sun, 06 Nov 1994 08:49:37 GMT`. The day of the week may be left out, the day may have
+/// one digit, the seconds may be missing, and the zone is `GMT`, `UT`, `UTC`, `Z` or an offset
+/// such as `+0100`, as RFC 1123 has dates. `None` for any other text, and for a date that is
+/// none.
+pub fn parse_http_date(text: &str) -> Option<std::time::SystemTime> {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let text = text.trim();
+    // the day of the week says nothing the date does not
+    let date = match text.split_once(',') {
+        Some((weekday, rest)) if weekday.chars().all(|c| c.is_ascii_alphabetic()) => rest,
+        Some(_) => return None,
+        None => text,
+    };
+    let mut parts = date.split_ascii_whitespace();
+    let day: u32 = parts.next().filter(|day| day.len() <= 2)?.parse().ok()?;
+    let month = parts.next()?.to_ascii_lowercase();
+    let month = MONTHS.iter().position(|known| *known == month)? as u32 + 1;
+    let year: i64 = parts.next().filter(|year| year.len() == 4)?.parse().ok()?;
+    let time: Vec<&str> = parts.next()?.split(':').collect();
+    let field = |index: usize, max: u64| -> Option<u64> {
+        let value = time.get(index).filter(|value| value.len() == 2)?.parse().ok()?;
+        (value <= max).then_some(value)
+    };
+    let (hours, minutes) = (field(0, 23)?, field(1, 59)?);
+    let seconds = match time.len() {
+        2 => 0,
+        // a leap second is the second after
+        3 => field(2, 60)?,
+        _ => return None,
+    };
+    let zone = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let offset_minutes: i64 = match zone {
+        "GMT" | "UT" | "UTC" | "Z" => 0,
+        offset if offset.len() == 5 && offset.as_bytes()[1..].iter().all(u8::is_ascii_digit) => {
+            let amount = offset[1..3].parse::<i64>().ok()? * 60 + offset[3..].parse::<i64>().ok()?;
+            match &offset[..1] {
+                "+" => amount,
+                "-" => -amount,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+    // the days since 1970-01-01 of a date of the proleptic Gregorian calendar
+    let years = if month <= 2 { year - 1 } else { year };
+    let era = years.div_euclid(400);
+    let year_of_era = years.rem_euclid(400);
+    let month_from_march = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_from_march + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let since_epoch = days * 86_400 + (hours * 3600 + minutes * 60 + seconds) as i64 - offset_minutes * 60;
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    match since_epoch {
+        after if after >= 0 => epoch.checked_add(Duration::from_secs(after as u64)),
+        before => epoch.checked_sub(Duration::from_secs(before.unsigned_abs())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +408,40 @@ mod tests {
         assert!(response.is_successful());
         assert_eq!(response.header("retry-after"), Some("5"));
         assert!(!SsfHttpResponse::new(503, "").is_successful());
+    }
+
+    #[test]
+    fn http_date_is_read_as_rfc_9110_and_rfc_1123_write_it() {
+        let at = |seconds: u64| Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+        for none in [
+            "",
+            "soon",
+            "120",
+            "Sun, 06 Nov 1994 08:49:37",
+            "Sun, 06 Nov 1994 08:49:37 CET",
+            "Sun, 31 Nov 1994 08:49:37 GMT",
+            "Sun, 29 Feb 1995 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:60:00 GMT",
+            "Sun, 06 Nov 1994 08:49:37:11 GMT",
+            "Sun, 06 Nov 94 08:49:37 GMT",
+            "Sun, 06 Brumaire 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT again",
+            "06, Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(none), None, "{none}");
+        }
+        // RFC 9110, section 5.6.7
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), at(784_111_777));
+        assert_eq!(parse_http_date(" 6 nov 1994 08:49:37 UTC "), at(784_111_777));
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 09:49:37 +0100"), at(784_111_777));
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 03:19:37 -0530"), at(784_111_777));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00 GMT"), at(0));
+        assert_eq!(parse_http_date("Tue, 29 Feb 2000 23:59:59 GMT"), at(951_868_799));
+        assert_eq!(parse_http_date("Wed, 01 Mar 2000 00:00:00 GMT"), at(951_868_800));
+        assert_eq!(
+            parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"),
+            Some(std::time::SystemTime::UNIX_EPOCH - Duration::from_secs(1))
+        );
     }
 }
