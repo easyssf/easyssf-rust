@@ -214,6 +214,14 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   `easyssf-core` from the producing side before 1.0, and the receiver is tested against it. It is
   built with the workspace and not released to crates.io; nothing published changes. The
   transmitter plans of the OpenID conformance suite were not run.
+  It takes access tokens that are bound to a client certificate (RFC 8705) or to a key (DPoP,
+  RFC 9449, `JwtSsfDpopProofVerifier`), knows what a receiver may get, how and where by its
+  `SsfReceiverRegistration`, and lets a subject stand for others (`SsfSubjectMatcher`, a trust
+  domain for its workloads). Its streams, their subjects, its outbox and the registrations are
+  behind store traits, in memory by default; the crate
+  [`easyssf-transmitter-sqlx`](easyssf-transmitter-sqlx), not published either, has them on
+  SQLite, PostgreSQL, MySQL and MariaDB, with the schema and the numbered migrations of
+  `easyssf-transmitter-jdbc` of the Java library.
 - **Examples of a transmitter**, in [`examples-transmitter/`](examples-transmitter), not
   published: an application that is a transmitter and nothing else, a transmitter for the
   workload identity events of the OpenID WISE profile (a draft), whose event types are a family

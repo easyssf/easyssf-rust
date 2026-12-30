@@ -25,13 +25,14 @@ Cargo workspace, edition 2024. Crates, in dependency order:
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `easyssf-core` | The vocabulary: SETs, subjects, event types and families, the typed CAEP, RISC and SCIM events, stream request, configuration and status, transmitter metadata, over `serde_json::Value`; what a receiver and a transmitter of an application share (`settings`, configured at `easyssf.*` by `SsfConfig` of the receiver); the HTTP client trait and types both sides call with (`http`), the names of the delivery methods (`protocol`) | `serde_json`, `url`, `async-trait`; `reqwest` behind a feature |
+| `easyssf-core` | The vocabulary: SETs, subjects, event types and families, the typed CAEP, RISC and SCIM events, stream request, configuration and status, transmitter metadata, over `serde_json::Value`; what a receiver and a transmitter of an application share (`settings`, configured at `easyssf.*` by `SsfConfig` of the receiver); the HTTP client trait and types both sides call with (`http`), the names of the delivery methods (`protocol`); what a store on a database runs its SQL with (`sql`: operations, migrator, scripts, keys, and the sqlx implementation), behind features | `serde_json`, `url`, `async-trait`; `reqwest`, `tokio`, `sha2` and `sqlx` behind features |
 | `easyssf-receiver` | The receiver without a framework: verification and policies, de-duplication, push and poll, stream management, handlers and event actions, revocation and session termination, metrics; `config` and `receiver` (the .NET Hosting project) | core, `jsonwebtoken`, `tokio`, `tracing`; `reqwest` (of core) and `metrics` behind features |
 | `easyssf-test` | `TestTransmitter`, in-process over `SsfHttpClient` | core, receiver (and receiver dev-depends on it: cargo allows the cycle) |
-| `easyssf-receiver-sqlx` | The three database stores, the schema and migrations, `SsfSqlStores` | receiver, `sqlx` |
+| `easyssf-receiver-sqlx` | The three database stores, the schema and migrations, `SsfSqlStores`; exports the SQL types of core | receiver, core with `sql` |
 | `easyssf-receiver-axum` | Push route, `SsfRevocationLayer`, the tower-sessions layer | receiver, `axum`, `tower` |
 | `easyssf-receiver-actix-web` | `configure_push`, `SsfRevocation`, the actix-session middleware | receiver, `actix-web` |
-| `easyssf-transmitter` | **Not published.** A minimal transmitter in memory: metadata, stream management, receiver authentication, signing, outbox with push and poll; its README says what it leaves out | core, `jsonwebtoken`, `tokio` (dev-depends on receiver and test, which do not depend on it) |
+| `easyssf-transmitter` | **Not published.** A minimal transmitter: metadata, stream management, receiver authentication (also bound tokens), registrations of receivers, signing, outbox with push and poll, behind store traits that are in memory by default; its README says what it leaves out | core, `jsonwebtoken`, `tokio` (dev-depends on receiver and test, which do not depend on it) |
+| `easyssf-transmitter-sqlx` | **Not published.** The stores of the transmitter on a database, with the schema and the migrations of `easyssf-transmitter-jdbc` of the Java library | transmitter, core with `sql` |
 | `examples-receiver/*` | The port of the Spring Boot examples (resource server, OIDC client, SCIM provisioning, Keycloak compose), not published; see `examples-receiver/AGENTS.md` | receiver, axum crate, test |
 | `examples-transmitter/*` | Three of the transmitter examples of the Java library (plain transmitter, WISE transmitter, relay) and what they share, not published; see `examples-transmitter/AGENTS.md` | transmitter, core; the relay also receiver and axum crate |
 
@@ -65,7 +66,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
 - The tests need no network and no Docker: `TestTransmitter` answers in-process and the sqlx tests
   run on SQLite in memory. `EASYSSF_DATABASE_TESTS=true` with `EASYSSF_POSTGRES_URL`,
   `EASYSSF_MYSQL_URL` and `EASYSSF_MARIADB_URL` runs the store tests on those databases as well (CI does, in the `database`
-  job). Run them when the SQL or the schema changes, and say so.
+  job), those of `easyssf-receiver-sqlx` and of `easyssf-transmitter-sqlx`. Run them when the SQL or the schema changes, and say so.
 - `TestTransmitter::new()` shares one 2048 bit key per process: generating one takes long enough
   that the tests would crawl otherwise. `TestSigningKey::generate` always makes a fresh key, for
   SETs the receiver must reject.
@@ -87,7 +88,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   Oracle Database and Microsoft SQL Server (`V1__baseline.oracle.sql`, `.sqlserver.sql`) are copied
   and not embedded, as sqlx has no driver for either. CI compares them with the
   `main` branch of the Java repository, so the `schema` job fails when Java changes them: port the
-  change then. Change them in the Java repository first.
+  change then. Change them in the Java repository first. The same holds for `sql/schema.sql` and
+  `sql/migration/*.sql` of `easyssf-transmitter-sqlx`, the copies of `easyssf-transmitter-jdbc`:
+  a new migration there is a new entry in `SsfTransmitterSqlSchema`.
 - Identifier columns (`ISSUER`, `JTI`, `ID`) are compared exactly. `schema.sql` cannot say so in
   standard SQL, so `SsfSqlSchema::exact_identifier_statements` holds the statements MySQL and
   MariaDB need on top (the two scripts, checked against it by a test). `SsfSqlSchema::prepare_table`

@@ -1,0 +1,61 @@
+# easyssf-transmitter-sqlx
+
+Database stores for [`easyssf-transmitter`](../easyssf-transmitter) on sqlx: the streams, the
+subjects of the streams, the outbox and the registrations of receivers survive a restart, and
+several instances of an application share them. A proof of concept like the transmitter and **not
+published** (`publish = false`); it follows `easyssf-transmitter-jdbc` of
+[easyssf for Java](https://github.com/easyssf/easyssf).
+
+```rust
+let stores = SsfTransmitterSqlStores::new(SqlxSsfSqlOperations::sqlite(pool), "EASYSSF_")?;
+stores.migrate().await?;                       // creates the tables or brings them up to date
+let transmitter = stores
+    .apply(SsfTransmitter::builder(settings, signer))
+    .http_client(http)
+    .build()?;
+// the same registrations for what authenticates the receivers
+let authenticator = JwtSsfReceiverAuthenticator::new(issuer, keys)
+    .with_receiver_registrations(stores.receiver_registrations());
+```
+
+It runs the SQL through `SsfSqlOperations` of `easyssf-core` (`easyssf_core::sql`), as the stores
+of the receiver do, and is tested on SQLite,
+PostgreSQL, MySQL and MariaDB (features `sqlite`, `postgres`, `mysql`).
+
+## Schema
+
+[`sql/schema.sql`](sql/schema.sql) and the numbered scripts in [`sql/migration/`](sql/migration)
+are copies of the files of the Java library, byte for byte:
+
+| Version | |
+|---|---|
+| 1 | The tables: `OUTBOX`, `LOCK`, `STREAM`, `STREAM_SUBJECT`, `RECEIVER`, under the prefix `EASYSSF_` or one of your own. |
+| 2 | How often a stream was disabled, its generation. |
+| 3 | An index for the entries of the outbox that were settled long enough ago to be removed. |
+| 4 | An index for the entries of one issuer. |
+
+`SsfTransmitterSqlStores::migrate()` applies the ones that were not applied yet, each once, with
+one of several instances that start together, and notes them in the version table
+(`EASYSSF_SCHEMA_VERSION`, component `transmitter`), where the receiver has rows of its own.
+`mismatch()` says whether the tables are the ones of this release, for an application that changes
+its schema by other means. The variants for Oracle Database and Microsoft SQL Server are copied
+and not embedded, as sqlx has no driver for either.
+
+Everything that is looked up is looked up by a column ending in `_KEY`, the SHA-256 of what it
+stands for: an issuer is a URL of any length, and the default collations of MySQL and MariaDB take
+`A` for `a`, which a `jti` or the name of a receiver must not be.
+
+## What it does not do
+
+- The rows are written for this transmitter. The tables are the ones of the Java library, but a
+  Java transmitter and this one do not share an outbox.
+- The `Authorization` header a receiver wants its pushes to carry is kept as it was sent, in the
+  `REQUEST` column of a stream: the database is to be protected as a secret is. The Java library
+  has a `SsfSecretStore` for it.
+- The signing key is not kept.
+- A SET that is due is handed to one of the instances that share the tables: it is claimed for a
+  while, and given back with what became of the push, or by not doing so in time. Nothing keeps
+  two instances from changing the same stream at the same moment, or from creating two streams
+  for one receiver: the table `EASYSSF_LOCK` is created and not used.
+- A time of a stream is kept in seconds, as the schema has it.
+- A store does not take part in a transaction of the application.

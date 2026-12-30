@@ -1,0 +1,931 @@
+//! The stores of the transmitter on a database, after `JdbcSsfStreamStoresTests`,
+//! `JdbcSsfOutboxStoreTests` and `JdbcSsfTransmitterSchemaTests` of the Java library: on SQLite
+//! always, and on PostgreSQL, MySQL and MariaDB when `EASYSSF_DATABASE_TESTS=true` and
+//! `EASYSSF_POSTGRES_URL` / `EASYSSF_MYSQL_URL` / `EASYSSF_MARIADB_URL` name the databases
+//! (features `postgres`, `mysql`; MariaDB runs on the driver of MySQL).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use easyssf_core::event::subjects;
+use easyssf_core::http::{SsfHttpClient, SsfHttpRequest, SsfHttpResponse};
+use easyssf_core::sql::{SqlxSsfSqlOperations, SsfSqlOperations, SsfSqlScripts};
+use easyssf_core::stream::{SsfStreamDelivery, SsfStreamRequest, SsfStreamState};
+use easyssf_core::{BoxError, SsfDeliveryMethod, SsfGenericEvent, SsfSubject, event_types};
+use easyssf_transmitter::{
+    Clock, JwtSsfSetSigner, SsfDeadLetterCause, SsfDefaultSubjects, SsfOutboxEntry, SsfOutboxSettings, SsfOutboxStatus,
+    SsfOutboxStore, SsfOutboxUpdate, SsfReceiverRegistration, SsfReceiverRegistrationStore, SsfStreamStore,
+    SsfStreamSubjectStore, SsfTransmitter, SsfTransmitterSettings,
+};
+use easyssf_transmitter_sqlx::{SsfTransmitterSqlSchema, SsfTransmitterSqlStores};
+use serde_json::{Map, Value, json};
+use url::Url;
+
+const ISSUER: &str = "https://tx.example/tenants/a";
+const OTHER: &str = "https://tx.example/tenants/b";
+const PREFIX: &str = "EASYSSF_";
+
+/// The databases shared by the tests are used by one test at a time.
+static SHARED_DATABASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Databases {
+    databases: Vec<(&'static str, Arc<dyn SsfSqlOperations>)>,
+    _shared: Option<tokio::sync::MutexGuard<'static, ()>>,
+}
+
+/// Every database the tests run on, each empty: SQLite in memory, and the ones the environment
+/// names.
+async fn databases() -> Databases {
+    let mut all: Vec<(&'static str, Arc<dyn SsfSqlOperations>)> = Vec::new();
+    #[allow(unused_mut)]
+    let mut shared = None;
+    let sqlite = sqlx::sqlite::SqlitePoolOptions::new()
+        // one connection: a database in memory is one per connection
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    all.push(("sqlite", Arc::new(SqlxSsfSqlOperations::sqlite(sqlite))));
+    if std::env::var("EASYSSF_DATABASE_TESTS").ok().as_deref() == Some("true") {
+        shared = Some(SHARED_DATABASES.lock().await);
+        #[cfg(feature = "postgres")]
+        if let Ok(url) = std::env::var("EASYSSF_POSTGRES_URL") {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&url)
+                .await
+                .unwrap();
+            all.push(("postgres", Arc::new(SqlxSsfSqlOperations::postgres(pool))));
+        }
+        #[cfg(feature = "mysql")]
+        for (name, variable) in [("mysql", "EASYSSF_MYSQL_URL"), ("mariadb", "EASYSSF_MARIADB_URL")] {
+            if let Ok(url) = std::env::var(variable) {
+                let pool = sqlx::mysql::MySqlPoolOptions::new()
+                    .max_connections(4)
+                    .connect(&url)
+                    .await
+                    .unwrap();
+                all.push((name, Arc::new(SqlxSsfSqlOperations::mysql(pool))));
+            }
+        }
+    }
+    for (_, db) in &all {
+        drop_tables(&**db).await;
+    }
+    Databases {
+        databases: all,
+        _shared: shared,
+    }
+}
+
+async fn drop_tables(db: &dyn SsfSqlOperations) {
+    for prefix in [PREFIX, "X_"] {
+        for table in SsfTransmitterSqlSchema::TABLES {
+            let _ = db.execute(&format!("DROP TABLE {prefix}{table}")).await;
+        }
+    }
+    // the rows of the transmitter only: the receiver has its own there
+    let _ = db
+        .execute(&format!(
+            "DELETE FROM {} WHERE COMPONENT = 'transmitter'",
+            SsfSqlScripts::schema_version_table(PREFIX)
+        ))
+        .await;
+    let _ = db
+        .execute(&format!("DROP TABLE {}", SsfSqlScripts::schema_version_table("X_")))
+        .await;
+}
+
+async fn stores(db: &Arc<dyn SsfSqlOperations>) -> SsfTransmitterSqlStores {
+    let stores = SsfTransmitterSqlStores::new(db.clone(), PREFIX).unwrap();
+    stores.migrate().await.unwrap();
+    stores
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+/// A clock the tests move by hand, on a whole second: a stream is kept to the second.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<SystemTime>>);
+
+impl TestClock {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )))
+    }
+
+    fn now(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+
+    fn clock(&self) -> Clock {
+        let time = self.0.clone();
+        Arc::new(move || *time.lock().unwrap())
+    }
+
+    fn advance(&self, duration: Duration) {
+        *self.0.lock().unwrap() += duration;
+    }
+}
+
+// ---- schema
+
+#[tokio::test]
+async fn tables_are_created_once_and_are_the_ones_of_the_release() {
+    for (name, db) in databases().await.databases {
+        let stores = SsfTransmitterSqlStores::new(db.clone(), PREFIX).unwrap();
+        // behind before they are there
+        assert!(stores.mismatch().await.unwrap().is_some(), "{name}");
+        let applied = stores.migrate().await.unwrap();
+        assert_eq!(
+            applied.iter().map(|step| step.version).collect::<Vec<_>>(),
+            [1, 2, 3, 4],
+            "{name}"
+        );
+        for table in SsfTransmitterSqlSchema::TABLES {
+            assert!(
+                db.table_exists(&format!("{PREFIX}{table}")).await.unwrap(),
+                "{name} {table}"
+            );
+        }
+        assert_eq!(stores.mismatch().await.unwrap(), None, "{name}");
+        // and nothing the second time
+        assert!(stores.migrate().await.unwrap().is_empty(), "{name}");
+
+        // under another prefix as well, with a version table of its own
+        let other = SsfTransmitterSqlStores::new(db.clone(), "X_").unwrap();
+        assert_eq!(other.migrate().await.unwrap().len(), 4, "{name}");
+        assert!(db.table_exists("X_OUTBOX").await.unwrap(), "{name}");
+        drop_tables(&*db).await;
+    }
+    // a prefix that is no name
+    let sqlite = databases().await.databases.remove(0).1;
+    assert!(SsfTransmitterSqlStores::new(sqlite, "X; DROP TABLE Y").is_err());
+}
+
+/// The schema a database that is new gets is the one the migrations lead to: the same
+/// statements, but for the comments and the order.
+#[test]
+fn schema_is_what_the_migrations_lead_to() {
+    let normalized = |statement: &str| statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    let schema: Vec<String> = SsfSqlScripts::statements(SsfTransmitterSqlSchema::SCHEMA_SQL)
+        .iter()
+        .map(|statement| normalized(statement))
+        .collect();
+    let mut tables: HashMap<String, String> = HashMap::new();
+    let mut others: Vec<String> = Vec::new();
+    for step in SsfTransmitterSqlSchema::migrations(PREFIX) {
+        for statement in step.statements {
+            let statement = normalized(&statement);
+            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
+                let table = rest.split_whitespace().next().unwrap().to_owned();
+                tables.insert(table, statement);
+            } else if let Some(rest) = statement.strip_prefix("ALTER TABLE ") {
+                // a column that is added is the last one of its table in the schema
+                let (table, column) = rest.split_once(" ADD ").unwrap();
+                let created = tables.get_mut(table).unwrap();
+                let (columns, constraints) = created.split_once(" CONSTRAINT ").unwrap();
+                *created = format!("{columns} {column}, CONSTRAINT {constraints}");
+            } else {
+                others.push(statement);
+            }
+        }
+    }
+    assert_eq!(tables.len(), 5);
+    for statement in tables.values().chain(&others) {
+        assert!(schema.contains(statement), "{statement}");
+    }
+    assert_eq!(schema.len(), tables.len() + others.len());
+}
+
+// ---- streams
+
+fn stream(
+    transmitter_issuer: &str,
+    id: &str,
+    receiver: &str,
+    clock: &TestClock,
+) -> easyssf_transmitter::SsfEventStream {
+    let request = SsfStreamRequest::builder()
+        .delivery(
+            SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap())
+                .with_authorization_header(Some("Bearer push-secret"))
+                .with_property("https://vendor.example/batch", 10)
+                .unwrap(),
+        )
+        .events_requested(&["CaepSessionRevoked"])
+        .unwrap()
+        .description("a stream")
+        .property("https://vendor.example/priority", "high")
+        .unwrap();
+    let configuration = easyssf_core::stream::SsfStreamConfiguration::builder(request.clone())
+        .stream_id(id)
+        .issuer(transmitter_issuer)
+        .audience(&[receiver.to_owned()])
+        .events_supported(&[event_types::CAEP_SESSION_REVOKED.to_owned()])
+        .build()
+        .unwrap();
+    easyssf_transmitter::SsfEventStream::of(
+        receiver,
+        configuration,
+        request,
+        easyssf_core::stream::SsfStreamStatus::of(id, SsfStreamState::Paused, Some("maintenance")),
+        3,
+        clock.now(),
+        clock.now() + Duration::from_secs(5),
+        Some(clock.now() + Duration::from_secs(2)),
+    )
+}
+
+#[tokio::test]
+async fn stream_is_read_as_it_was_saved() {
+    for (name, db) in databases().await.databases {
+        let streams = stores(&db).await.streams();
+        let clock = TestClock::new();
+        assert!(streams.find(ISSUER, "s-1").await.unwrap().is_none(), "{name}");
+        assert!(!streams.delete(ISSUER, "s-1").await.unwrap(), "{name}");
+
+        let saved = stream(ISSUER, "s-1", "Acme", &clock);
+        streams.save(ISSUER, &saved).await.unwrap();
+        // with the header of its pushes, the members nobody defines, its status and its times
+        assert_eq!(
+            streams.find(ISSUER, "s-1").await.unwrap(),
+            Some(saved.clone()),
+            "{name}"
+        );
+        // of this transmitter, under this identifier as it is written
+        assert!(streams.find(OTHER, "s-1").await.unwrap().is_none(), "{name}");
+        assert!(streams.find(ISSUER, "S-1").await.unwrap().is_none(), "{name}");
+
+        // saved again it is replaced
+        let mut changed = stream(ISSUER, "s-1", "Acme", &clock);
+        changed = easyssf_transmitter::SsfEventStream::of(
+            changed.receiver(),
+            changed.configuration().clone(),
+            SsfStreamRequest::builder().delivery(SsfStreamDelivery::poll()),
+            easyssf_core::stream::SsfStreamStatus::of("s-1", SsfStreamState::Enabled, None),
+            4,
+            changed.created_at(),
+            clock.now() + Duration::from_secs(60),
+            None,
+        );
+        streams.save(ISSUER, &changed).await.unwrap();
+        assert_eq!(streams.find(ISSUER, "s-1").await.unwrap(), Some(changed), "{name}");
+
+        // in the order they were created in
+        clock.advance(Duration::from_secs(1));
+        streams
+            .save(ISSUER, &stream(ISSUER, "a-2", "Other", &clock))
+            .await
+            .unwrap();
+        streams
+            .save(OTHER, &stream(OTHER, "s-9", "Acme", &clock))
+            .await
+            .unwrap();
+        let all = streams.find_all(ISSUER).await.unwrap();
+        assert_eq!(
+            all.iter().map(|stream| stream.stream_id()).collect::<Vec<_>>(),
+            ["s-1", "a-2"],
+            "{name}"
+        );
+        assert!(streams.delete(ISSUER, "s-1").await.unwrap(), "{name}");
+        assert_eq!(streams.find_all(ISSUER).await.unwrap().len(), 1, "{name}");
+        assert_eq!(streams.find_all(OTHER).await.unwrap().len(), 1, "{name}");
+    }
+}
+
+// ---- subjects
+
+#[tokio::test]
+async fn subject_is_compared_as_a_whole_whatever_the_order_of_its_members() {
+    for (name, db) in databases().await.databases {
+        let subjects = stores(&db).await.stream_subjects();
+        let alice = object(json!({ "format": "iss_sub", "iss": "https://idp", "sub": "alice" }));
+        let reordered = object(json!({ "sub": "alice", "iss": "https://idp", "format": "iss_sub" }));
+        let other_case = object(json!({ "format": "iss_sub", "iss": "https://idp", "sub": "Alice" }));
+        subjects.register(ISSUER, "s", &alice).await.unwrap();
+        // noted already
+        subjects.register(ISSUER, "s", &reordered).await.unwrap();
+        subjects.register(ISSUER, "t", &other_case).await.unwrap();
+        let with = |issuer: &'static str, subject: Map<String, Value>| {
+            let subjects = subjects.clone();
+            async move {
+                let mut streams: Vec<String> = subjects
+                    .streams_with_any(issuer, &[subject])
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                streams.sort();
+                streams
+            }
+        };
+        assert_eq!(with(ISSUER, reordered.clone()).await, ["s"], "{name}");
+        assert_eq!(with(ISSUER, other_case.clone()).await, ["t"], "{name}");
+        assert!(with(OTHER, alice.clone()).await.is_empty(), "{name}");
+        let any = subjects
+            .streams_with_any(ISSUER, &[alice.clone(), other_case.clone(), subjects::opaque("nobody")])
+            .await
+            .unwrap();
+        assert_eq!(any.len(), 2, "{name}");
+        assert!(
+            subjects.streams_with_any(ISSUER, &[]).await.unwrap().is_empty(),
+            "{name}"
+        );
+
+        subjects.unregister(ISSUER, "s", &reordered).await.unwrap();
+        assert!(with(ISSUER, alice.clone()).await.is_empty(), "{name}");
+        subjects.clear(ISSUER, "t").await.unwrap();
+        assert!(with(ISSUER, other_case).await.is_empty(), "{name}");
+    }
+}
+
+// ---- outbox
+
+fn entry(id: &str, stream_id: &str, jti: &str, delivery: SsfDeliveryMethod, queued_at: SystemTime) -> SsfOutboxEntry {
+    SsfOutboxEntry {
+        id: id.to_owned(),
+        stream_id: stream_id.to_owned(),
+        delivery,
+        jti: jti.to_owned(),
+        event_type: event_types::CAEP_SESSION_REVOKED.to_owned(),
+        set: format!("header.{jti}.signature"),
+        status: SsfOutboxStatus::Pending,
+        attempts: 0,
+        next_attempt_at: None,
+        last_error: None,
+        dead_letter_cause: None,
+        generation: 2,
+        queued_at,
+        settled_at: None,
+    }
+}
+
+async fn jtis(outbox: &impl SsfOutboxStore, stream_id: &str, status: SsfOutboxStatus) -> Vec<String> {
+    outbox
+        .entries(ISSUER, stream_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.status == status)
+        .map(|entry| entry.jti)
+        .collect()
+}
+
+#[tokio::test]
+async fn set_is_queued_once_for_a_stream_and_fetched_acknowledged_and_reported() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let poll = |id: &str, jti: &str| entry(id, "s", jti, SsfDeliveryMethod::Poll, clock.now());
+
+        let first = poll("1", "order-A");
+        assert!(outbox.enqueue_if_absent(ISSUER, &first).await.unwrap(), "{name}");
+        // the stream has a SET with that jti, whatever its identifier in the outbox is
+        assert!(
+            !outbox.enqueue_if_absent(ISSUER, &poll("2", "order-A")).await.unwrap(),
+            "{name}"
+        );
+        // a jti that differs in case is another one, and so is the jti of another stream or
+        // another transmitter
+        assert!(
+            outbox.enqueue_if_absent(ISSUER, &poll("3", "order-a")).await.unwrap(),
+            "{name}"
+        );
+        let of_another_stream = entry("4", "t", "order-A", SsfDeliveryMethod::Poll, clock.now());
+        assert!(
+            outbox.enqueue_if_absent(ISSUER, &of_another_stream).await.unwrap(),
+            "{name}"
+        );
+        assert!(
+            outbox.enqueue_if_absent(OTHER, &poll("5", "order-A")).await.unwrap(),
+            "{name}"
+        );
+        assert!(outbox.has(ISSUER, "s", "order-A").await.unwrap(), "{name}");
+        assert!(!outbox.has(ISSUER, "s", "order-B").await.unwrap(), "{name}");
+        assert!(!outbox.has(ISSUER, "u", "order-A").await.unwrap(), "{name}");
+
+        // as it was queued, the oldest first
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap()[0], first, "{name}");
+        assert!(
+            outbox.enqueue_if_absent(ISSUER, &poll("6", "order-C")).await.unwrap(),
+            "{name}"
+        );
+        let pending = outbox.pending_polls(ISSUER, "s", 2).await.unwrap();
+        assert_eq!(
+            pending.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["order-A", "order-a"],
+            "{name}"
+        );
+        assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 3, "{name}");
+
+        // acknowledged once, and only what waits
+        clock.advance(Duration::from_secs(3));
+        let acknowledged = ["order-A".to_owned(), "order-A".to_owned(), "nothing".to_owned()];
+        assert_eq!(
+            outbox
+                .acknowledge(ISSUER, "s", &acknowledged, clock.now())
+                .await
+                .unwrap(),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            outbox
+                .acknowledge(ISSUER, "s", &acknowledged, clock.now())
+                .await
+                .unwrap(),
+            0,
+            "{name}"
+        );
+        let delivered = &outbox.entries(ISSUER, "s").await.unwrap()[0];
+        assert_eq!(delivered.status, SsfOutboxStatus::Delivered, "{name}");
+        assert_eq!(delivered.settled_at, Some(clock.now()), "{name}");
+        assert_eq!(
+            jtis(&outbox, "t", SsfOutboxStatus::Pending).await,
+            ["order-A"],
+            "{name}"
+        );
+
+        // reported by the receiver: given up with what it said
+        let reasons = HashMap::from([
+            ("order-a".to_owned(), "{\"err\":\"invalid_request\"}".to_owned()),
+            ("order-A".to_owned(), "late".to_owned()),
+        ]);
+        let refused = outbox.reject(ISSUER, "s", &reasons, clock.now()).await.unwrap();
+        assert_eq!(refused.len(), 1, "{name}");
+        assert_eq!(refused[0].jti, "order-a", "{name}");
+        assert_eq!(refused[0].status, SsfOutboxStatus::DeadLetter, "{name}");
+        assert_eq!(
+            refused[0].dead_letter_cause,
+            Some(SsfDeadLetterCause::ReceiverError),
+            "{name}"
+        );
+        assert_eq!(
+            refused[0].last_error.as_deref(),
+            Some("{\"err\":\"invalid_request\"}"),
+            "{name}"
+        );
+        assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 1, "{name}");
+
+        outbox
+            .delete(ISSUER, &["6".to_owned(), "nothing".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 0, "{name}");
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap().len(), 2, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_it() {
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let (outbox, other_instance) = (stores.outbox(), stores.outbox());
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        for (id, jti) in [("1", "a"), ("2", "b"), ("3", "c")] {
+            let pushed = entry(id, "s", jti, SsfDeliveryMethod::Push, clock.now());
+            outbox.enqueue_if_absent(ISSUER, &pushed).await.unwrap();
+            clock.advance(Duration::from_millis(10));
+        }
+        // a polled SET and one of another transmitter are not pushed by this one
+        let polled = entry("4", "s", "d", SsfDeliveryMethod::Poll, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &polled).await.unwrap();
+        let of_another = entry("5", "s", "e", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(OTHER, &of_another).await.unwrap();
+
+        let claimed = outbox.claim_due_pushes(ISSUER, clock.now(), 2, lease).await.unwrap();
+        assert_eq!(
+            claimed.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["a", "b"],
+            "{name}"
+        );
+        // the other instance gets what nobody has
+        let others = other_instance
+            .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+            .await
+            .unwrap();
+        assert_eq!(
+            others.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["c"],
+            "{name}"
+        );
+        assert!(
+            outbox
+                .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+
+        // delivered, tried again later, and given up
+        let now = clock.now();
+        outbox
+            .update(ISSUER, "1", &SsfOutboxUpdate::Delivered { at: now })
+            .await
+            .unwrap();
+        let retry = SsfOutboxUpdate::Retry {
+            attempts: 1,
+            next_attempt_at: now + Duration::from_secs(5),
+            error: "503".to_owned(),
+        };
+        outbox.update(ISSUER, "2", &retry).await.unwrap();
+        let given_up = SsfOutboxUpdate::GivenUp {
+            cause: SsfDeadLetterCause::Refused,
+            reason: "400 with\u{0} a NUL".to_owned(),
+            attempts: 1,
+            at: now,
+        };
+        other_instance.update(ISSUER, "3", &given_up).await.unwrap();
+        let entries = outbox.entries(ISSUER, "s").await.unwrap();
+        assert_eq!(entries[0].status, SsfOutboxStatus::Delivered, "{name}");
+        assert_eq!(entries[0].settled_at, Some(now), "{name}");
+        assert_eq!(entries[1].status, SsfOutboxStatus::Pending, "{name}");
+        assert_eq!(
+            (entries[1].attempts, entries[1].last_error.as_deref()),
+            (1, Some("503")),
+            "{name}"
+        );
+        assert_eq!(entries[1].next_attempt_at, Some(now + Duration::from_secs(5)), "{name}");
+        assert_eq!(entries[2].status, SsfOutboxStatus::DeadLetter, "{name}");
+        assert_eq!(
+            entries[2].dead_letter_cause,
+            Some(SsfDeadLetterCause::Refused),
+            "{name}"
+        );
+        assert_eq!(entries[2].last_error.as_deref(), Some("400 with a NUL"), "{name}");
+        // what was settled is not changed by a late word of whoever had it
+        outbox.update(ISSUER, "1", &SsfOutboxUpdate::Held).await.unwrap();
+        assert_eq!(
+            outbox.entries(ISSUER, "s").await.unwrap()[0].status,
+            SsfOutboxStatus::Delivered,
+            "{name}"
+        );
+
+        // not due before its next attempt, and due after it
+        assert!(
+            outbox
+                .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+        clock.advance(Duration::from_secs(6));
+        let again = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(
+            again.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["b"],
+            "{name}"
+        );
+        // an instance that does not say what became of it loses it when its lease is over
+        assert!(
+            other_instance
+                .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+        clock.advance(lease + Duration::from_secs(1));
+        let taken_over = other_instance
+            .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+            .await
+            .unwrap();
+        assert_eq!(taken_over.len(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn what_waits_follows_its_stream() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let updated = "https://schemas.openid.net/secevent/ssf/event-type/stream-updated";
+        for (id, jti, event_type) in [("1", "a", None), ("2", "b", Some(updated)), ("3", "c", None)] {
+            let mut queued = entry(id, "s", jti, SsfDeliveryMethod::Push, clock.now());
+            if let Some(event_type) = event_type {
+                queued.event_type = event_type.to_owned();
+            }
+            outbox.enqueue_if_absent(ISSUER, &queued).await.unwrap();
+            clock.advance(Duration::from_millis(10));
+        }
+        let of_another = entry("9", "t", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &of_another).await.unwrap();
+        outbox
+            .update(ISSUER, "3", &SsfOutboxUpdate::Delivered { at: clock.now() })
+            .await
+            .unwrap();
+
+        // paused: what waits is held, but for the event that says so
+        outbox.hold(ISSUER, "s", &[updated]).await.unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["a"], "{name}");
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Pending).await, ["b"], "{name}");
+        assert_eq!(jtis(&outbox, "t", SsfOutboxStatus::Pending).await, ["a"], "{name}");
+
+        // polled from now on: counted from its first attempt again, also what is held
+        let retry = SsfOutboxUpdate::Retry {
+            attempts: 2,
+            next_attempt_at: clock.now() + Duration::from_secs(60),
+            error: "503".to_owned(),
+        };
+        outbox.update(ISSUER, "2", &retry).await.unwrap();
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+            .await
+            .unwrap();
+        let entries = outbox.entries(ISSUER, "s").await.unwrap();
+        assert!(
+            entries[..2]
+                .iter()
+                .all(|entry| entry.delivery == SsfDeliveryMethod::Poll),
+            "{name}"
+        );
+        assert_eq!((entries[1].attempts, entries[1].next_attempt_at), (0, None), "{name}");
+        // what was delivered stays what it was
+        assert_eq!(entries[2].delivery, SsfDeliveryMethod::Push, "{name}");
+
+        // enabled again: due again
+        outbox.release(ISSUER, "s").await.unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Pending).await, ["a", "b"], "{name}");
+
+        // disabled: nothing is kept for later, but the event that says so and what was settled
+        outbox.discard_queued(ISSUER, "s", &[updated]).await.unwrap();
+        let entries = outbox.entries(ISSUER, "s").await.unwrap();
+        assert_eq!(
+            entries.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["b", "c"],
+            "{name}"
+        );
+        outbox.discard_queued(ISSUER, "s", &[]).await.unwrap();
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap().len(), 1, "{name}");
+        assert_eq!(outbox.entries(ISSUER, "t").await.unwrap().len(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgotten() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let settings = SsfOutboxSettings {
+            pending_max_age: Duration::from_secs(600),
+            delivered_retention: Duration::from_secs(60),
+            dead_letter_retention: Duration::from_secs(3600),
+            ..SsfOutboxSettings::default()
+        };
+        for (id, jti) in [("1", "delivered"), ("2", "waits")] {
+            let queued = entry(id, "s", jti, SsfDeliveryMethod::Push, clock.now());
+            outbox.enqueue_if_absent(ISSUER, &queued).await.unwrap();
+        }
+        let of_another = entry("9", "s", "waits", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(OTHER, &of_another).await.unwrap();
+        outbox
+            .update(ISSUER, "1", &SsfOutboxUpdate::Delivered { at: clock.now() })
+            .await
+            .unwrap();
+
+        outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap().len(), 2, "{name}");
+
+        // delivered more than a minute ago: forgotten
+        clock.advance(Duration::from_secs(61));
+        outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Pending).await, ["waits"], "{name}");
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap().len(), 1, "{name}");
+
+        // waited more than ten minutes: given up, and kept for whoever operates the transmitter
+        clock.advance(Duration::from_secs(600));
+        outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
+        let given_up = &outbox.entries(ISSUER, "s").await.unwrap()[0];
+        assert_eq!(given_up.status, SsfOutboxStatus::DeadLetter, "{name}");
+        assert_eq!(
+            given_up.dead_letter_cause,
+            Some(SsfDeadLetterCause::PendingMaxAge),
+            "{name}"
+        );
+        // of this transmitter only
+        assert_eq!(
+            outbox.entries(OTHER, "s").await.unwrap()[0].status,
+            SsfOutboxStatus::Pending,
+            "{name}"
+        );
+
+        clock.advance(Duration::from_secs(3601));
+        outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
+        assert!(outbox.entries(ISSUER, "s").await.unwrap().is_empty(), "{name}");
+    }
+}
+
+// ---- registrations of receivers
+
+#[tokio::test]
+async fn client_is_one_receiver_of_a_transmitter() {
+    for (name, db) in databases().await.databases {
+        let registrations = stores(&db).await.receiver_registrations();
+        let acme = SsfReceiverRegistration::builder("acme")
+            .client_id("client-1")
+            .events(&["CaepSessionRevoked"])
+            .unwrap()
+            .push_endpoint_patterns(&["https://rx.example/ssf/*"])
+            .unwrap();
+        registrations.save(ISSUER, acme.clone()).await.unwrap();
+        // another receiver of the transmitter cannot be the same client
+        let taken = SsfReceiverRegistration::builder("other").client_id("client-1");
+        let error = registrations.save(ISSUER, taken.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("client-1"), "{name} {error}");
+        assert!(
+            registrations.find_by_name(ISSUER, "other").await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(registrations.save("", acme.clone()).await.is_err(), "{name}");
+        // nor become it
+        registrations
+            .save(ISSUER, SsfReceiverRegistration::builder("other"))
+            .await
+            .unwrap();
+        assert!(registrations.save(ISSUER, taken.clone()).await.is_err(), "{name}");
+
+        // the same receiver again replaces it, and another transmitter has receivers of its own
+        registrations
+            .save(ISSUER, acme.clone().description("Acme"))
+            .await
+            .unwrap();
+        registrations.save(OTHER, taken).await.unwrap();
+        let found = registrations
+            .find_by_client_id(ISSUER, "client-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found, acme.clone().description("Acme"), "{name}");
+        assert_eq!(
+            registrations.find_by_name(ISSUER, "acme").await.unwrap(),
+            Some(found),
+            "{name}"
+        );
+        // a name in another case is another receiver, and so is a client
+        assert!(
+            registrations.find_by_name(ISSUER, "Acme").await.unwrap().is_none(),
+            "{name}"
+        );
+        assert!(
+            registrations
+                .find_by_client_id(ISSUER, "Client-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        // several receivers that are no client at all
+        registrations
+            .save(ISSUER, SsfReceiverRegistration::builder("third"))
+            .await
+            .unwrap();
+        let all = registrations.find_all(ISSUER).await.unwrap();
+        assert_eq!(
+            all.iter().map(|known| known.name()).collect::<Vec<_>>(),
+            ["acme", "other", "third"],
+            "{name}"
+        );
+
+        assert!(registrations.delete(ISSUER, "acme").await.unwrap(), "{name}");
+        assert!(!registrations.delete(ISSUER, "acme").await.unwrap(), "{name}");
+        assert!(
+            registrations
+                .find_by_client_id(ISSUER, "client-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "{name}"
+        );
+        assert_eq!(registrations.find_all(OTHER).await.unwrap().len(), 1, "{name}");
+    }
+}
+
+// ---- a transmitter on the stores
+
+/// A receiver that accepts every push and counts them.
+#[derive(Clone, Default)]
+struct Accepting(Arc<Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl SsfHttpClient for Accepting {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        self.0.lock().unwrap().push(request.body.unwrap_or_default());
+        Ok(SsfHttpResponse::new(202, String::new()))
+    }
+}
+
+fn transmitter(stores: &SsfTransmitterSqlStores, receiver: &Accepting, clock: &TestClock) -> SsfTransmitter {
+    let settings = SsfTransmitterSettings {
+        default_subjects: SsfDefaultSubjects::None,
+        clock: clock.clock(),
+        ..SsfTransmitterSettings::new(ISSUER)
+    };
+    stores
+        .apply(SsfTransmitter::builder(settings, JwtSsfSetSigner::generate()))
+        .http_client(receiver.clone())
+        .build()
+        .unwrap()
+}
+
+/// What the stores are for: an application that stops and starts again has its streams, the
+/// subjects its receivers follow, the SETs that were not delivered and what it knows of its
+/// receivers.
+#[tokio::test]
+async fn transmitter_that_starts_again_has_its_streams_subjects_and_sets() {
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let clock = TestClock::new();
+        let receiver = Accepting::default();
+        let alice = subjects::iss_sub("https://idp.example", "alice");
+        let revoked = SsfGenericEvent::builder("CaepSessionRevoked").build();
+
+        let registration = SsfReceiverRegistration::builder("acme")
+            .audience(&["https://rx.example"])
+            .events(&["CaepSessionRevoked"])
+            .unwrap();
+        stores
+            .receiver_registrations()
+            .save(ISSUER, registration)
+            .await
+            .unwrap();
+
+        let before = transmitter(&stores, &receiver, &clock);
+        let polled = before
+            .create_stream("acme", &SsfStreamRequest::builder().delivery(SsfStreamDelivery::poll()))
+            .await
+            .unwrap();
+        // what the registration says, read from the database
+        assert_eq!(polled.audience(), ["https://rx.example"], "{name}");
+        assert_eq!(polled.events_supported(), [event_types::CAEP_SESSION_REVOKED], "{name}");
+        let push = SsfStreamRequest::builder().delivery(
+            SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap())
+                .with_authorization_header(Some("Bearer push-secret")),
+        );
+        let pushed = before.create_stream("pushed", &push).await.unwrap();
+        for (receiver, stream) in [("acme", &polled), ("pushed", &pushed)] {
+            before.add_subject(receiver, stream.stream_id(), &alice).await.unwrap();
+        }
+        // a second stream of a receiver is refused, as with the stores in memory
+        assert!(before.create_stream("acme", &push).await.is_err(), "{name}");
+        let published = before.publish(&revoked, &SsfSubject::from(Some(&alice))).await.unwrap();
+        assert_eq!(published.len(), 2, "{name}");
+        // paused, with what waits for it held
+        let paused_id = polled.stream_id().unwrap();
+        before
+            .set_stream_status(paused_id, SsfStreamState::Paused, Some("maintenance"))
+            .await
+            .unwrap();
+        drop(before);
+
+        // the application starts again: another transmitter, with another key, on the same tables
+        let after = transmitter(&stores, &receiver, &clock);
+        let streams = after.event_streams().await.unwrap();
+        assert_eq!(streams.len(), 2, "{name}");
+        let paused = after.event_stream(paused_id).await.unwrap().unwrap();
+        assert_eq!(paused.state(), SsfStreamState::Paused, "{name}");
+        assert_eq!(paused.status().reason.as_deref(), Some("maintenance"), "{name}");
+        // the SET that was not pushed is pushed, to where its stream points
+        let summary = after.drain_now().await;
+        assert_eq!(summary.delivered, 1, "{name}");
+        assert_eq!(receiver.0.lock().unwrap().len(), 1, "{name}");
+        assert_eq!(after.drain_now().await.delivered, 0, "{name}");
+        // the receiver still follows alice, and nobody else
+        after
+            .set_stream_status(paused_id, SsfStreamState::Enabled, None)
+            .await
+            .unwrap();
+        let bob = SsfSubject::from(Some(&subjects::iss_sub("https://idp.example", "bob")));
+        assert!(after.publish(&revoked, &bob).await.unwrap().is_empty(), "{name}");
+        assert_eq!(
+            after
+                .publish(&revoked, &SsfSubject::from(Some(&alice)))
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "{name}"
+        );
+        // what waited for the paused stream is fetched, with the event that told of the pause
+        // and the one that tells it is over
+        let answer = after.poll("acme", paused_id, &Map::new()).await.unwrap();
+        assert_eq!(answer["sets"].as_object().unwrap().len(), 4, "{name}");
+
+        // deleted with what waits for it and its subjects
+        after.delete_stream("acme", Some(paused_id)).await.unwrap();
+        assert!(after.outbox_entries(paused_id).await.unwrap().is_empty(), "{name}");
+        let noted = stores
+            .stream_subjects()
+            .streams_with_any(ISSUER, std::slice::from_ref(&alice))
+            .await
+            .unwrap();
+        assert_eq!(noted.len(), 1, "{name}");
+    }
+}

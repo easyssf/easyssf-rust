@@ -1,0 +1,36 @@
+[package]
+name = "easyssf-transmitter-sqlx"
+description = "Database stores for the minimal SSF transmitter, a proof of concept that is not published: streams, their subjects, the outbox and the registrations of receivers on sqlx, with the schema and the numbered migrations of the Java library."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# a proof of concept, as the transmitter it is for: built and tested with the workspace
+publish = false
+
+[dependencies]
+# what runs the SQL and applies the migrations
+easyssf-core = { workspace = true, features = ["sql"] }
+easyssf-transmitter.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["sqlite"]
+sqlite = ["easyssf-core/sqlite"]
+postgres = ["easyssf-core/postgres"]
+mysql = ["easyssf-core/mysql"]
+
+[dev-dependencies]
+sqlx = { workspace = true, features = ["runtime-tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+url.workspace = true
+
+[lints]
+workspace = true

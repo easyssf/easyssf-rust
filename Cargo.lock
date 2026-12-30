@@ -960,8 +960,12 @@ version = "0.10.0-alpha.1"
 dependencies = [
  "async-trait",
  "encoding_rs",
+ "futures-util",
  "reqwest 0.13.5",
  "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
+ "tokio",
  "url",
 ]
 
@@ -1086,6 +1090,21 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "easyssf-transmitter-sqlx"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "serde_json",
+ "sqlx",
+ "tokio",
  "tracing",
  "url",
  "uuid",
