@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use easyssf_core::{SsfDeliveryMethod, event_types, uris};
+use easyssf_core::{SsfDeliveryMethod, SsfProfile, event_types, uris};
 use url::Url;
 
 use crate::patterns;
@@ -30,6 +30,22 @@ impl SsfDefaultSubjects {
             Self::None => "NONE",
         }
     }
+}
+
+/// What a transmitter does with a stream whose receiver went quiet. The specification leaves the
+/// choice to the transmitter (SSF 1.0, section 8.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SsfInactivityAction {
+    /// The stream is paused: its events are kept, and delivered when the receiver enables it
+    /// again. The receiver is told with a stream updated event.
+    #[default]
+    Pause,
+    /// The stream is disabled: what waits is dropped and nothing is kept for it. The receiver is
+    /// told with a stream updated event.
+    Disable,
+    /// The stream is deleted, with what waits for it. The receiver is not told: there is no
+    /// event for it.
+    Delete,
 }
 
 /// How the outbox delivers: how often it looks, how often it tries, how long it keeps what is
@@ -110,6 +126,12 @@ pub struct SsfTransmitterSettings {
     /// The event types the transmitter can send (alias or URI): those of CAEP, RISC and SCIM
     /// Events easyssf has a constant for by default.
     pub events_supported: Vec<String>,
+    /// The profiles the transmitter speaks: SSF 1.0, which is the default, and for receivers
+    /// that were built against the drafts and never moved on [`SsfProfile::SseCaep`]. A
+    /// transmitter that speaks the legacy profile publishes the metadata of the drafts as well,
+    /// and a receiver whose [registration](crate::SsfReceiverRegistration::profile) says so
+    /// names the delivery methods as the drafts did and gets its SETs in their shape.
+    pub profiles: Vec<SsfProfile>,
     /// The delivery methods it offers, push and poll by default.
     pub delivery_methods: Vec<SsfDeliveryMethod>,
     /// Which subjects a stream gets the events of by default, all of them by default.
@@ -138,6 +160,18 @@ pub struct SsfTransmitterSettings {
     /// nobody asked for it (SSF 1.0, section 8.1.4.1), so that its receiver sees that delivery
     /// works. Off by default.
     pub verify_stream_after_creation: bool,
+    /// Whether a receiver may have two streams, one that is pushed to and one it polls, which
+    /// deliver different event types: an event type a receiver asks for with a change of the
+    /// one stream moves there from the other. Off by default: a receiver has one stream (SSF
+    /// 1.0, section 8.1.1.1).
+    pub stream_per_delivery_method: bool,
+    /// After how long without its receiver being seen a stream expires (SSF 1.0, section 8.1.1,
+    /// `inactivity_timeout`), a second at least: its receiver polled, or called the stream
+    /// management API for it. `None`, the default, for never. A registration may say otherwise
+    /// for its receiver.
+    pub inactivity_timeout: Option<Duration>,
+    /// What becomes of a stream that expires; it is paused by default.
+    pub inactivity_action: SsfInactivityAction,
     /// How long after its creation such an event is pushed: when the receiver has the answer
     /// that tells it the stream. 1.5 seconds by default.
     pub verify_stream_after_creation_delay: Duration,
@@ -146,8 +180,9 @@ pub struct SsfTransmitterSettings {
     /// receiver, `http://*` for any, for development, see [`patterns`].
     pub insecure_push_endpoint_patterns: Vec<String>,
     /// How a receiver is authorized at the endpoints of the transmitter, as the metadata names
-    /// it (`authorization_schemes`, SSF 1.0, section 7.1): OAuth 2.0, `urn:ietf:rfc:6749`, by
-    /// default.
+    /// it (`authorization_schemes`, SSF 1.0, section 7.1): bearer tokens, `urn:ietf:rfc:6750`, by
+    /// default. The CAEP Interoperability Profile 1.0 (section 2.3.7) asks for
+    /// `urn:ietf:rfc:6749`.
     pub authorization_schemes: Vec<String>,
     /// How the outbox delivers.
     pub outbox: SsfOutboxSettings,
@@ -161,6 +196,7 @@ impl SsfTransmitterSettings {
         Self {
             issuer: issuer.strip_suffix('/').unwrap_or(issuer).to_owned(),
             events_supported: event_types::deliverable_event_types(),
+            profiles: vec![SsfProfile::Ssf10],
             delivery_methods: vec![SsfDeliveryMethod::Push, SsfDeliveryMethod::Poll],
             default_subjects: SsfDefaultSubjects::All,
             subject_management_enabled: true,
@@ -172,8 +208,11 @@ impl SsfTransmitterSettings {
             verification_regardless_of_status: false,
             verify_stream_after_creation: false,
             verify_stream_after_creation_delay: Duration::from_millis(1500),
+            stream_per_delivery_method: false,
+            inactivity_timeout: None,
+            inactivity_action: SsfInactivityAction::Pause,
             insecure_push_endpoint_patterns: Vec::new(),
-            authorization_schemes: vec!["urn:ietf:rfc:6749".to_owned()],
+            authorization_schemes: vec!["urn:ietf:rfc:6750".to_owned()],
             outbox: SsfOutboxSettings::default(),
             clock: Arc::new(SystemTime::now),
         }
@@ -184,9 +223,10 @@ impl SsfTransmitterSettings {
     /// # Errors
     ///
     /// If the issuer is no https URL, or http URL of a loopback address, with a host and without
-    /// query and fragment; if a pattern is none; or if a number is zero.
+    /// query, fragment and user information; if a pattern is none; or if a number is zero.
     pub fn validate(&self) -> Result<Url, String> {
-        let issuer = Url::parse(&self.issuer).map_err(|e| format!("The issuer is no URL: {e}"))?;
+        // not in the words of the parser: the message is logged and shown
+        let issuer = Url::parse(&self.issuer).map_err(|_| "The issuer is no URL".to_owned())?;
         // as it is written: the url crate reads `https:/host/path` as `https://host/path`, and
         // the endpoints would be below another issuer than the one that is configured
         let authority = self
@@ -203,6 +243,13 @@ impl SsfTransmitterSettings {
         if issuer.query().is_some() || issuer.fragment().is_some() || self.issuer.contains(['?', '#']) {
             return Err("The issuer must not have a query or fragment".to_owned());
         }
+        if uris::has_user_information(&issuer) || uris::has_user_information_text(&self.issuer) {
+            // it is the iss of every SET and the address of the metadata: nothing to log in with
+            return Err("The issuer must not have user information".to_owned());
+        }
+        if self.inactivity_timeout.is_some_and(|timeout| timeout.as_secs() == 0) {
+            return Err("The inactivity timeout must be a second at least".to_owned());
+        }
         patterns::validate(&self.insecure_push_endpoint_patterns)?;
         self.events_supported_uris()?;
         if self
@@ -215,6 +262,9 @@ impl SsfTransmitterSettings {
         if self.delivery_methods.is_empty() {
             return Err("The transmitter must offer a delivery method".to_owned());
         }
+        if self.profiles.is_empty() {
+            return Err("The transmitter must speak a profile".to_owned());
+        }
         if self.max_poll_events == 0 || self.max_set_size == 0 || self.max_request_size == 0 {
             return Err("max_poll_events, max_set_size and max_request_size must be positive".to_owned());
         }
@@ -222,6 +272,11 @@ impl SsfTransmitterSettings {
             return Err("The attempts, the batch size and the interval of the outbox must be positive".to_owned());
         }
         Ok(issuer)
+    }
+
+    /// Whether the transmitter speaks the legacy profile of the drafts, [`SsfProfile::SseCaep`].
+    pub fn speaks_legacy_profile(&self) -> bool {
+        self.profiles.contains(&SsfProfile::SseCaep)
     }
 
     /// The event types the transmitter can send, as URIs, each once: an alias or a URI of

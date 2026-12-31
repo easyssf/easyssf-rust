@@ -774,10 +774,8 @@ async fn set_the_receiver_refuses_is_given_up_and_not_pushed_again() {
     let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(entry.status, SsfOutboxStatus::DeadLetter);
     assert_eq!(entry.dead_letter_cause, Some(SsfDeadLetterCause::Refused));
-    assert_eq!(
-        entry.last_error.as_deref(),
-        Some("HTTP 400 invalid_audience: not for me")
-    );
+    // the error code, and not the description, which is text of the receiver
+    assert_eq!(entry.last_error.as_deref(), Some("HTTP 400 invalid_audience"));
     transmitter.drain_now().await;
     assert_eq!(receiver.pushed(), 1);
 }
@@ -925,7 +923,8 @@ async fn receiver_that_cannot_be_reached_is_tried_again() {
     assert_eq!(transmitter.drain_now().await.retried, 1);
     let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
     assert_eq!(entry.attempts, 1);
-    assert!(entry.last_error.as_deref().unwrap().contains("cannot be reached"));
+    // not what the HTTP client said, which may name the push endpoint with its query
+    assert_eq!(entry.last_error.as_deref(), Some("The request failed"));
 }
 
 /// The endpoint policy is asked again right before every push.

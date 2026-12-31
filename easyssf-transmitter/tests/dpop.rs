@@ -308,7 +308,7 @@ fn now() -> u64 {
 fn access_token(authorization_server: &TestSigningKey, confirmation: Value) -> String {
     let mut claims = object(json!({
         "iss": AUTHORIZATION_SERVER, "sub": "ssf-client", "client_id": "ssf-client",
-        "iat": now(), "exp": now() + 300, "scope": "ssf.manage"
+        "aud": "https://transmitter.example", "iat": now(), "exp": now() + 300, "scope": "ssf.manage"
     }));
     if !confirmation.is_null() {
         claims.insert("cnf".into(), confirmation);

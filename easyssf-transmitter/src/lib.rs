@@ -55,13 +55,18 @@
 //! See the README of the crate for what it leaves out.
 
 mod auth;
+pub mod config;
 mod dpop;
 pub mod endpoints;
 mod error;
+mod introspection;
 mod lock;
+mod mapping;
+mod metrics;
 mod outbox;
 pub mod patterns;
 mod registration;
+mod registry;
 mod settings;
 mod signer;
 mod store;
@@ -79,12 +84,21 @@ pub use dpop::{
 };
 pub use endpoints::{SsfEndpointRequest, SsfEndpointResponse, SsfTransmitterEndpoints};
 pub use error::{SsfTransmitterError, SsfTransmitterErrorReason};
+pub use introspection::{
+    HttpSsfTokenIntrospector, IntrospectionSsfReceiverAuthenticator, SsfIntrospectionClientAuthentication,
+    SsfTokenIntrospector,
+};
 pub use lock::{
     SsfLocalTransmitterLock, SsfPlainSecretStore, SsfSecretContext, SsfSecretStore, SsfTransmitterLock, streams_lock_of,
 };
+pub use mapping::{SsfEventMapper, SsfEventMappingContext, SsfStreamEventFilter, SsfSubjectMapper};
+#[cfg(feature = "metrics")]
+pub use metrics::MetricsSsfTransmitterMetrics;
+pub use metrics::{NoopSsfTransmitterMetrics, SsfPushOutcome, SsfSuppressReason, SsfTransmitterMetrics};
 pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
 pub use registration::{InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore};
-pub use settings::{Clock, SsfDefaultSubjects, SsfOutboxSettings, SsfTransmitterSettings};
+pub use registry::{SsfTransmitterResolver, SsfTransmitters, SsfTransmittersEndpoints};
+pub use settings::{Clock, SsfDefaultSubjects, SsfInactivityAction, SsfOutboxSettings, SsfTransmitterSettings};
 pub use signer::{JwtSsfSetSigner, SsfSetSigner};
 pub use store::{
     InMemorySsfOutboxStore, InMemorySsfStreamStore, InMemorySsfStreamSubjectStore, SsfOutboxStore, SsfStreamStore,
@@ -93,5 +107,6 @@ pub use store::{
 pub use stream::SsfEventStream;
 pub use subjects::{SsfSubjectMatcher, SsfUriOriginSubjectMatcher};
 pub use transmitter::{
-    SsfDrainSummary, SsfPublication, SsfPublishError, SsfPushEndpointPolicy, SsfTransmitter, SsfTransmitterBuilder,
+    SsfDrainSummary, SsfOutboxAdministration, SsfPublication, SsfPublishError, SsfPushEndpointPolicy, SsfTransmitter,
+    SsfTransmitterBuilder,
 };

@@ -3,6 +3,7 @@
 //! that scheme. It is the path that is compared with such a beginning, so the query of the URL
 //! is whatever the receiver chose.
 
+use easyssf_core::uris;
 use url::Url;
 
 /// Checks patterns: each is a URL with scheme, host and path, with `*` at its end at most, or a
@@ -29,14 +30,16 @@ pub fn validate<S: AsRef<str>>(patterns: &[S]) -> Result<(), String> {
         if !fits {
             return Err(format!(
                 "A URL pattern is a URL with scheme, host and path, with * at its end at most, or a scheme followed \
-                 by ://*: {pattern}"
+                 by ://*: {}",
+                uris::for_message_text(pattern)
             ));
         }
         // what a prefix is compared with is the path of a URL, which has no query: a prefix
         // with one would fit no URL
         if pattern.ends_with('*') && pattern.contains('?') {
             return Err(format!(
-                "A URL pattern that ends with * has no query, as it is the path a URL has to begin with: {pattern}"
+                "A URL pattern that ends with * has no query, as it is the path a URL has to begin with: {}",
+                uris::for_message_text(pattern)
             ));
         }
         // a prefix that ends with a dot still stands for a name such as .well-known
@@ -47,7 +50,10 @@ pub fn validate<S: AsRef<str>>(patterns: &[S]) -> Result<(), String> {
             names_another_place(path)
         };
         if names_another_place {
-            return Err(format!("The URL pattern has a path that no URL may use: {pattern}"));
+            return Err(format!(
+                "The URL pattern has a path that no URL may use: {}",
+                uris::for_message_text(pattern)
+            ));
         }
     }
     Ok(())

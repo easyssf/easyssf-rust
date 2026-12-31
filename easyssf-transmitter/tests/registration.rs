@@ -392,7 +392,8 @@ async fn client_is_the_receiver_of_its_registration_with_at_most_its_access() {
             .unwrap()
             .as_secs();
         let claims = object(json!({
-            "iss": AUTHORIZATION_SERVER, "sub": client, "client_id": client, "exp": now + 300, "scope": scope
+            "iss": AUTHORIZATION_SERVER, "sub": client, "client_id": client, "aud": ISSUER, "exp": now + 300,
+            "scope": scope
         }));
         TestTransmitter::sign(&key, Some("at+jwt"), &claims)
     };

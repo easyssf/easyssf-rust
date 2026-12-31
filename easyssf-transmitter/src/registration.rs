@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use easyssf_core::stream::SsfStreamState;
-use easyssf_core::{BoxError, SsfDeliveryMethod, event_types};
+use easyssf_core::{BoxError, SsfDeliveryMethod, SsfProfile, event_types};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -17,8 +17,8 @@ use crate::patterns;
 /// is, the audience of its SETs, the event types it may get, how they may be delivered to it and
 /// where. A receiver without a registration gets what every receiver gets.
 ///
-/// Of what the Java library has here, the profile of the drafts, the inactivity timeout and the
-/// propagation of a trace are not here: this transmitter has none of them.
+/// Of what the Java library has here, the propagation of a trace is not: this transmitter has
+/// none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsfReceiverRegistration {
     name: String,
@@ -30,9 +30,11 @@ pub struct SsfReceiverRegistration {
     access: SsfReceiverAccess,
     push_endpoint_patterns: Vec<String>,
     min_verification_interval: Option<Duration>,
+    inactivity_timeout: Option<Duration>,
     default_stream_status: Option<SsfStreamState>,
     verify_stream_after_creation: Option<bool>,
     verification_regardless_of_status: Option<bool>,
+    profile: SsfProfile,
     attributes: Map<String, Value>,
 }
 
@@ -55,11 +57,22 @@ impl SsfReceiverRegistration {
             access: SsfReceiverAccess::Manage,
             push_endpoint_patterns: Vec::new(),
             min_verification_interval: None,
+            inactivity_timeout: None,
             default_stream_status: None,
             verify_stream_after_creation: None,
             verification_regardless_of_status: None,
+            profile: SsfProfile::Ssf10,
             attributes: Map::new(),
         }
+    }
+
+    /// The profile the receiver speaks, SSF 1.0 by default. A receiver of the legacy profile
+    /// ([`SsfProfile::SseCaep`]) names the delivery methods as the drafts did and gets SETs
+    /// without `sub_id` and `txn`, with a `subject` in their event, where the transmitter
+    /// [speaks that profile](crate::SsfTransmitterSettings::profiles) as well.
+    pub fn profile(mut self, profile: SsfProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// The OAuth 2.0 client the receiver is: a token of that client is one of this receiver. A
@@ -126,6 +139,17 @@ impl SsfReceiverRegistration {
     /// zero for no limit.
     pub fn min_verification_interval(mut self, interval: Duration) -> Self {
         self.min_verification_interval = Some(interval);
+        self
+    }
+
+    /// After how long without the receiver being seen its streams expire, in place of what the
+    /// transmitter says; zero for never. Less than a second is a second.
+    pub fn inactivity_timeout(mut self, timeout: Duration) -> Self {
+        self.inactivity_timeout = Some(if timeout.is_zero() {
+            timeout
+        } else {
+            timeout.max(Duration::from_secs(1))
+        });
         self
     }
 
@@ -201,6 +225,11 @@ impl SsfReceiverRegistration {
         self.min_verification_interval
     }
 
+    /// After how long its streams expire, if the registration says; zero for never.
+    pub fn registered_inactivity_timeout(&self) -> Option<Duration> {
+        self.inactivity_timeout
+    }
+
     /// The status the streams of the receiver start with, if the registration says.
     pub fn registered_default_stream_status(&self) -> Option<SsfStreamState> {
         self.default_stream_status
@@ -220,6 +249,11 @@ impl SsfReceiverRegistration {
     /// What the application keeps with the receiver.
     pub fn registered_attributes(&self) -> &Map<String, Value> {
         &self.attributes
+    }
+
+    /// The profile the receiver speaks.
+    pub fn registered_profile(&self) -> SsfProfile {
+        self.profile
     }
 
     /// The registration as JSON, for a store that keeps it as text; [`from_claims`](Self::from_claims)
@@ -258,6 +292,9 @@ impl SsfReceiverRegistration {
         if let Some(interval) = self.min_verification_interval {
             claims.insert("min_verification_interval".to_owned(), interval.as_secs().into());
         }
+        if let Some(timeout) = self.inactivity_timeout {
+            claims.insert("inactivity_timeout".to_owned(), timeout.as_secs().into());
+        }
         if let Some(status) = self.default_stream_status {
             claims.insert("default_stream_status".to_owned(), status.value().into());
         }
@@ -266,6 +303,11 @@ impl SsfReceiverRegistration {
         }
         if let Some(regardless) = self.verification_regardless_of_status {
             claims.insert("verification_regardless_of_status".to_owned(), regardless.into());
+        }
+        // by the names the Java library keeps it with; SSF 1.0 is what a registration without
+        // the member speaks
+        if self.profile == SsfProfile::SseCaep {
+            claims.insert("profile".to_owned(), "SSE_CAEP".into());
         }
         if !self.attributes.is_empty() {
             claims.insert("attributes".to_owned(), Value::Object(self.attributes.clone()));
@@ -319,6 +361,10 @@ impl SsfReceiverRegistration {
             None | Some(Value::Null) => None,
             Some(seconds) => Some(Duration::from_secs(seconds.as_u64()?)),
         };
+        registration.inactivity_timeout = match claims.get("inactivity_timeout") {
+            None | Some(Value::Null) => None,
+            Some(seconds) => Some(Duration::from_secs(seconds.as_u64()?)),
+        };
         registration.default_stream_status = match claims.get("default_stream_status") {
             None | Some(Value::Null) => None,
             Some(status) => Some(SsfStreamState::from_status(status.as_str()?)?),
@@ -330,6 +376,14 @@ impl SsfReceiverRegistration {
         };
         registration.verify_stream_after_creation = flag("verify_stream_after_creation")?;
         registration.verification_regardless_of_status = flag("verification_regardless_of_status")?;
+        // a profile that is not known is not taken for SSF 1.0: the SETs would have another shape
+        // than the receiver reads
+        registration.profile = match claims.get("profile") {
+            None | Some(Value::Null) => SsfProfile::Ssf10,
+            Some(Value::String(profile)) if profile == "SSF_1_0" => SsfProfile::Ssf10,
+            Some(Value::String(profile)) if profile == "SSE_CAEP" => SsfProfile::SseCaep,
+            Some(_) => return None,
+        };
         registration.attributes = match claims.get("attributes") {
             None | Some(Value::Null) => Map::new(),
             Some(Value::Object(attributes)) => attributes.clone(),

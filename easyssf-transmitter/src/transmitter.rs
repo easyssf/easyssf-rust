@@ -1,5 +1,6 @@
 //! One issuer: its settings, metadata and keys, its streams, and `publish`.
 
+use easyssf_core::uris;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -8,7 +9,7 @@ use easyssf_core::event::subjects;
 use easyssf_core::http::{SsfHttpClient, SsfHttpRequest};
 use easyssf_core::metadata::SsfTransmitterMetadata;
 use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamEvent, SsfStreamRequest, SsfStreamState, SsfStreamStatus};
-use easyssf_core::{BoxError, SsfDeliveryMethod, SsfEvent, SsfSubject, SsfVersion, event_types, protocol};
+use easyssf_core::{BoxError, SsfDeliveryMethod, SsfEvent, SsfProfile, SsfSubject, SsfVersion, event_types, protocol};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -19,11 +20,13 @@ use crate::error::{SsfTransmitterError, SsfTransmitterErrorReason};
 use crate::lock::{
     SsfLocalTransmitterLock, SsfPlainSecretStore, SsfSecretContext, SsfSecretStore, SsfTransmitterLock, streams_lock_of,
 };
+use crate::mapping::{SsfEventMapper, SsfEventMappingContext, SsfStreamEventFilter, SsfSubjectMapper};
+use crate::metrics::{NoopSsfTransmitterMetrics, SsfPushOutcome, SsfSuppressReason, SsfTransmitterMetrics};
 use crate::outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
 use crate::registration::{
     InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore,
 };
-use crate::settings::{SsfDefaultSubjects, SsfTransmitterSettings};
+use crate::settings::{SsfDefaultSubjects, SsfInactivityAction, SsfTransmitterSettings};
 use crate::signer::SsfSetSigner;
 use crate::store::{
     InMemorySsfOutboxStore, InMemorySsfStreamStore, InMemorySsfStreamSubjectStore, SsfOutboxStore, SsfStreamStore,
@@ -156,9 +159,41 @@ pub struct SsfTransmitterBuilder {
     outbox: Arc<dyn SsfOutboxStore>,
     lock: Arc<dyn SsfTransmitterLock>,
     secrets: Arc<dyn SsfSecretStore>,
+    metrics: Arc<dyn SsfTransmitterMetrics>,
+    event_filter: Option<Arc<dyn SsfStreamEventFilter>>,
+    subject_mapper: Option<Arc<dyn SsfSubjectMapper>>,
+    event_mapper: Option<Arc<dyn SsfEventMapper>>,
 }
 
 impl SsfTransmitterBuilder {
+    /// Decides whether an event about a subject is one for a stream at all, on top of what its
+    /// receiver registered, see [`SsfStreamEventFilter`]. Every event is, by default.
+    pub fn event_filter(mut self, filter: impl SsfStreamEventFilter) -> Self {
+        self.event_filter = Some(Arc::new(filter));
+        self
+    }
+
+    /// Says how a receiver knows a subject, see [`SsfSubjectMapper`]: pairwise identifiers for
+    /// instance. As the application does, by default.
+    pub fn subject_mapper(mut self, mapper: impl SsfSubjectMapper) -> Self {
+        self.subject_mapper = Some(Arc::new(mapper));
+        self
+    }
+
+    /// Says what the payload of an event is for a receiver, see [`SsfEventMapper`]. As the
+    /// application published it, by default.
+    pub fn event_mapper(mut self, mapper: impl SsfEventMapper) -> Self {
+        self.event_mapper = Some(Arc::new(mapper));
+        self
+    }
+
+    /// What is told what the transmitter does, to count and time it; nothing by default. With
+    /// the feature `metrics`, `MetricsSsfTransmitterMetrics` records with the `metrics` facade.
+    pub fn metrics(mut self, metrics: impl SsfTransmitterMetrics) -> Self {
+        self.metrics = Arc::new(metrics);
+        self
+    }
+
     /// The lock the streams are changed under, which the instances of an application share
     /// where they share the stores; one of this process by default.
     pub fn lock(mut self, lock: impl SsfTransmitterLock) -> Self {
@@ -248,6 +283,10 @@ impl SsfTransmitterBuilder {
                 outbox: self.outbox,
                 lock: self.lock,
                 secrets: self.secrets,
+                metrics: self.metrics,
+                event_filter: self.event_filter,
+                subject_mapper: self.subject_mapper,
+                event_mapper: self.event_mapper,
                 stream_changes: Arc::new(tokio::sync::Mutex::new(())),
                 draining: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
@@ -271,6 +310,10 @@ struct Inner {
     /// a change that is told to the delivery after a later one was made would undo it.
     lock: Arc<dyn SsfTransmitterLock>,
     secrets: Arc<dyn SsfSecretStore>,
+    metrics: Arc<dyn SsfTransmitterMetrics>,
+    event_filter: Option<Arc<dyn SsfStreamEventFilter>>,
+    subject_mapper: Option<Arc<dyn SsfSubjectMapper>>,
+    event_mapper: Option<Arc<dyn SsfEventMapper>>,
     stream_changes: Arc<tokio::sync::Mutex<()>>,
     /// One look through the outbox at a time.
     draining: tokio::sync::Mutex<()>,
@@ -307,6 +350,10 @@ impl SsfTransmitter {
             outbox: Arc::new(InMemorySsfOutboxStore::new()),
             lock: Arc::new(SsfLocalTransmitterLock::new()),
             secrets: Arc::new(SsfPlainSecretStore),
+            metrics: Arc::new(NoopSsfTransmitterMetrics),
+            event_filter: None,
+            subject_mapper: None,
+            event_mapper: None,
         }
     }
 
@@ -410,8 +457,13 @@ impl SsfTransmitter {
             return;
         };
         let context = self.secret_of(receiver, stream_id);
-        if let Err(error) = self.inner.secrets.delete(context, reference).await {
-            tracing::warn!(stream = stream_id, receiver, %error, "Could not remove the secret of a stream");
+        if self.inner.secrets.delete(context, reference).await.is_err() {
+            // not what the secret store said: a vault that is away may name its URL with a token
+            tracing::warn!(
+                stream = stream_id,
+                receiver,
+                "Could not remove the secret of a stream, the secret store failed"
+            );
         }
     }
 
@@ -454,10 +506,119 @@ impl SsfTransmitter {
         let Some(stream_id) = stream_id.filter(|id| !id.trim().is_empty()) else {
             return Err(SsfTransmitterError::invalid("stream_id is required"));
         };
-        self.find(stream_id)
+        let stream = self
+            .find(stream_id)
             .await?
             .filter(|stream| stream.receiver() == receiver)
-            .ok_or_else(SsfTransmitterError::not_found)
+            .ok_or_else(SsfTransmitterError::not_found)?;
+        self.seen(&stream).await?;
+        Ok(stream)
+    }
+
+    /// After how long without activity a stream of the receiver expires: what its registration
+    /// says, zero there for never, or what the transmitter says for all receivers.
+    fn inactivity_timeout_of(&self, registration: Option<&SsfReceiverRegistration>) -> Option<Duration> {
+        match registration.and_then(SsfReceiverRegistration::registered_inactivity_timeout) {
+            Some(own) => (!own.is_zero()).then_some(own),
+            None => self.inner.settings.inactivity_timeout,
+        }
+    }
+
+    /// Notes that the receiver of a stream was seen: it polled, or it called the stream
+    /// management API for the stream, both of which come by here. That is what an inactivity
+    /// timeout counts from (SSF 1.0, section 8.1.1). It is written a tenth of the timeout after
+    /// it was written last at the earliest, so that a receiver that polls every second does not
+    /// make the store write every second; and not at all for a receiver without a timeout.
+    async fn seen(&self, stream: &SsfEventStream) -> Result<(), SsfTransmitterError> {
+        let registration = self.receiver_registration(stream.receiver()).await?;
+        let Some(timeout) = self.inactivity_timeout_of(registration.as_ref()) else {
+            return Ok(());
+        };
+        let now = self.now();
+        let quiet = now.duration_since(stream.last_activity_at()).unwrap_or_default();
+        if quiet >= timeout / 10 {
+            self.inner.streams.touch(self.issuer(), stream.stream_id(), now).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a stream for the application, whoever its receiver is, with what waits for it and
+    /// what its receiver registered. The receiver is not told: there is no event for it, its
+    /// next request for the stream is answered with 404.
+    pub async fn delete_event_stream(&self, stream_id: &str) -> Result<(), SsfTransmitterError> {
+        let stream = self.find(stream_id).await?.ok_or_else(SsfTransmitterError::not_found)?;
+        self.delete_stream(stream.receiver(), Some(stream_id)).await
+    }
+
+    /// Pauses, disables or deletes the streams whose receiver was not seen for the inactivity
+    /// timeout (SSF 1.0, section 8.1.1, `inactivity_timeout`), as the
+    /// [settings](SsfTransmitterSettings::inactivity_action) say. A stream that is paused or
+    /// disabled for it is told so with a stream updated event, as the specification asks. The
+    /// background task of [`start`](Self::start) runs this every so often; it does nothing
+    /// without a timeout. Returns the streams it acted on, as they were.
+    pub async fn expire_inactive_streams(&self) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
+        // the timeout of each receiver, looked up once: its own, or the transmitter's
+        let mut timeouts: HashMap<String, Option<Duration>> = HashMap::new();
+        let now = self.now();
+        let action = self.inner.settings.inactivity_action;
+        let mut expired = Vec::new();
+        for stream in self.event_streams().await? {
+            let timeout = match timeouts.get(stream.receiver()) {
+                Some(timeout) => *timeout,
+                None => {
+                    let registration = self.receiver_registration(stream.receiver()).await?;
+                    let timeout = self.inactivity_timeout_of(registration.as_ref());
+                    timeouts.insert(stream.receiver().to_owned(), timeout);
+                    timeout
+                }
+            };
+            let quiet = now.duration_since(stream.last_activity_at()).unwrap_or_default();
+            let Some(timeout) = timeout.filter(|timeout| quiet >= *timeout) else {
+                continue;
+            };
+            let reason = format!("No activity of the receiver for {} seconds", timeout.as_secs());
+            let stream_id = stream.stream_id();
+            let acted = match action {
+                // a stream its receiver paused or that is disabled stays as it is
+                SsfInactivityAction::Pause if !stream.is_enabled() => continue,
+                SsfInactivityAction::Disable if stream.is_disabled() => continue,
+                SsfInactivityAction::Pause => self
+                    .set_stream_status(stream_id, SsfStreamState::Paused, Some(&reason))
+                    .await
+                    .map(|_| ()),
+                SsfInactivityAction::Disable => self
+                    .set_stream_status(stream_id, SsfStreamState::Disabled, Some(&reason))
+                    .await
+                    .map(|_| ()),
+                SsfInactivityAction::Delete => self.delete_event_stream(stream_id).await,
+            };
+            match acted {
+                Ok(()) => {
+                    tracing::info!(
+                        stream = stream_id,
+                        receiver = stream.receiver(),
+                        action = ?action,
+                        "Stream expired after {} seconds without activity",
+                        timeout.as_secs()
+                    );
+                    expired.push(stream);
+                }
+                // another instance was faster: the stream is gone or has the status
+                Err(error) if error.reason() != SsfTransmitterErrorReason::Unavailable => {
+                    tracing::debug!(stream = stream_id, %error, "Stream was not expired");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(expired)
+    }
+
+    /// The outbox as whoever operates the transmitter sees it: how much waits, which SETs were
+    /// given up and why, and what to do about them.
+    pub fn outbox(&self) -> SsfOutboxAdministration {
+        SsfOutboxAdministration {
+            transmitter: self.clone(),
+        }
     }
 
     /// All streams, of all receivers, in the order they were created in: for the application,
@@ -517,6 +678,65 @@ impl SsfTransmitter {
             .map_err(|error| SsfTransmitterError::unavailable("Could not read the registration of a receiver", &*error))
     }
 
+    /// Where the registrations of the receivers of the transmitter are kept, for what
+    /// authenticates its receivers.
+    pub fn receiver_registrations(&self) -> Arc<dyn SsfReceiverRegistrationStore> {
+        Arc::clone(&self.inner.registrations)
+    }
+
+    /// The transmitter metadata of the legacy profile, published at
+    /// `/.well-known/sse-configuration` followed by the path of the issuer: the metadata of SSF
+    /// 1.0 without what the drafts did not have (`spec_version`, `status_endpoint`,
+    /// `authorization_schemes`, `default_subjects`), with the delivery methods named as the
+    /// drafts did. The same endpoints, so a receiver of either profile calls the same
+    /// transmitter. `None` if this transmitter does not speak [`SsfProfile::SseCaep`].
+    pub fn sse_metadata(&self) -> Option<Map<String, Value>> {
+        let settings = &self.inner.settings;
+        if !settings.speaks_legacy_profile() {
+            return None;
+        }
+        let mut claims = self.metadata().claims().clone();
+        for member in [
+            "spec_version",
+            "status_endpoint",
+            "authorization_schemes",
+            "default_subjects",
+        ] {
+            // in place: the other members stay where they were
+            claims.shift_remove(member);
+        }
+        let methods: Vec<&str> = settings
+            .delivery_methods
+            .iter()
+            .map(|method| method.legacy_uri())
+            .collect();
+        claims.insert("delivery_methods_supported".to_owned(), methods.into());
+        Some(claims)
+    }
+
+    /// Whether a receiver is spoken with in the legacy profile: its registration says so, and
+    /// the transmitter speaks it. Both, so that a transmitter of SSF 1.0 sends no SET without a
+    /// `sub_id` whatever a registration says.
+    fn speaks_legacy_profile_with(&self, registration: Option<&SsfReceiverRegistration>) -> bool {
+        self.inner.settings.speaks_legacy_profile()
+            && registration.is_some_and(|known| known.registered_profile() == SsfProfile::SseCaep)
+    }
+
+    /// The subject of an event of the legacy profile: the members of a complex subject side by
+    /// side, and a simple subject as the `user`.
+    fn sse_subject(subject_id: &Map<String, Value>) -> Map<String, Value> {
+        if subject_id.get("format").and_then(Value::as_str) == Some("complex") {
+            return subject_id
+                .iter()
+                .filter(|(member, _)| member.as_str() != "format")
+                .map(|(member, value)| (member.clone(), value.clone()))
+                .collect();
+        }
+        let mut subject = Map::new();
+        subject.insert("user".to_owned(), Value::Object(subject_id.clone()));
+        subject
+    }
+
     /// Whether the transmitter delivers as the request asks, and pushes where it names.
     async fn check_delivery(
         &self,
@@ -542,11 +762,12 @@ impl SsfTransmitter {
                 false => Err(SsfTransmitterError::invalid("delivery is required")),
             };
         };
-        // by the names of SSF 1.0: the names of the drafts are for receivers of the drafts, which
-        // this transmitter does not speak with
+        // by the names of SSF 1.0: the names of the drafts are for receivers of the drafts, where
+        // the transmitter speaks their profile
+        let legacy = self.speaks_legacy_profile_with(registration);
         let method = delivery
             .delivery_method()
-            .filter(|method| delivery_methods.contains(method) && !delivery.has_legacy_method())
+            .filter(|method| delivery_methods.contains(method) && (legacy || !delivery.has_legacy_method()))
             .ok_or_else(offered)?;
         if method != SsfDeliveryMethod::Push {
             return Ok(());
@@ -577,6 +798,11 @@ impl SsfTransmitter {
         receiver: &str,
         registration: Option<&SsfReceiverRegistration>,
     ) -> Option<String> {
+        if uris::has_user_information(endpoint) || uris::has_user_information_text(as_sent) {
+            // nothing of SSF needs it, RFC 9110, section 4.2.4 deprecates it, and a password in
+            // a URL ends up where URLs do: in the stream that is stored, and in a log
+            return Some("delivery.endpoint_url must not have user information".to_owned());
+        }
         if !self.inner.settings.allows_push_endpoint(endpoint, as_sent) {
             return Some("delivery.endpoint_url must be an https URL".to_owned());
         }
@@ -604,6 +830,7 @@ impl SsfTransmitter {
         receiver: &str,
         registration: Option<&SsfReceiverRegistration>,
         request: &SsfStreamRequest,
+        delivered: Option<&[String]>,
     ) -> SsfStreamConfiguration {
         let settings = &self.inner.settings;
         let audience = match registration.map(SsfReceiverRegistration::registered_audience) {
@@ -631,7 +858,14 @@ impl SsfTransmitter {
             }
         };
         let interval = self.min_verification_interval(registration);
-        SsfStreamConfiguration::builder(request.clone())
+        let mut configuration = SsfStreamConfiguration::builder(request.clone());
+        // the event types the stream delivers: all it asks for that the transmitter supports
+        // and the receiver may get, unless its other stream delivers some of them
+        if let Some(delivered) = delivered {
+            configuration = configuration.events_delivered(delivered);
+        }
+        configuration
+            .inactivity_timeout(self.inactivity_timeout_of(registration))
             .stream_id(stream_id)
             .issuer(self.issuer())
             .audience(&audience)
@@ -642,8 +876,140 @@ impl SsfTransmitter {
             .expect("a stream id and an issuer")
     }
 
+    async fn streams_of(&self, receiver: &str) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
+        Ok(self
+            .event_streams()
+            .await?
+            .into_iter()
+            .filter(|stream| stream.receiver() == receiver)
+            .collect())
+    }
+
+    /// A receiver has one stream, a second one is refused (SSF 1.0, section 8.1.1.1). With
+    /// [`stream_per_delivery_method`](SsfTransmitterSettings::stream_per_delivery_method) it may
+    /// have one that is pushed to and one it polls, which deliver different event types: each
+    /// stream gets a SET of its own for an event, so an event type that two streams deliver
+    /// would reach the receiver twice, under two `jti`s.
+    ///
+    /// A stream that is created must not ask for an event type the other stream delivers: a new
+    /// stream does not take anything from one that exists. A stream that is changed may, see
+    /// [`share_event_types`](Self::share_event_types).
+    async fn check_other_streams(
+        &self,
+        receiver: &str,
+        configuration: &SsfStreamConfiguration,
+        created: bool,
+    ) -> Result<(), SsfTransmitterError> {
+        let conflict = |message: String| SsfTransmitterError::new(SsfTransmitterErrorReason::Conflict, message);
+        let push = configuration.delivery_method() == Some(SsfDeliveryMethod::Push.uri());
+        for other in self.streams_of(receiver).await? {
+            if Some(other.stream_id()) == configuration.stream_id() {
+                continue;
+            }
+            if !self.inner.settings.stream_per_delivery_method {
+                return Err(conflict("The receiver has a stream already".to_owned()));
+            }
+            if other.is_push() == push {
+                return Err(conflict(format!(
+                    "The receiver has a stream that is {} already",
+                    if push { "pushed to" } else { "polled" }
+                )));
+            }
+            let theirs = other.configuration().events_delivered();
+            let both: Vec<String> = configuration
+                .events_delivered()
+                .into_iter()
+                .filter(|event_type| theirs.contains(event_type))
+                .collect();
+            if created && !both.is_empty() {
+                return Err(conflict(format!(
+                    "The other stream of the receiver delivers these event types already: {both:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sees that the two streams of a receiver deliver different event types after one of them
+    /// was changed, without an event type falling between them. What a stream delivers is for
+    /// the transmitter to say, as a part of what the receiver asked for (SSF 1.0, section 8.1.1,
+    /// `events_delivered`); what it asked for stays as it wrote it.
+    ///
+    /// - An event type the changed stream asks for *now* and the other stream delivers moves to
+    ///   the changed stream: that is how a receiver has an event pushed that it fetched so far,
+    ///   in one request and without missing an event.
+    /// - An event type the changed stream asked for all along and the other stream delivers
+    ///   stays with the other stream, so that changing something else about a stream does not
+    ///   take events back.
+    /// - An event type the other stream asks for and nobody delivers any more goes to the other
+    ///   stream.
+    ///
+    /// SETs that wait for a stream are delivered by that stream whatever becomes of the event
+    /// type. `asked` is what the changed stream asks for now and did not before; the changed
+    /// stream as it is going to be is returned.
+    async fn share_event_types(
+        &self,
+        receiver: &str,
+        registration: Option<&SsfReceiverRegistration>,
+        configuration: SsfStreamConfiguration,
+        request: &SsfStreamRequest,
+        asked: &[String],
+    ) -> Result<SsfStreamConfiguration, SsfTransmitterError> {
+        let stream_id = configuration.stream_id().unwrap_or_default().to_owned();
+        let mut changed = configuration.clone();
+        for other in self.streams_of(receiver).await? {
+            if other.stream_id() == stream_id {
+                continue;
+            }
+            // what the other stream keeps: all it delivers but what was just asked for
+            let kept: Vec<String> = other
+                .configuration()
+                .events_delivered()
+                .into_iter()
+                .filter(|event_type| !asked.contains(event_type))
+                .collect();
+            let delivered: Vec<String> = configuration
+                .events_delivered()
+                .into_iter()
+                .filter(|event_type| !kept.contains(event_type))
+                .collect();
+            changed = self.configuration(&stream_id, receiver, registration, request, Some(&delivered));
+            // and what it gets: what it asks for and the changed stream does not deliver
+            let others_now: Vec<String> = self
+                .configuration(other.stream_id(), receiver, registration, other.request(), None)
+                .events_delivered()
+                .into_iter()
+                .filter(|event_type| !delivered.contains(event_type))
+                .collect();
+            if others_now != other.configuration().events_delivered() {
+                let configuration = self.configuration(
+                    other.stream_id(),
+                    receiver,
+                    registration,
+                    other.request(),
+                    Some(&others_now),
+                );
+                tracing::info!(
+                    stream = other.stream_id(),
+                    receiver,
+                    "Stream delivers {} event type(s) now, after its other stream was changed",
+                    others_now.len()
+                );
+                let other = SsfEventStream {
+                    configuration,
+                    updated_at: self.now(),
+                    ..other
+                };
+                self.save(&other).await?;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Creates the stream of a receiver (SSF 1.0, section 8.1.1.1). A receiver has one stream; a
-    /// second is refused with [`SsfTransmitterErrorReason::Conflict`]. The stream is enabled.
+    /// second is refused with [`SsfTransmitterErrorReason::Conflict`], unless the transmitter
+    /// lets it have [one for each delivery method](SsfTransmitterSettings::stream_per_delivery_method).
+    /// The stream is enabled, unless the registration of its receiver says otherwise.
     pub async fn create_stream(
         &self,
         receiver: &str,
@@ -655,24 +1021,15 @@ impl SsfTransmitter {
         let registration = self.receiver_registration(receiver).await?;
         self.check_delivery(receiver, registration.as_ref(), request).await?;
         let changing = self.lock_streams().await?;
-        if self
-            .event_streams()
-            .await?
-            .iter()
-            .any(|stream| stream.receiver() == receiver)
-        {
-            return Err(SsfTransmitterError::new(
-                SsfTransmitterErrorReason::Conflict,
-                "The receiver has a stream already",
-            ));
-        }
         let stream_id = uuid::Uuid::new_v4().to_string();
+        let asked = self.configuration(&stream_id, receiver, registration.as_ref(), request, None);
+        self.check_other_streams(receiver, &asked, true).await?;
         let now = self.now();
         // the stream is kept with what stands for the header of its pushes
         let (request, reference) = self.put_secret_away(receiver, &stream_id, request.clone()).await?;
         let stream = SsfEventStream {
             receiver: receiver.to_owned(),
-            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), &request),
+            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), &request, None),
             request,
             // enabled, unless the registration of the receiver says how its streams start
             status: SsfStreamStatus::of(
@@ -687,6 +1044,7 @@ impl SsfTransmitter {
             created_at: now,
             updated_at: now,
             verification_requested_at: None,
+            last_activity_at: now,
         };
         if let Err(error) = self.save(&stream).await {
             // no stream, no secret
@@ -777,8 +1135,23 @@ impl SsfTransmitter {
             (supplied, None)
         };
         let stream_id = stream.stream_id().to_owned();
+        let configuration = self.configuration(&stream_id, receiver, registration.as_ref(), &supplied, None);
+        self.check_other_streams(receiver, &configuration, false).await?;
+        // the event types it asks for now and did not ask for before are the ones it may take
+        // from the other stream of its receiver
+        let before = stream.request().requested_events().unwrap_or_default().to_vec();
+        let asked: Vec<String> = supplied
+            .requested_events()
+            .unwrap_or_default()
+            .iter()
+            .filter(|event_type| !before.contains(event_type))
+            .cloned()
+            .collect();
+        let configuration = self
+            .share_event_types(receiver, registration.as_ref(), configuration, &supplied, &asked)
+            .await?;
         let changed = SsfEventStream {
-            configuration: self.configuration(&stream_id, receiver, registration.as_ref(), &supplied),
+            configuration,
             request: supplied,
             updated_at: self.now(),
             ..stream
@@ -815,6 +1188,25 @@ impl SsfTransmitter {
             .outbox
             .discard_queued(issuer, stream.stream_id(), &[])
             .await?;
+        // the other stream of the receiver gets the event types it asked for and left to this one
+        let registration = self.receiver_registration(receiver).await?;
+        for other in self.streams_of(receiver).await? {
+            let alone = self.configuration(
+                other.stream_id(),
+                receiver,
+                registration.as_ref(),
+                other.request(),
+                None,
+            );
+            if alone.events_delivered() != other.configuration().events_delivered() {
+                let changed = SsfEventStream {
+                    configuration: alone,
+                    updated_at: self.now(),
+                    ..other
+                };
+                self.save(&changed).await?;
+            }
+        }
         self.inner.subjects.clear(issuer, stream.stream_id()).await?;
         self.forget(receiver, stream.stream_id(), stream.push_authorization_header())
             .await;
@@ -954,6 +1346,22 @@ impl SsfTransmitter {
 
     // ---- subjects
 
+    /// The subject as the application publishes it, for a subject a receiver names for its
+    /// stream: one that is none of its own is answered as a stream that is not there.
+    fn subject_of_receiver(
+        &self,
+        stream: &SsfEventStream,
+        subject: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, SsfTransmitterError> {
+        let Some(mapper) = self.inner.subject_mapper.as_deref() else {
+            return Ok(subject.clone());
+        };
+        let context = SsfEventMappingContext::of(stream, None, None, Some(mapper));
+        mapper
+            .from_receiver(&context, subject)
+            .ok_or_else(|| SsfTransmitterError::new(SsfTransmitterErrorReason::NotFound, "There is no such subject"))
+    }
+
     fn check_subject(subject: &Map<String, Value>) -> Result<(), SsfTransmitterError> {
         let parsed = SsfSubject::from(Some(subject));
         if parsed.identifier().is_none() && parsed.members().next().is_none() {
@@ -973,6 +1381,7 @@ impl SsfTransmitter {
     ) -> Result<(), SsfTransmitterError> {
         Self::check_subject(subject)?;
         let stream = self.owned(receiver, stream_id).await?;
+        let subject = &self.subject_of_receiver(&stream, subject)?;
         let subjects = &self.inner.subjects;
         match self.inner.settings.default_subjects {
             SsfDefaultSubjects::None => subjects.register(self.issuer(), stream.stream_id(), subject).await?,
@@ -990,6 +1399,7 @@ impl SsfTransmitter {
     ) -> Result<(), SsfTransmitterError> {
         Self::check_subject(subject)?;
         let stream = self.owned(receiver, stream_id).await?;
+        let subject = &self.subject_of_receiver(&stream, subject)?;
         let subjects = &self.inner.subjects;
         match self.inner.settings.default_subjects {
             SsfDefaultSubjects::None => subjects.unregister(self.issuer(), stream.stream_id(), subject).await?,
@@ -1052,6 +1462,7 @@ impl SsfTransmitter {
                 if let Ok(wait) = next.duration_since(now)
                     && !wait.is_zero()
                 {
+                    self.inner.metrics.verification_refused(self.issuer(), receiver);
                     return Err(SsfTransmitterError::too_many(
                         format!("A verification can be requested once in {} seconds", interval.as_secs()),
                         wait,
@@ -1082,7 +1493,12 @@ impl SsfTransmitter {
             .dispatch(stream, verification.event_type(), &subject, verification.payload())
             .await
         {
-            Ok(Some(jti)) => tracing::debug!(stream = stream.stream_id(), jti, "Verification event queued"),
+            Ok(Some(jti)) => {
+                self.inner
+                    .metrics
+                    .verification_requested(self.issuer(), stream.receiver());
+                tracing::debug!(stream = stream.stream_id(), jti, "Verification event queued");
+            }
             Ok(None) => tracing::debug!(
                 stream = stream.stream_id(),
                 "Verification event not sent, the stream is disabled"
@@ -1142,21 +1558,35 @@ impl SsfTransmitter {
                     .map_err(SsfPublishError::Store)?
             {
                 // the SET it was the first time: nothing to sign, and no second event
+                self.inner
+                    .metrics
+                    .event_suppressed(self.issuer(), stream.receiver(), SsfSuppressReason::Duplicate);
                 jtis.push(jti.clone());
                 continue;
             }
-            let subject_id = publication.subject.raw();
+            // the subject and the payload as this receiver knows them
+            let mapper = self.inner.subject_mapper.as_deref();
+            let context = SsfEventMappingContext::of(&stream, Some(&event_type), Some(&publication.subject), mapper);
+            let Some(subject_id) = context.to_receiver(&publication.subject).filter(|id| !id.is_empty()) else {
+                // the receiver is not to hear about this subject
+                self.inner
+                    .metrics
+                    .event_suppressed(self.issuer(), stream.receiver(), SsfSuppressReason::Subject);
+                continue;
+            };
+            let payload = match &self.inner.event_mapper {
+                Some(event_mapper) => event_mapper.to_receiver(&context, &publication.payload),
+                None => Some(publication.payload.clone()),
+            };
+            let Some(payload) = payload else {
+                self.inner
+                    .metrics
+                    .event_suppressed(self.issuer(), stream.receiver(), SsfSuppressReason::Filter);
+                continue;
+            };
             jtis.push(
-                self.enqueue(
-                    &stream,
-                    &event_type,
-                    subject_id,
-                    &publication.payload,
-                    &txn,
-                    jti,
-                    Duration::ZERO,
-                )
-                .await?,
+                self.enqueue(&stream, &event_type, &subject_id, &payload, &txn, jti, Duration::ZERO)
+                    .await?,
             );
         }
         tracing::debug!(
@@ -1181,20 +1611,38 @@ impl SsfTransmitter {
             matching.extend(matcher.standing_for(subject));
         }
         let noted = self.inner.subjects.streams_with_any(self.issuer(), &matching).await?;
-        Ok(self
-            .event_streams()
-            .await?
-            .into_iter()
-            .filter(|stream| !stream.is_disabled())
-            .filter(|stream| {
-                stream
-                    .configuration()
-                    .events_delivered()
-                    .iter()
-                    .any(|delivered| delivered == event_type)
-            })
-            .filter(|stream| noted.contains(stream.stream_id()) == registered_only)
-            .collect())
+        let mut streams = Vec::new();
+        for stream in self.event_streams().await? {
+            let delivers = stream
+                .configuration()
+                .events_delivered()
+                .iter()
+                .any(|delivered| delivered == event_type);
+            let suppressed = if stream.is_disabled() {
+                Some(SsfSuppressReason::StreamDisabled)
+            } else if !delivers {
+                Some(SsfSuppressReason::EventNotRequested)
+            } else if noted.contains(stream.stream_id()) != registered_only {
+                Some(SsfSuppressReason::Subject)
+            } else if self
+                .inner
+                .event_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.accepts(&stream, event_type, subject))
+            {
+                Some(SsfSuppressReason::Filter)
+            } else {
+                None
+            };
+            match suppressed {
+                Some(reason) => self
+                    .inner
+                    .metrics
+                    .event_suppressed(self.issuer(), stream.receiver(), reason),
+                None => streams.push(stream),
+            }
+        }
+        Ok(streams)
     }
 
     /// Sends an event to one stream, whatever its subjects and event types are: the events about
@@ -1264,14 +1712,25 @@ impl SsfTransmitter {
                 claims.insert("aud".to_owned(), many.to_vec().into());
             }
         }
-        claims.insert("txn".to_owned(), txn.into());
-        claims.insert("sub_id".to_owned(), Value::Object(subject_id.clone()));
+        // the drafts had neither a transaction identifier nor a subject of the SET: the subject
+        // is in the event
+        let registration = self.receiver_registration(stream.receiver()).await?;
+        let mut payload = payload.clone();
+        if self.speaks_legacy_profile_with(registration.as_ref()) {
+            payload.insert("subject".to_owned(), Value::Object(Self::sse_subject(subject_id)));
+        } else {
+            claims.insert("txn".to_owned(), txn.into());
+            claims.insert("sub_id".to_owned(), Value::Object(subject_id.clone()));
+        }
         let mut events = Map::new();
-        events.insert(event_type.to_owned(), Value::Object(payload.clone()));
+        events.insert(event_type.to_owned(), Value::Object(payload));
         claims.insert("events".to_owned(), Value::Object(events));
         let set = self.inner.signer.sign(&claims).map_err(SsfPublishError::Signing)?;
         // a JWS in compact serialization is ASCII: its length is its size in bytes
         if set.len() > settings.max_set_size {
+            self.inner
+                .metrics
+                .event_suppressed(self.issuer(), stream.receiver(), SsfSuppressReason::TooLarge);
             return Err(SsfPublishError::TooLarge {
                 event_type: event_type.to_owned(),
                 stream_id: stream.stream_id().to_owned(),
@@ -1315,6 +1774,9 @@ impl SsfTransmitter {
             .await
             .map_err(SsfPublishError::Store)?;
         if queued {
+            self.inner
+                .metrics
+                .event_queued(self.issuer(), stream.receiver(), delivery, event_type);
             if due && stream.is_push() {
                 self.inner.wake.notify_one();
             }
@@ -1448,10 +1910,18 @@ impl SsfTransmitter {
         let outbox = &self.inner.outbox;
         let issuer = self.issuer();
         let now = self.now();
+        let mut settled = 0;
         if !acknowledged.is_empty() {
-            outbox.acknowledge(issuer, stream_id, &acknowledged, now).await?;
+            settled = outbox.acknowledge(issuer, stream_id, &acknowledged, now).await?;
         }
-        for refused in outbox.reject(issuer, stream_id, &reasons, now).await? {
+        let rejected = outbox.reject(issuer, stream_id, &reasons, now).await?;
+        for refused in &rejected {
+            self.inner.metrics.dead_lettered(
+                issuer,
+                Some(receiver),
+                SsfDeliveryMethod::Poll,
+                SsfDeadLetterCause::ReceiverError,
+            );
             tracing::warn!(
                 stream = stream_id,
                 jti = refused.jti,
@@ -1485,6 +1955,9 @@ impl SsfTransmitter {
         let more = current.is_enabled()
             && !current.is_push()
             && outbox.count_pending_polls(issuer, stream_id).await? > sets.len();
+        self.inner
+            .metrics
+            .polled(issuer, receiver, sets.len(), settled, rejected.len());
         let mut response = Map::new();
         response.insert(protocol::SETS.to_owned(), Value::Object(sets));
         response.insert(protocol::MORE_AVAILABLE.to_owned(), Value::Bool(more));
@@ -1552,15 +2025,28 @@ impl SsfTransmitter {
             if failed.contains(&entry.stream_id) {
                 continue;
             }
-            let outcome = self.push(&entry).await;
+            let started = std::time::Instant::now();
+            let mut seen = PushSeen::default();
+            let outcome = self.push(&entry, &mut seen).await;
+            let took = started.elapsed();
+            let receiver = seen.receiver.as_deref();
+            let metrics = &self.inner.metrics;
             let now = self.now();
             let update = match outcome {
                 Push::Delivered => {
                     summary.delivered += 1;
+                    metrics.pushed(issuer, receiver, SsfPushOutcome::Delivered, took);
                     SsfOutboxUpdate::Delivered { at: now }
                 }
                 Push::GivenUp(cause, reason) => {
                     summary.given_up += 1;
+                    let pushed = match cause {
+                        SsfDeadLetterCause::Orphaned => SsfPushOutcome::Orphaned,
+                        _ if seen.not_allowed => SsfPushOutcome::NotAllowed,
+                        _ => SsfPushOutcome::Refused,
+                    };
+                    metrics.pushed(issuer, receiver, pushed, took);
+                    metrics.dead_lettered(issuer, receiver, SsfDeliveryMethod::Push, cause);
                     tracing::warn!(stream = entry.stream_id, jti = entry.jti, reason, "Gave up a SET");
                     SsfOutboxUpdate::GivenUp {
                         cause,
@@ -1575,6 +2061,7 @@ impl SsfTransmitter {
                 }
                 Push::Deferred(wait, reason) => {
                     summary.deferred += 1;
+                    metrics.pushed(issuer, receiver, SsfPushOutcome::Deferred, took);
                     failed.insert(entry.stream_id.clone());
                     SsfOutboxUpdate::Retry {
                         attempts: entry.attempts,
@@ -1584,9 +2071,16 @@ impl SsfTransmitter {
                 }
                 Push::Failed(reason) => {
                     failed.insert(entry.stream_id.clone());
+                    metrics.pushed(issuer, receiver, SsfPushOutcome::Retry, took);
                     let attempts = entry.attempts + 1;
                     if attempts >= settings.max_attempts {
                         summary.given_up += 1;
+                        metrics.dead_lettered(
+                            issuer,
+                            receiver,
+                            SsfDeliveryMethod::Push,
+                            SsfDeadLetterCause::AttemptsExhausted,
+                        );
                         tracing::warn!(
                             stream = entry.stream_id,
                             jti = entry.jti,
@@ -1616,7 +2110,7 @@ impl SsfTransmitter {
     }
 
     /// Pushes one SET to where its stream points now.
-    async fn push(&self, entry: &SsfOutboxEntry) -> Push {
+    async fn push(&self, entry: &SsfOutboxEntry, seen: &mut PushSeen) -> Push {
         let settings = &self.inner.settings;
         let orphaned = |reason: &str| Push::GivenUp(SsfDeadLetterCause::Orphaned, reason.to_owned());
         let stream = match self.find(&entry.stream_id).await {
@@ -1624,6 +2118,7 @@ impl SsfTransmitter {
             Ok(None) => return orphaned("the stream is gone"),
             Err(_) => return Push::Failed("the stream could not be read".to_owned()),
         };
+        seen.receiver = Some(stream.receiver().to_owned());
         // the event that tells of a status goes to a paused and a disabled stream too, and so
         // does a verification event unless the transmitter holds it back
         let earlier = entry.generation < stream.generation();
@@ -1645,6 +2140,7 @@ impl SsfTransmitter {
             return Push::Held;
         }
         let Some((endpoint, as_sent)) = stream.push_endpoint() else {
+            seen.not_allowed = true;
             return Push::GivenUp(
                 SsfDeadLetterCause::Refused,
                 "the stream has no push endpoint".to_owned(),
@@ -1659,6 +2155,7 @@ impl SsfTransmitter {
         };
         if let Some(refusal) = self.push_endpoint_refusal(&endpoint, &as_sent, stream.receiver(), registration.as_ref())
         {
+            seen.not_allowed = true;
             return Push::GivenUp(
                 SsfDeadLetterCause::Refused,
                 format!("the push endpoint is not allowed: {refusal}"),
@@ -1668,7 +2165,7 @@ impl SsfTransmitter {
             return Push::Failed("the transmitter has no HTTP client to push with".to_owned());
         };
         // RFC 8935, section 2: the SET is the body, typed application/secevent+jwt
-        let mut request = SsfHttpRequest::of("POST", endpoint)
+        let mut request = SsfHttpRequest::of("POST", endpoint.clone())
             .with_body(protocol::SET_MEDIA_TYPE, entry.set.clone())
             .with_header("Accept", "application/json")
             .with_timeout(settings.outbox.push_timeout);
@@ -1677,14 +2174,22 @@ impl SsfTransmitter {
             let context = self.secret_of(stream.receiver(), stream.stream_id());
             match self.inner.secrets.resolve(context, reference).await {
                 Ok(header) => request = request.with_header("Authorization", &header),
-                Err(error) => {
-                    tracing::warn!(stream = stream.stream_id(), %error, "Could not read the secret of a stream");
+                Err(_) => {
+                    // not what the secret store said: a vault that is away may name its URL with
+                    // a token, and what is returned is kept with the entry of the outbox
+                    tracing::warn!(
+                        stream = stream.stream_id(),
+                        "Could not read the secret of a stream, the secret store failed"
+                    );
                     return Push::Failed("the Authorization header of the push could not be read".to_owned());
                 }
             }
         }
-        let response = match tokio::time::timeout(settings.outbox.push_timeout, http.execute(request)).await {
+        let response = match tokio::time::timeout(settings.outbox.push_timeout, http.send(request)).await {
             Ok(Ok(response)) => response,
+            // kept in the outbox and shown to whoever operates the transmitter: in the words of
+            // an SsfHttpError. What another error of an HTTP client says may name the URL it
+            // called, and a receiver may have a token in that URL
             Ok(Err(error)) => return Push::Failed(error.to_string()),
             Err(_) => return Push::Failed("the receiver did not answer in time".to_owned()),
         };
@@ -1695,22 +2200,15 @@ impl SsfTransmitter {
         // else says nothing about the SET
         if response.status == 400 {
             let error: Map<String, Value> = serde_json::from_str(&response.body).unwrap_or_default();
+            // kept with the entry of the outbox: the error code if it is one that is known, and
+            // not the description, which is text of the receiver and may quote the push endpoint
+            // with its query or the header of the push
             let code = error
                 .get(protocol::ERR)
                 .and_then(Value::as_str)
+                .and_then(protocol::known_error_code)
                 .unwrap_or(protocol::ERROR_INVALID_REQUEST);
-            // what the receiver sent is text of another party: its length is the transmitter's
-            let description: String = error
-                .get(protocol::DESCRIPTION)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .chars()
-                .take(256)
-                .collect();
-            return Push::GivenUp(
-                SsfDeadLetterCause::Refused,
-                format!("HTTP 400 {}: {description}", code.chars().take(64).collect::<String>()),
-            );
+            return Push::GivenUp(SsfDeadLetterCause::Refused, format!("HTTP 400 {code}"));
         }
         let reason = format!("HTTP {}", response.status);
         // RFC 9110, section 10.2.3, a number of seconds or a date: the receiver asks to wait,
@@ -1755,10 +2253,41 @@ impl SsfTransmitter {
                 tracing::warn!(%error, "Could not put right what waits for the streams");
             }
             let interval = transmitter.inner.settings.outbox.interval;
+            // a tenth of the timeout, a second at least and a minute at most; a minute where
+            // only a registration may have one
+            let tenth = transmitter
+                .inner
+                .settings
+                .inactivity_timeout
+                .map(|timeout| timeout / 10);
+            let look_for_inactive = tenth
+                .unwrap_or(Duration::from_secs(60))
+                .clamp(Duration::from_secs(1), Duration::from_secs(60));
+            let mut looked = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = stopped.cancelled() => return,
                     _ = transmitter.drain_now() => {}
+                }
+                // for a gauge of what the outbox holds
+                for delivery in [SsfDeliveryMethod::Push, SsfDeliveryMethod::Poll] {
+                    if let Ok(counts) = transmitter.outbox().counts(delivery).await {
+                        transmitter
+                            .inner
+                            .metrics
+                            .outbox_counted(transmitter.issuer(), delivery, &counts);
+                    }
+                }
+                if looked.elapsed() >= look_for_inactive {
+                    looked = tokio::time::Instant::now();
+                    tokio::select! {
+                        _ = stopped.cancelled() => return,
+                        expired = transmitter.expire_inactive_streams() => {
+                            if let Err(error) = expired {
+                                tracing::warn!(%error, "Could not look for inactive streams");
+                            }
+                        }
+                    }
                 }
                 tokio::select! {
                     _ = stopped.cancelled() => return,
@@ -1795,6 +2324,80 @@ impl SsfTransmitter {
     }
 }
 
+/// The outbox of one transmitter as whoever operates it sees it: how much waits, which SETs were
+/// given up and why, and what to do about them. It looks at the entries of one issuer in an
+/// outbox that several transmitters may share.
+///
+/// An entry is a signed SET, which may hold personal data: whatever shows entries to people
+/// should leave the SET out. Who may call this is the application's to say; nothing of it is
+/// behind the endpoints of the transmitter.
+#[derive(Clone)]
+pub struct SsfOutboxAdministration {
+    transmitter: SsfTransmitter,
+}
+
+impl SsfOutboxAdministration {
+    fn store(&self) -> (&Arc<dyn SsfOutboxStore>, &str) {
+        (&self.transmitter.inner.outbox, self.transmitter.issuer())
+    }
+
+    /// How many SETs of a delivery method the transmitter has in each status; a status without
+    /// entries is missing.
+    pub async fn counts(
+        &self,
+        delivery: SsfDeliveryMethod,
+    ) -> Result<HashMap<SsfOutboxStatus, usize>, SsfTransmitterError> {
+        let (outbox, issuer) = self.store();
+        Ok(outbox.count_by_status(issuer, delivery).await?)
+    }
+
+    /// The SETs that were given up, the oldest first, each with the error of its last attempt.
+    pub async fn dead_letters(
+        &self,
+        delivery: SsfDeliveryMethod,
+        limit: usize,
+    ) -> Result<Vec<SsfOutboxEntry>, SsfTransmitterError> {
+        self.entries(delivery, SsfOutboxStatus::DeadLetter, limit).await
+    }
+
+    /// The SETs of the transmitter in a status, the oldest first.
+    pub async fn entries(
+        &self,
+        delivery: SsfDeliveryMethod,
+        status: SsfOutboxStatus,
+        limit: usize,
+    ) -> Result<Vec<SsfOutboxEntry>, SsfTransmitterError> {
+        let (outbox, issuer) = self.store();
+        Ok(outbox.find_by_status(issuer, delivery, status, limit).await?)
+    }
+
+    /// The entry with that identifier, `None` if the transmitter has none.
+    pub async fn entry(&self, id: &str) -> Result<Option<SsfOutboxEntry>, SsfTransmitterError> {
+        let (outbox, issuer) = self.store();
+        Ok(outbox.find(issuer, id).await?)
+    }
+
+    /// Queues entries anew that were given up or delivered: they are tried as if they had just
+    /// been queued, with all their attempts. What is pushed is pushed at once; what is polled
+    /// is there for the next poll request. Entries of other transmitters are left alone.
+    /// Returns how many were queued anew.
+    pub async fn retry(&self, ids: &[String]) -> Result<usize, SsfTransmitterError> {
+        let (outbox, issuer) = self.store();
+        let queued = outbox.requeue(issuer, ids).await?;
+        if queued > 0 {
+            self.transmitter.inner.wake.notify_one();
+        }
+        Ok(queued)
+    }
+
+    /// Removes entries for good, and says how many. Entries of other transmitters are left
+    /// alone.
+    pub async fn delete(&self, ids: &[String]) -> Result<usize, SsfTransmitterError> {
+        let (outbox, issuer) = self.store();
+        Ok(outbox.delete(issuer, ids).await?)
+    }
+}
+
 /// The shared lock, its name and its holder, and the lock of this process.
 type HeldStreamsLock = (
     Arc<dyn SsfTransmitterLock>,
@@ -1825,6 +2428,15 @@ impl Drop for StreamsLock {
             });
         }
     }
+}
+
+/// What a push found out on its way, for the metrics.
+#[derive(Default)]
+struct PushSeen {
+    /// The receiver of the stream, if the stream is there.
+    receiver: Option<String>,
+    /// Whether the transmitter does not push to the endpoint of the stream.
+    not_allowed: bool,
 }
 
 /// What became of a push.

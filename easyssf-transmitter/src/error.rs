@@ -65,9 +65,12 @@ impl SsfTransmitterError {
         Self::new(SsfTransmitterErrorReason::InvalidRequest, message)
     }
 
-    /// A store failed: logged with what it said, which the receiver is not told.
+    /// A store failed: logged, without what it said: a store of the application may name what
+    /// it was asked for, the push endpoint of a stream for instance, and a store on a database
+    /// quotes the database. The receiver is not told either.
     pub(crate) fn unavailable(what: &str, error: &(dyn std::error::Error + 'static)) -> Self {
-        tracing::error!(error, "{what}");
+        let _ = error;
+        tracing::error!("{what}");
         Self::new(
             SsfTransmitterErrorReason::Unavailable,
             "The transmitter cannot answer right now",

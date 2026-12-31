@@ -231,8 +231,8 @@ pub struct SqlSsfStreamStore {
     table: String,
 }
 
-const STREAM_COLUMNS: &str =
-    "RECEIVER, STATUS, STATUS_REASON, CONFIGURATION, REQUEST, ATTRIBUTES, CREATED_AT, UPDATED_AT, GENERATION";
+const STREAM_COLUMNS: &str = "RECEIVER, STATUS, STATUS_REASON, CONFIGURATION, REQUEST, ATTRIBUTES, CREATED_AT, UPDATED_AT, \
+                              GENERATION, LAST_ACTIVITY_AT";
 
 fn seconds(time: SystemTime) -> i64 {
     millis(time).div_euclid(1000)
@@ -283,16 +283,19 @@ impl SqlSsfStreamStore {
             .get("verification_requested_at")
             .and_then(Value::as_i64)
             .map(time_of_seconds);
+        let created_at = time_of_seconds(row.i64(6).unwrap_or_default());
         Ok(SsfEventStream::of(
             &receiver,
             configuration,
             request_of(&request),
             status,
             row.i64(8).unwrap_or_default().max(0) as u64,
-            time_of_seconds(row.i64(6).unwrap_or_default()),
+            created_at,
             time_of_seconds(row.i64(7).unwrap_or_default()),
             verification_requested_at,
-        ))
+        )
+        // a stream nobody was seen for yet counts from when it was created
+        .with_last_activity_at(row.i64(9).map_or(created_at, time_of_seconds)))
     }
 }
 
@@ -354,13 +357,14 @@ impl SsfStreamStore for SqlSsfStreamStore {
         }
         let insert = format!(
             "INSERT INTO {} (RECEIVER_KEY, RECEIVER, STATUS, STATUS_REASON, CONFIGURATION, REQUEST, ATTRIBUTES, \
-             UPDATED_AT, GENERATION, ISSUER_KEY, STREAM_ID, ISSUER, CREATED_AT) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             UPDATED_AT, GENERATION, ISSUER_KEY, STREAM_ID, ISSUER, CREATED_AT, LAST_ACTIVITY_AT) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self.table
         );
         let mut args = args;
         args.push(bounded(issuer, 2048).into());
         args.push(seconds(stream.created_at()).into());
+        args.push(seconds(stream.last_activity_at()).into());
         match self.db.update(&insert, &args).await {
             Ok(_) => Ok(()),
             // created by another instance in this moment: the stream as this one has it
@@ -371,6 +375,17 @@ impl SsfStreamStore for SqlSsfStreamStore {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError> {
+        // one column, and nothing else of the stream: somebody may be changing it
+        let sql = format!(
+            "UPDATE {} SET LAST_ACTIVITY_AT = ? WHERE ISSUER_KEY = ? AND STREAM_ID = ?",
+            self.table
+        );
+        let args = [seconds(at).into(), key(&[issuer]).into(), stream_id.into()];
+        self.db.update(&sql, &args).await?;
+        Ok(())
     }
 
     async fn delete(&self, issuer: &str, stream_id: &str) -> Result<bool, BoxError> {
@@ -752,17 +767,75 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         Ok(())
     }
 
-    async fn delete(&self, _issuer: &str, ids: &[String]) -> Result<(), BoxError> {
+    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
+        let mut deleted = 0;
         for batch in ids.chunks(100) {
+            // of this transmitter: an entry of another one is left alone
             let sql = format!(
-                "DELETE FROM {} WHERE ID IN ({})",
+                "DELETE FROM {} WHERE ISSUER_KEY = ? AND ID IN ({})",
                 self.table,
                 vec!["?"; batch.len()].join(", ")
             );
-            let args: Vec<SsfSqlValue> = batch.iter().map(|id| SsfSqlValue::from(id.as_str())).collect();
-            self.db.update(&sql, &args).await?;
+            let mut args: Vec<SsfSqlValue> = vec![key(&[issuer]).into()];
+            args.extend(batch.iter().map(|id| SsfSqlValue::from(id.as_str())));
+            deleted += self.db.update(&sql, &args).await? as usize;
         }
-        Ok(())
+        Ok(deleted)
+    }
+
+    async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError> {
+        let args = [key(&[issuer]).into(), id.into()];
+        let found = self.select("ISSUER_KEY = ? AND ID = ?", Some(1), &args).await?;
+        // the identifier as it is: the column may compare text whatever its case
+        Ok(found.into_iter().find(|entry| entry.id == id))
+    }
+
+    async fn count_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+    ) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError> {
+        let sql = format!(
+            "SELECT STATUS, COUNT(*) FROM {} WHERE KIND = ? AND ISSUER_KEY = ? GROUP BY STATUS",
+            self.table
+        );
+        let args = [kind(delivery).into(), key(&[issuer]).into()];
+        let mut counts = HashMap::new();
+        for row in self.db.query(&sql, None, &args).await? {
+            if let Some(status) = row.string(0).as_deref().and_then(SsfOutboxStatus::from_value) {
+                counts.insert(status, row.i64(1).unwrap_or_default().max(0) as usize);
+            }
+        }
+        Ok(counts)
+    }
+
+    async fn find_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+        status: SsfOutboxStatus,
+        limit: usize,
+    ) -> Result<Vec<SsfOutboxEntry>, BoxError> {
+        let args = [kind(delivery).into(), key(&[issuer]).into(), status.value().into()];
+        self.select("KIND = ? AND ISSUER_KEY = ? AND STATUS = ?", Some(limit), &args)
+            .await
+    }
+
+    async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
+        let mut queued = 0;
+        for batch in ids.chunks(100) {
+            let sql = format!(
+                "UPDATE {} SET STATUS = 'PENDING', ATTEMPTS = 0, NEXT_ATTEMPT_AT = 0, LAST_ERROR = NULL, \
+                 DEAD_LETTER_CAUSE = NULL, SETTLED_AT = NULL, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL \
+                 WHERE ISSUER_KEY = ? AND STATUS IN ('DELIVERED', 'DEAD_LETTER') AND ID IN ({})",
+                self.table,
+                vec!["?"; batch.len()].join(", ")
+            );
+            let mut args: Vec<SsfSqlValue> = vec![key(&[issuer]).into()];
+            args.extend(batch.iter().map(|id| SsfSqlValue::from(id.as_str())));
+            queued += self.db.update(&sql, &args).await? as usize;
+        }
+        Ok(queued)
     }
 
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError> {

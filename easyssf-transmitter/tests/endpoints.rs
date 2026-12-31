@@ -88,7 +88,7 @@ async fn metadata_is_at_the_well_known_location_of_an_issuer_with_and_without_a_
     assert_eq!(metadata.status_endpoint().unwrap().path(), "/tenants/a/status");
     assert!(metadata.supports_delivery_method(SsfDeliveryMethod::Push));
     assert_eq!(metadata.default_subjects(), Some("ALL"));
-    assert_eq!(metadata.authorization_schemes()[0]["spec_urn"], "urn:ietf:rfc:6749");
+    assert_eq!(metadata.authorization_schemes()[0]["spec_urn"], "urn:ietf:rfc:6750");
     // every endpoint the metadata names is one the transmitter answers
     for endpoint in [
         metadata.jwks_uri().cloned(),

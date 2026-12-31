@@ -21,6 +21,7 @@ pub struct SsfEventStream {
     pub(crate) created_at: SystemTime,
     pub(crate) updated_at: SystemTime,
     pub(crate) verification_requested_at: Option<SystemTime>,
+    pub(crate) last_activity_at: SystemTime,
 }
 
 impl SsfEventStream {
@@ -47,7 +48,22 @@ impl SsfEventStream {
             created_at,
             updated_at,
             verification_requested_at,
+            last_activity_at: created_at,
         }
+    }
+
+    /// The stream with the time its receiver was last seen, in place of when it was created.
+    pub fn with_last_activity_at(mut self, last_activity_at: SystemTime) -> Self {
+        self.last_activity_at = last_activity_at;
+        self
+    }
+
+    /// When the receiver of the stream was last seen: it polled, or it called the stream
+    /// management API for the stream. What an inactivity timeout counts from (SSF 1.0, section
+    /// 8.1.1); when the stream was created, until then. It is not written with every request,
+    /// see [`SsfStreamStore::touch`](crate::SsfStreamStore::touch).
+    pub fn last_activity_at(&self) -> SystemTime {
+        self.last_activity_at
     }
 
     /// When the receiver last asked for a verification that was sent, for

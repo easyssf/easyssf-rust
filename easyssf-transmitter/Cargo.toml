@@ -17,10 +17,15 @@ default = ["rust-crypto"]
 # the crypto backend of jsonwebtoken; exactly one, as for easyssf-receiver
 rust-crypto = ["jsonwebtoken/rust_crypto"]
 aws-lc-rs = ["jsonwebtoken/aws_lc_rs"]
+# records easyssf.transmitter.* with the `metrics` facade
+metrics = ["dep:metrics"]
 
 [dependencies]
 easyssf-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# the durations of the configuration, `config`
+humantime-serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
 tokio.workspace = true
 tokio-util.workspace = true
@@ -36,11 +41,13 @@ sha2.workspace = true
 # the key a transmitter generates for itself, `JwtSsfSetSigner::generate`
 p384.workspace = true
 getrandom.workspace = true
+metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 easyssf-receiver = { path = "../easyssf-receiver" }
 easyssf-test = { path = "../easyssf-test" }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+toml = "1.1"
 
 [lints]
 workspace = true

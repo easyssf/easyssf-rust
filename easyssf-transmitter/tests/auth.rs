@@ -59,6 +59,53 @@ fn authenticated(access: SsfReceiverAccess) -> SsfAuthentication {
     }
 }
 
+/// RFC 9068, section 4: the resource server is among the audiences of an access token. Nobody
+/// has to say so: the transmitter that is called is what a token has to be for.
+#[tokio::test]
+async fn token_for_another_resource_server_is_refused_where_no_audience_is_named() {
+    let key = TestSigningKey::generate_ec(TestCurve::P384, "as-key");
+    let authenticator = JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key));
+    for (what, change) in [
+        ("for another resource server", Some(json!("https://api.example"))),
+        ("for several others", Some(json!(["https://api.example", "account"]))),
+        ("for none", None),
+    ] {
+        let token = token(
+            &key,
+            &claims(|c| match change {
+                Some(audience) => drop(c.insert("aud".into(), audience)),
+                None => drop(c.remove("aud")),
+            }),
+        );
+        assert_eq!(
+            authenticate(&authenticator, &token).await,
+            SsfAuthentication::Rejected,
+            "{what}"
+        );
+    }
+    // the transmitter among others, and the audiences that are named instead of it
+    let among = token(
+        &key,
+        &claims(|c| drop(c.insert("aud".into(), json!(["account", ISSUER])))),
+    );
+    assert_eq!(
+        authenticate(&authenticator, &among).await,
+        authenticated(SsfReceiverAccess::Manage)
+    );
+    let named = JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key))
+        .with_audiences(vec!["ssf-api".to_owned(), "other-api".to_owned()]);
+    let for_the_transmitter = token(&key, &claims(|_| {}));
+    assert_eq!(
+        authenticate(&named, &for_the_transmitter).await,
+        SsfAuthentication::Rejected
+    );
+    let for_a_named = token(&key, &claims(|c| drop(c.insert("aud".into(), json!("ssf-api")))));
+    assert_eq!(
+        authenticate(&named, &for_a_named).await,
+        authenticated(SsfReceiverAccess::Manage)
+    );
+}
+
 #[tokio::test]
 async fn token_that_is_not_one_of_the_authorization_server_for_the_client_itself_is_refused() {
     let key = TestSigningKey::generate_ec(TestCurve::P384, "as-key");

@@ -44,7 +44,7 @@ impl SsfReceiverAccess {
 
 /// What an authenticator is asked with: the request as far as it tells who is calling. A token
 /// in the query is not looked at (RFC 6750, section 2.3).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SsfAuthenticationRequest<'a> {
     /// The issuer of the transmitter that is called.
     pub issuer: &'a str,
@@ -60,6 +60,21 @@ pub struct SsfAuthenticationRequest<'a> {
     /// The certificate the client presented in the TLS handshake, in DER (RFC 8705), if whatever
     /// ends TLS for the application hands one over.
     pub client_certificate: Option<&'a [u8]>,
+}
+
+impl std::fmt::Debug for SsfAuthenticationRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never the credentials, nor the query of the URL, where a token may be (RFC 6750,
+        // section 2.3), nor what an issuer may have of user information
+        f.debug_struct("SsfAuthenticationRequest")
+            .field("issuer", &uris::for_message_text(self.issuer))
+            .field("method", &self.method)
+            .field("url", &uris::for_message(self.url))
+            .field("authorization", &self.authorization.is_some())
+            .field("dpop", &self.dpop.is_some())
+            .field("client_certificate", &self.client_certificate.is_some())
+            .finish()
+    }
 }
 
 impl<'a> SsfAuthenticationRequest<'a> {
@@ -217,9 +232,29 @@ enum AccessTokenKeys {
     Fixed(JwkSet),
     Remote {
         http: Arc<dyn SsfHttpClient>,
-        url: Url,
+        location: KeysLocation,
         cached: Mutex<Option<(JwkSet, Instant)>>,
     },
+}
+
+/// Where the JWK Set of an authorization server is.
+enum KeysLocation {
+    /// At a URL that was given.
+    Known(Url),
+    /// Where the metadata of the issuer says (RFC 8414, section 2, `jwks_uri`), read when the
+    /// first token comes.
+    Discovered {
+        insecure_url_patterns: Vec<String>,
+        /// The URL once it was found, or when it was last looked for in vain.
+        found: Mutex<Discovery>,
+    },
+}
+
+/// What is known of the `jwks_uri` of an issuer.
+enum Discovery {
+    NotTried,
+    Found(Url),
+    Failed(Instant),
 }
 
 /// Authenticates receivers that are OAuth 2.0 clients by an access token that is a JWT (RFC
@@ -228,8 +263,9 @@ enum AccessTokenKeys {
 /// A token is taken if it is signed with a key of the authorization server and an asymmetric
 /// algorithm, is typed `at+jwt` or `application/at+jwt` (RFC 9068, section 2.1; `JWT` or no type
 /// as older authorization servers have it), has the issuer of the authorization server as `iss`,
-/// an `exp` that is not over, names its client (`client_id`, or `azp`), and, if an
-/// [audience](Self::with_audience) is expected, has it as `aud`.
+/// an `exp` that is not over, names its client (`client_id`, or `azp`), and is for the
+/// transmitter: its `aud` names the issuer of the transmitter, or one of the
+/// [audiences](Self::with_audiences) that are expected instead.
 ///
 /// **Bound tokens.** A token that names its holder in `cnf` is taken from that holder only: one
 /// bound to a client certificate (RFC 8705, `cnf.x5t#S256`) with that certificate in the TLS
@@ -247,12 +283,13 @@ enum AccessTokenKeys {
 pub struct JwtSsfReceiverAuthenticator {
     issuer: String,
     keys: AccessTokenKeys,
-    audience: Option<String>,
+    audiences: Vec<String>,
     own_token_claims: Vec<(String, String)>,
     client_credentials_only: bool,
     dpop_proof_verifier: Option<Arc<dyn SsfDpopProofVerifier>>,
     registrations: Option<Arc<dyn SsfReceiverRegistrationStore>>,
     configured_clients_only: bool,
+    receivers: Option<std::collections::HashMap<String, String>>,
 }
 
 impl JwtSsfReceiverAuthenticator {
@@ -311,22 +348,92 @@ impl JwtSsfReceiverAuthenticator {
             issuer,
             AccessTokenKeys::Remote {
                 http: Arc::new(http),
-                url: jwk_set_uri,
+                location: KeysLocation::Known(jwk_set_uri),
                 cached: Mutex::new(None),
             },
         ))
+    }
+
+    /// An authenticator that reads where the keys of the authorization server are from its
+    /// metadata (RFC 8414, OpenID Connect Discovery 1.0), when the first token comes: an
+    /// authorization server that is not up yet does not keep the transmitter from starting, and
+    /// no token is taken until its metadata could be read.
+    ///
+    /// # Errors
+    ///
+    /// If the issuer is no URL of an authorization server
+    /// ([`SsfAuthorizationServerMetadata::check_issuer`]), or if none of the locations of its
+    /// metadata is one the transmitter may call, see [`allows_url`].
+    pub fn with_issuer_metadata(
+        issuer: &str,
+        http: impl SsfHttpClient,
+        insecure_url_patterns: &[String],
+    ) -> Result<Self, String> {
+        let readable = SsfAuthorizationServerMetadata::locations(issuer)?
+            .iter()
+            .any(|location| Url::parse(location).is_ok_and(|url| allows_url(&url, location, insecure_url_patterns)));
+        if !readable {
+            return Err(
+                "The metadata of the issuer has to be at an https URL, or an http URL of a loopback address or one \
+                 that is allowed for development"
+                    .to_owned(),
+            );
+        }
+        Ok(Self::with_keys(
+            issuer,
+            AccessTokenKeys::Remote {
+                http: Arc::new(http),
+                location: KeysLocation::Discovered {
+                    insecure_url_patterns: insecure_url_patterns.to_vec(),
+                    found: Mutex::new(Discovery::NotTried),
+                },
+                cached: Mutex::new(None),
+            },
+        ))
+    }
+
+    /// Where the keys are, `None` while the metadata that says so cannot be read. It is not
+    /// asked for again at once: a flood of tokens is no flood of calls.
+    async fn keys_url(&self, http: &Arc<dyn SsfHttpClient>, location: &KeysLocation) -> Option<Url> {
+        let (insecure_url_patterns, found) = match location {
+            KeysLocation::Known(url) => return Some(url.clone()),
+            KeysLocation::Discovered {
+                insecure_url_patterns,
+                found,
+            } => (insecure_url_patterns, found),
+        };
+        match &*found.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            Discovery::Found(url) => return Some(url.clone()),
+            Discovery::Failed(at) if at.elapsed() < Self::KEYS_REFRESH_PAUSE => return None,
+            Discovery::Failed(_) | Discovery::NotTried => {}
+        }
+        let discovered =
+            SsfAuthorizationServerMetadata::jwk_set_uri(&self.issuer, http.as_ref(), insecure_url_patterns).await;
+        let mut found = found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match discovered {
+            Ok(url) => {
+                *found = Discovery::Found(url.clone());
+                Some(url)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not read where the keys of an authorization server are");
+                *found = Discovery::Failed(Instant::now());
+                None
+            }
+        }
     }
 
     fn with_keys(issuer: &str, keys: AccessTokenKeys) -> Self {
         Self {
             issuer: issuer.to_owned(),
             keys,
-            audience: None,
+            audiences: Vec::new(),
             own_token_claims: vec![("sub".to_owned(), "{client_id}".to_owned())],
             client_credentials_only: true,
             dpop_proof_verifier: None,
             registrations: None,
             configured_clients_only: false,
+            receivers: None,
         }
     }
 
@@ -336,6 +443,25 @@ impl JwtSsfReceiverAuthenticator {
     /// identifier, with what its token allows.
     pub fn with_receiver_registrations(mut self, registrations: impl SsfReceiverRegistrationStore) -> Self {
         self.registrations = Some(Arc::new(registrations));
+        self
+    }
+
+    /// The receivers that are clients of this authorization server, each by the identifier of
+    /// its client there, and nobody else: a token of another client is refused. A client
+    /// identifier is unique for its authorization server only, so where receivers are clients of
+    /// several, each authenticator is told its own; the
+    /// [registration](Self::with_receiver_registrations) of a receiver is then found by its
+    /// name and no longer by the client of the token.
+    pub fn with_receivers<C: Into<String>, R: Into<String>>(
+        mut self,
+        receivers: impl IntoIterator<Item = (C, R)>,
+    ) -> Self {
+        self.receivers = Some(
+            receivers
+                .into_iter()
+                .map(|(client, receiver)| (client.into(), receiver.into()))
+                .collect(),
+        );
         self
     }
 
@@ -357,8 +483,8 @@ impl JwtSsfReceiverAuthenticator {
 
     /// RFC 8705, section 3 and RFC 9449, section 7.1: a token that names its holder in `cnf` is
     /// a token for that holder only, and a token that names none is a bearer token.
-    fn is_presented_by_its_holder(
-        &self,
+    pub(crate) fn is_presented_by_its_holder(
+        verifier: Option<&Arc<dyn SsfDpopProofVerifier>>,
         token: &str,
         confirmation: Option<&Value>,
         dpop: bool,
@@ -399,7 +525,7 @@ impl JwtSsfReceiverAuthenticator {
             Some(thumbprint) => {
                 dpop && thumbprint
                     .as_str()
-                    .is_some_and(|jkt| self.has_proof(token, jkt, request))
+                    .is_some_and(|jkt| Self::has_proof(verifier, token, jkt, request))
             }
             None => !dpop,
         }
@@ -408,8 +534,13 @@ impl JwtSsfReceiverAuthenticator {
     /// RFC 9449, section 7.1 with section 4.3: the request has one proof, made for its method
     /// and URL and for this token, not seen before, and signed with the key the token is bound
     /// to.
-    fn has_proof(&self, token: &str, key_thumbprint: &str, request: &SsfAuthenticationRequest<'_>) -> bool {
-        let (Some(verifier), Some(proof)) = (&self.dpop_proof_verifier, request.dpop) else {
+    fn has_proof(
+        verifier: Option<&Arc<dyn SsfDpopProofVerifier>>,
+        token: &str,
+        key_thumbprint: &str,
+        request: &SsfAuthenticationRequest<'_>,
+    ) -> bool {
+        let (Some(verifier), Some(proof)) = (verifier, request.dpop) else {
             return false;
         };
         if proof.trim().is_empty() || proof.contains(',') || !request.url.has_host() {
@@ -428,10 +559,17 @@ impl JwtSsfReceiverAuthenticator {
             && verified.claims.get("ath").and_then(Value::as_str) == Some(token_hash.as_str())
     }
 
-    /// Expects the tokens to be for the given audience (`aud`), the issuer of the transmitter
-    /// for instance: a token for another resource server is then no token for the transmitter.
-    pub fn with_audience(mut self, audience: &str) -> Self {
-        self.audience = Some(audience.to_owned());
+    /// Expects the tokens to be for the given audience (`aud`) and no other, see
+    /// [`with_audiences`](Self::with_audiences).
+    pub fn with_audience(self, audience: &str) -> Self {
+        self.with_audiences(vec![audience.to_owned()])
+    }
+
+    /// What the `aud` of a token has to name one of. Empty, which is the default, for the issuer
+    /// of the transmitter that is called: a token for another resource server, or for none, is
+    /// no token for the transmitter (RFC 9068, section 4).
+    pub fn with_audiences(mut self, audiences: Vec<String>) -> Self {
+        self.audiences = audiences;
         self
     }
 
@@ -452,9 +590,9 @@ impl JwtSsfReceiverAuthenticator {
     }
 
     async fn keys(&self, refresh: bool) -> Option<JwkSet> {
-        let (http, url, cached) = match &self.keys {
+        let (http, location, cached) = match &self.keys {
             AccessTokenKeys::Fixed(keys) => return Some(keys.clone()),
-            AccessTokenKeys::Remote { http, url, cached } => (http, url, cached),
+            AccessTokenKeys::Remote { http, location, cached } => (http, location, cached),
         };
         {
             let cached = cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -465,7 +603,8 @@ impl JwtSsfReceiverAuthenticator {
                 }
             }
         }
-        let response = http.execute(SsfHttpRequest::get(url.clone())).await.ok()?;
+        let url = self.keys_url(http, location).await?;
+        let response = http.send(SsfHttpRequest::get(url)).await.ok()?;
         if !response.is_successful() {
             return None;
         }
@@ -539,48 +678,64 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
         if string("iss") != Some(self.issuer.as_str()) {
             return SsfAuthentication::Rejected;
         }
-        if !self.is_presented_by_its_holder(token, claims.get("cnf"), dpop, &request) {
+        if !Self::is_presented_by_its_holder(
+            self.dpop_proof_verifier.as_ref(),
+            token,
+            claims.get("cnf"),
+            dpop,
+            &request,
+        ) {
             return SsfAuthentication::Rejected;
         }
-        if let Some(expected) = &self.audience {
-            let audience = easyssf_core::event::audiences(claims.get("aud"));
-            if !audience.contains(expected) {
-                return SsfAuthentication::Rejected;
-            }
+        // RFC 9068, section 4: the resource server is among the audiences of the token
+        let audience = easyssf_core::event::audiences(claims.get("aud"));
+        let expected = if self.audiences.is_empty() {
+            audience.iter().any(|audience| audience == request.issuer)
+        } else {
+            audience.iter().any(|audience| self.audiences.contains(audience))
+        };
+        if !expected {
+            return SsfAuthentication::Rejected;
         }
         let Some(client_id) = string("client_id").or_else(|| string("azp")) else {
             return SsfAuthentication::Rejected;
         };
-        if self.client_credentials_only {
-            let of_the_client = self.own_token_claims.iter().any(|(claim, template)| {
-                let expected = template
-                    .replace("{client_id:lowercase}", &client_id.to_lowercase())
-                    .replace("{client_id}", client_id);
-                string(claim) == Some(expected.as_str())
-            });
-            if !of_the_client {
-                return SsfAuthentication::Rejected;
-            }
+        if self.client_credentials_only && !is_of_the_client(&claims, client_id, &self.own_token_claims) {
+            return SsfAuthentication::Rejected;
         }
-        let scopes: Vec<&str> = match claims.get("scope").or_else(|| claims.get("scp")) {
-            Some(Value::String(scopes)) => scopes.split_whitespace().collect(),
-            Some(Value::Array(scopes)) => scopes.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        let access = if scopes.contains(&SsfReceiverAccess::MANAGE_SCOPE) {
-            SsfReceiverAccess::Manage
-        } else if scopes.contains(&SsfReceiverAccess::READ_SCOPE) {
-            SsfReceiverAccess::Read
-        } else {
-            SsfReceiverAccess::None
-        };
+        let access = access_of(&claims);
+        if let Some(receivers) = &self.receivers {
+            // the client of another authorization server with the same identifier is not here
+            let Some(receiver) = receivers.get(client_id) else {
+                return SsfAuthentication::Rejected;
+            };
+            let registered = match &self.registrations {
+                Some(registrations) => match registrations.find_by_name(request.issuer, receiver).await {
+                    Ok(registration) => registration.map(|known| known.registered_access()),
+                    Err(error) => {
+                        // not what the store said, which may name what it was asked for
+                        let _ = error;
+                        tracing::error!("Could not read the registration of a receiver, its store failed");
+                        return SsfAuthentication::Rejected;
+                    }
+                },
+                None => None,
+            };
+            return SsfAuthentication::Authenticated {
+                receiver: receiver.clone(),
+                // the less of what the token and the registration allow
+                access: registered.map_or(access, |registered| access.min(registered)),
+            };
+        }
         let registration = match &self.registrations {
             Some(registrations) => match registrations.find_by_client_id(request.issuer, client_id).await {
                 Ok(registration) => registration,
                 Err(error) => {
                     // who the client is cannot be told: nobody, rather than somebody with
                     // more than its registration allows
-                    tracing::error!(%error, "Could not read the registration of a receiver");
+                    // not what the store said, which may name what it was asked for
+                    let _ = error;
+                    tracing::error!("Could not read the registration of a receiver, its store failed");
                     return SsfAuthentication::Rejected;
                 }
             },
@@ -604,11 +759,41 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
     }
 }
 
+/// What the scopes of a token allow (`scope` or `scp`): `ssf.manage` for everything, `ssf.read`
+/// for reading and polling, nothing otherwise.
+pub(crate) fn access_of(claims: &Map<String, Value>) -> SsfReceiverAccess {
+    let scopes: Vec<&str> = match claims.get("scope").or_else(|| claims.get("scp")) {
+        Some(Value::String(scopes)) => scopes.split_whitespace().collect(),
+        Some(Value::Array(scopes)) => scopes.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if scopes.contains(&SsfReceiverAccess::MANAGE_SCOPE) {
+        SsfReceiverAccess::Manage
+    } else if scopes.contains(&SsfReceiverAccess::READ_SCOPE) {
+        SsfReceiverAccess::Read
+    } else {
+        SsfReceiverAccess::None
+    }
+}
+
+/// Whether a token shows that its client got it for itself: one of the claims has the value it
+/// has then, in which `{client_id}` stands for the client and `{client_id:lowercase}` for it in
+/// lower case.
+pub(crate) fn is_of_the_client(claims: &Map<String, Value>, client_id: &str, templates: &[(String, String)]) -> bool {
+    templates.iter().any(|(claim, template)| {
+        let expected = template
+            .replace("{client_id:lowercase}", &client_id.to_lowercase())
+            .replace("{client_id}", client_id);
+        claims.get(claim).and_then(Value::as_str) == Some(expected.as_str())
+    })
+}
+
 /// Whether the transmitter may call a URL: an https URL, an http URL of a loopback address, or
 /// an http URL one of the patterns names, for development (see [`patterns`]). `as_sent` is the
-/// URL as it was written.
+/// URL as it was written. A URL with user information is never called: a client authenticates
+/// to an authorization server with its credentials, not with a password in a URL.
 pub fn allows_url(url: &Url, as_sent: &str, insecure_url_patterns: &[String]) -> bool {
-    if !url.has_host() {
+    if !url.has_host() || uris::has_user_information(url) || uris::has_user_information_text(as_sent) {
         return false;
     }
     match url.scheme() {
@@ -624,7 +809,8 @@ pub struct SsfAuthorizationServerMetadata;
 
 impl SsfAuthorizationServerMetadata {
     /// Checks the issuer of an authorization server before any URL is made of it: RFC 8414,
-    /// section 2 has it as an https URL with a host and without query and fragment.
+    /// section 2 has it as an https URL with a host and without query and fragment. And without
+    /// user information: an issuer names an authorization server, nothing to log in with.
     /// `https:/login.example/realm` is a URL without a host, and the locations of its metadata
     /// would begin with another one.
     ///
@@ -632,17 +818,17 @@ impl SsfAuthorizationServerMetadata {
     ///
     /// Says what the issuer lacks.
     pub fn check_issuer(issuer: &str) -> Result<Url, String> {
+        // named without its query: the message is logged and shown where a configuration is refused
+        let shown = uris::for_message_text(issuer);
         let no_url = || {
-            format!(
-                "The issuer {issuer} is no URL of an authorization server: it needs a host, as in https://host/path"
-            )
+            format!("The issuer {shown} is no URL of an authorization server: it needs a host, as in https://host/path")
         };
         // as it is written: the url crate reads `https:/host/path` as `https://host/path`
         let Some((scheme, rest)) = issuer.split_once(':') else {
-            return Err(format!("The issuer {issuer} is no URL"));
+            return Err(format!("The issuer {shown} is no URL"));
         };
         if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-            return Err(format!("The issuer {issuer} is no https URL"));
+            return Err(format!("The issuer {shown} is no https URL"));
         }
         let Some(authority) = rest.strip_prefix("//") else {
             return Err(no_url());
@@ -650,13 +836,18 @@ impl SsfAuthorizationServerMetadata {
         if authority.is_empty() || authority.starts_with(['/', '?', '#']) {
             return Err(no_url());
         }
-        let url = Url::parse(issuer).map_err(|_| format!("The issuer {issuer} is no URL"))?;
+        let url = Url::parse(issuer).map_err(|_| format!("The issuer {shown} is no URL"))?;
         if !url.has_host() {
             return Err(no_url());
         }
         if url.query().is_some() || url.fragment().is_some() || issuer.contains(['?', '#']) {
             return Err(format!(
-                "The issuer {issuer} is no URL of an authorization server: it may have no query and no fragment"
+                "The issuer {shown} is no URL of an authorization server: it may have no query and no fragment"
+            ));
+        }
+        if uris::has_user_information(&url) || uris::has_user_information_text(issuer) {
+            return Err(format!(
+                "The issuer {shown} is no URL of an authorization server: it may have no user information"
             ));
         }
         Ok(url)
@@ -699,6 +890,7 @@ impl SsfAuthorizationServerMetadata {
         insecure_url_patterns: &[String],
     ) -> Result<Url, String> {
         let mut failures = Vec::new();
+        let issuer_shown = uris::for_message_text(issuer);
         for location in Self::locations(issuer)? {
             let allowed = Url::parse(&location)
                 .ok()
@@ -707,13 +899,15 @@ impl SsfAuthorizationServerMetadata {
                 failures.push(format!("{location}: not https, and not allowed for development"));
                 continue;
             };
-            let response = match http.execute(SsfHttpRequest::get(url)).await {
+            let response = match http.send(SsfHttpRequest::get(url)).await {
                 Ok(response) if response.is_successful() => response,
                 Ok(response) => {
                     failures.push(format!("{location}: HTTP {}", response.status));
                     continue;
                 }
                 Err(error) => {
+                    // in the words of an SsfHttpError: what another error of an HTTP client says
+                    // may name the URL it called
                     failures.push(format!("{location}: {error}"));
                     continue;
                 }
@@ -724,7 +918,7 @@ impl SsfAuthorizationServerMetadata {
             };
             if metadata.get("issuer").and_then(Value::as_str) != Some(issuer) {
                 return Err(format!(
-                    "The metadata at {location} is of another issuer, not of {issuer}"
+                    "The metadata at {location} is of another issuer, not of {issuer_shown}"
                 ));
             }
             let Some(jwks_uri) = metadata.get("jwks_uri").and_then(Value::as_str) else {
@@ -741,7 +935,7 @@ impl SsfAuthorizationServerMetadata {
                 });
         }
         Err(format!(
-            "The metadata of {issuer} could not be read: {}",
+            "The metadata of {issuer_shown} could not be read: {}",
             failures.join("; ")
         ))
     }

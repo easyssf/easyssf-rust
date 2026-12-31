@@ -28,8 +28,13 @@ pub trait SsfStreamStore: Send + Sync + 'static {
     /// The streams of a transmitter, in the order they were created in.
     async fn find_all(&self, issuer: &str) -> Result<Vec<SsfEventStream>, BoxError>;
 
-    /// Adds a stream, or replaces the one with its identifier.
+    /// Adds a stream, or replaces the one with its identifier. When the receiver of a stream
+    /// that is there was last seen is kept as the store has it: whoever changes a stream read
+    /// it a moment ago, and its receiver may have been seen since.
     async fn save(&self, issuer: &str, stream: &SsfEventStream) -> Result<(), BoxError>;
+
+    /// Notes when the receiver of a stream was last seen, and nothing else of the stream.
+    async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError>;
 
     /// Removes a stream, and says whether there was one.
     async fn delete(&self, issuer: &str, stream_id: &str) -> Result<bool, BoxError>;
@@ -112,8 +117,33 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
     /// dropped meanwhile is left as it is.
     async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
 
-    /// Drops entries.
-    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<(), BoxError>;
+    /// Drops entries, and says how many there were.
+    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
+
+    /// The entry with that identifier, `None` if the transmitter has none.
+    async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError>;
+
+    /// How many SETs of a delivery method the transmitter has in each status; a status without
+    /// entries is missing.
+    async fn count_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+    ) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError>;
+
+    /// The SETs of a delivery method in a status, the oldest first.
+    async fn find_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+        status: SsfOutboxStatus,
+        limit: usize,
+    ) -> Result<Vec<SsfOutboxEntry>, BoxError>;
+
+    /// Queues entries anew that were given up or delivered: they are tried as if they had just
+    /// been queued, with all their attempts. One that still waits is left as it is. Returns how
+    /// many were queued anew.
+    async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
 
     /// What waits for a paused stream is held, but for the given event types.
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
@@ -190,8 +220,18 @@ impl SsfStreamStore for InMemorySsfStreamStore {
         let mut streams = lock(&self.streams);
         let streams = streams.entry(issuer.to_owned()).or_default();
         match streams.iter_mut().find(|known| known.stream_id() == stream.stream_id()) {
-            Some(known) => *known = stream.clone(),
+            Some(known) => *known = stream.clone().with_last_activity_at(known.last_activity_at()),
             None => streams.push(stream.clone()),
+        }
+        Ok(())
+    }
+
+    async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError> {
+        if let Some(known) = lock(&self.streams)
+            .get_mut(issuer)
+            .and_then(|streams| streams.iter_mut().find(|known| known.stream_id() == stream_id))
+        {
+            *known = known.clone().with_last_activity_at(at);
         }
         Ok(())
     }
@@ -413,9 +453,60 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         Ok(())
     }
 
-    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<(), BoxError> {
-        self.with(issuer, |entries| entries.retain(|entry| !ids.contains(&entry.id)));
-        Ok(())
+    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
+        Ok(self.with(issuer, |entries| {
+            let before = entries.len();
+            entries.retain(|entry| !ids.contains(&entry.id));
+            before - entries.len()
+        }))
+    }
+
+    async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError> {
+        Ok(self.with(issuer, |entries| entries.iter().find(|entry| entry.id == id).cloned()))
+    }
+
+    async fn count_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+    ) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError> {
+        Ok(self.with(issuer, |entries| {
+            let mut counts = HashMap::new();
+            for entry in entries.iter().filter(|entry| entry.delivery == delivery) {
+                *counts.entry(entry.status).or_insert(0) += 1;
+            }
+            counts
+        }))
+    }
+
+    async fn find_by_status(
+        &self,
+        issuer: &str,
+        delivery: SsfDeliveryMethod,
+        status: SsfOutboxStatus,
+        limit: usize,
+    ) -> Result<Vec<SsfOutboxEntry>, BoxError> {
+        Ok(self.with(issuer, |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry.delivery == delivery && entry.status == status)
+                .take(limit)
+                .cloned()
+                .collect()
+        }))
+    }
+
+    async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
+        Ok(self.with(issuer, |entries| {
+            let mut queued = 0;
+            for entry in entries.iter_mut() {
+                if ids.contains(&entry.id) && !entry.waits() {
+                    entry.requeue();
+                    queued += 1;
+                }
+            }
+            queued
+        }))
     }
 
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError> {
@@ -513,6 +604,7 @@ forward!(SsfStreamStore {
     async fn find(&self, issuer: &str, stream_id: &str) -> Result<Option<SsfEventStream>, BoxError>;
     async fn find_all(&self, issuer: &str) -> Result<Vec<SsfEventStream>, BoxError>;
     async fn save(&self, issuer: &str, stream: &SsfEventStream) -> Result<(), BoxError>;
+    async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError>;
     async fn delete(&self, issuer: &str, stream_id: &str) -> Result<bool, BoxError>;
 });
 
@@ -533,7 +625,11 @@ forward!(SsfOutboxStore {
     async fn count_pending_polls(&self, issuer: &str, stream_id: &str) -> Result<usize, BoxError>;
     async fn claim_due_pushes(&self, issuer: &str, now: SystemTime, limit: usize, lease: Duration) -> Result<Vec<SsfOutboxEntry>, BoxError>;
     async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
-    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<(), BoxError>;
+    async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
+    async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError>;
+    async fn count_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError>;
+    async fn find_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod, status: SsfOutboxStatus, limit: usize) -> Result<Vec<SsfOutboxEntry>, BoxError>;
+    async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
     async fn release(&self, issuer: &str, stream_id: &str) -> Result<(), BoxError>;
     async fn discard_queued(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;

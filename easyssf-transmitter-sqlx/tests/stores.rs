@@ -242,6 +242,55 @@ fn stream(
     )
 }
 
+/// A push endpoint with user information was taken before it was refused. A stream that was kept
+/// with one must not keep the streams of its issuer from being read, or no event of the issuer
+/// is dispatched: its endpoint counts as not named.
+#[tokio::test]
+async fn stream_of_before_user_information_was_refused_does_not_keep_the_others_from_being_read() {
+    for (name, db) in databases().await.databases {
+        let streams = stores(&db).await.streams();
+        let clock = TestClock::new();
+        streams
+            .save(ISSUER, &stream(ISSUER, "legacy", "alice", &clock))
+            .await
+            .unwrap();
+        clock.advance(Duration::from_secs(1));
+        streams
+            .save(ISSUER, &stream(ISSUER, "s2", "bob", &clock))
+            .await
+            .unwrap();
+        let request = json!({
+            "delivery": {
+                "method": SsfDeliveryMethod::Push.uri(),
+                "endpoint_url": "https://user:pw0rd@receiver.example/push",
+                "authorization_header": "Bearer kept",
+            }
+        });
+        let changed = db
+            .update(
+                &format!("UPDATE {PREFIX}STREAM SET REQUEST = ? WHERE STREAM_ID = ?"),
+                &[request.to_string().into(), "legacy".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1, "{name}");
+
+        let all: Vec<String> = streams
+            .find_all(ISSUER)
+            .await
+            .unwrap()
+            .iter()
+            .map(|stream| stream.stream_id().to_owned())
+            .collect();
+        assert_eq!(all, ["legacy", "s2"], "{name}");
+        let legacy = streams.find(ISSUER, "legacy").await.unwrap().unwrap();
+        let delivery = legacy.request().requested_delivery().unwrap().clone();
+        assert!(delivery.is_push(), "{name}");
+        assert!(delivery.endpoint_url().is_none(), "{name}");
+        assert!(!format!("{legacy:?}").contains("pw0rd"), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn stream_is_read_as_it_was_saved() {
     for (name, db) in databases().await.databases {
@@ -276,6 +325,24 @@ async fn stream_is_read_as_it_was_saved() {
         );
         streams.save(ISSUER, &changed).await.unwrap();
         assert_eq!(streams.find(ISSUER, "s-1").await.unwrap(), Some(changed), "{name}");
+
+        // when its receiver was last seen is one column of its own, which a save leaves alone
+        let seen = clock.now() + Duration::from_secs(120);
+        streams.touch(ISSUER, "s-1", seen).await.unwrap();
+        let stale = streams
+            .find(ISSUER, "s-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .with_last_activity_at(clock.now());
+        streams
+            .touch(ISSUER, "s-1", seen + Duration::from_secs(1))
+            .await
+            .unwrap();
+        streams.save(ISSUER, &stale).await.unwrap();
+        let found = streams.find(ISSUER, "s-1").await.unwrap().unwrap();
+        assert_eq!(found.last_activity_at(), seen + Duration::from_secs(1), "{name}");
+        streams.touch(ISSUER, "nothing", seen).await.unwrap();
 
         // in the order they were created in
         clock.advance(Duration::from_secs(1));
@@ -604,6 +671,105 @@ async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_
 }
 
 #[tokio::test]
+async fn outbox_is_looked_at_and_put_right_by_whoever_operates_the_transmitter() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        for (id, jti, delivery) in [
+            ("1", "a", SsfDeliveryMethod::Push),
+            ("2", "b", SsfDeliveryMethod::Push),
+            ("3", "c", SsfDeliveryMethod::Push),
+            ("4", "d", SsfDeliveryMethod::Poll),
+        ] {
+            outbox
+                .enqueue_if_absent(ISSUER, &entry(id, "s", jti, delivery, clock.now()))
+                .await
+                .unwrap();
+            clock.advance(Duration::from_millis(10));
+        }
+        let of_another = entry("9", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(OTHER, &of_another).await.unwrap();
+        let given_up = SsfOutboxUpdate::GivenUp {
+            cause: SsfDeadLetterCause::AttemptsExhausted,
+            reason: "503".to_owned(),
+            attempts: 9,
+            at: clock.now(),
+        };
+        for id in ["1", "2"] {
+            outbox.update(ISSUER, id, &given_up).await.unwrap();
+        }
+        outbox.update(OTHER, "9", &given_up).await.unwrap();
+
+        let counts = outbox.count_by_status(ISSUER, SsfDeliveryMethod::Push).await.unwrap();
+        assert_eq!(counts.get(&SsfOutboxStatus::DeadLetter), Some(&2), "{name}");
+        assert_eq!(counts.get(&SsfOutboxStatus::Pending), Some(&1), "{name}");
+        assert_eq!(counts.get(&SsfOutboxStatus::Delivered), None, "{name}");
+        let polled = outbox.count_by_status(ISSUER, SsfDeliveryMethod::Poll).await.unwrap();
+        assert_eq!(polled, HashMap::from([(SsfOutboxStatus::Pending, 1)]), "{name}");
+
+        // the oldest first, as many as are asked for
+        let dead = outbox
+            .find_by_status(ISSUER, SsfDeliveryMethod::Push, SsfOutboxStatus::DeadLetter, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            dead.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["a", "b"],
+            "{name}"
+        );
+        assert_eq!(dead[0].last_error.as_deref(), Some("503"), "{name}");
+        let one = outbox
+            .find_by_status(ISSUER, SsfDeliveryMethod::Push, SsfOutboxStatus::DeadLetter, 1)
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1, "{name}");
+        assert_eq!(
+            outbox
+                .find(ISSUER, "1")
+                .await
+                .unwrap()
+                .map(|entry| entry.jti)
+                .as_deref(),
+            Some("a"),
+            "{name}"
+        );
+        // of this transmitter
+        assert!(outbox.find(ISSUER, "9").await.unwrap().is_none(), "{name}");
+        assert!(outbox.find(ISSUER, "nothing").await.unwrap().is_none(), "{name}");
+
+        // queued anew: what was given up, and not what waits or is another transmitter's
+        let ids = ["1".to_owned(), "3".to_owned(), "9".to_owned()];
+        assert_eq!(outbox.requeue(ISSUER, &ids).await.unwrap(), 1, "{name}");
+        let again = outbox.find(ISSUER, "1").await.unwrap().unwrap();
+        assert_eq!((again.status, again.attempts), (SsfOutboxStatus::Pending, 0), "{name}");
+        assert_eq!(
+            (again.last_error, again.dead_letter_cause, again.settled_at),
+            (None, None, None),
+            "{name}"
+        );
+        assert_eq!(
+            outbox.entries(OTHER, "s").await.unwrap()[0].status,
+            SsfOutboxStatus::DeadLetter,
+            "{name}"
+        );
+        let due = outbox
+            .claim_due_pushes(ISSUER, clock.now(), 10, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            due.iter().map(|entry| entry.jti.as_str()).collect::<Vec<_>>(),
+            ["a", "c"],
+            "{name}"
+        );
+
+        // and removed for good
+        let ids = ["2".to_owned(), "9".to_owned(), "nothing".to_owned()];
+        assert_eq!(outbox.delete(ISSUER, &ids).await.unwrap(), 1, "{name}");
+        assert_eq!(outbox.entries(OTHER, "s").await.unwrap().len(), 1, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn what_waits_follows_its_stream() {
     for (name, db) in databases().await.databases {
         let outbox = stores(&db).await.outbox();
@@ -830,7 +996,9 @@ async fn client_is_one_receiver_of_a_transmitter() {
             .events(&["CaepSessionRevoked"])
             .unwrap()
             .push_endpoint_patterns(&["https://rx.example/ssf/*"])
-            .unwrap();
+            .unwrap()
+            // a receiver of the drafts stays one over a restart
+            .profile(easyssf_core::SsfProfile::SseCaep);
         registrations.save(ISSUER, acme.clone()).await.unwrap();
         // another receiver of the transmitter cannot be the same client
         let taken = SsfReceiverRegistration::builder("other").client_id("client-1");

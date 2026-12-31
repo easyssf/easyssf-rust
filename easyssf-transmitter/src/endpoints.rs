@@ -16,6 +16,9 @@ use crate::transmitter::SsfTransmitter;
 
 /// Where the transmitter metadata is, before the path of the issuer (SSF 1.0, section 7.2).
 pub const WELL_KNOWN_PATH: &str = "/.well-known/ssf-configuration";
+/// Where the metadata of the legacy profile of the drafts is, for a transmitter that
+/// [speaks it](crate::SsfTransmitterSettings::profiles).
+pub const SSE_WELL_KNOWN_PATH: &str = "/.well-known/sse-configuration";
 /// The JWK Set, below the issuer.
 pub const JWKS_PATH: &str = "/jwks";
 /// The stream configuration endpoint, below the issuer.
@@ -34,7 +37,7 @@ pub const VERIFICATION_PATH: &str = "/verify";
 pub const POLL_PATH: &str = "/poll";
 
 /// A request to an endpoint of a transmitter, as whatever serves HTTP hands it over.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SsfEndpointRequest {
     /// The HTTP method, in upper case.
     pub method: String,
@@ -55,6 +58,23 @@ pub struct SsfEndpointRequest {
     pub headers: Vec<(String, String)>,
     /// The body, if any.
     pub body: Option<String>,
+}
+
+impl std::fmt::Debug for SsfEndpointRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never the credentials, nor the body, nor the query of the URL, where a token may be
+        // (RFC 6750, section 2.3)
+        let headers: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("SsfEndpointRequest")
+            .field("method", &self.method)
+            .field("url", &easyssf_core::uris::for_message(&self.url))
+            .field("authorization", &self.authorization.is_some())
+            .field("dpop", &self.dpop.is_some())
+            .field("client_certificate", &self.client_certificate.is_some())
+            .field("headers", &headers)
+            .field("body", &self.body.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 impl SsfEndpointRequest {
@@ -122,6 +142,11 @@ pub struct SsfEndpointResponse {
 }
 
 impl SsfEndpointResponse {
+    /// What a request for no endpoint is answered with.
+    pub(crate) fn not_found() -> Self {
+        Self::empty(404)
+    }
+
     fn empty(status: u16) -> Self {
         Self {
             status,
@@ -158,6 +183,8 @@ impl SsfEndpointResponse {
 /// What a request is for.
 enum Target {
     Metadata,
+    /// The metadata of the legacy profile.
+    SseMetadata,
     Jwks,
     Configuration,
     Status,
@@ -207,7 +234,11 @@ impl SsfTransmitterEndpoints {
     /// ([`with_cors_enabled`](Self::with_cors_enabled)): it is the metadata or the JWK Set of
     /// this transmitter. For whatever serves HTTP and answers preflight requests itself.
     pub fn permits_cross_origin(&self, url: &Url) -> bool {
-        self.cors_enabled && matches!(self.target(url), Some(Target::Metadata | Target::Jwks))
+        self.cors_enabled
+            && matches!(
+                self.target(url),
+                Some(Target::Metadata | Target::SseMetadata | Target::Jwks)
+            )
     }
 
     /// The metadata or the JWK Set, which anyone may read, also a page of another origin unless
@@ -273,6 +304,11 @@ impl SsfTransmitterEndpoints {
         if let Some(rest) = path.strip_prefix(WELL_KNOWN_PATH) {
             return (rest.trim_end_matches('/') == issuer_path).then_some(Target::Metadata);
         }
+        if let Some(rest) = path.strip_prefix(SSE_WELL_KNOWN_PATH) {
+            // not there for a transmitter that does not speak the legacy profile
+            return (rest.trim_end_matches('/') == issuer_path && self.transmitter.settings().speaks_legacy_profile())
+                .then_some(Target::SseMetadata);
+        }
         let endpoint = path.strip_prefix(issuer_path)?;
         match endpoint {
             JWKS_PATH => Some(Target::Jwks),
@@ -313,6 +349,11 @@ impl SsfTransmitterEndpoints {
         match target {
             Target::Metadata => {
                 return self.public_document(&request, || Value::Object(transmitter.metadata().claims().clone()));
+            }
+            Target::SseMetadata => {
+                return self.public_document(&request, || {
+                    Value::Object(transmitter.sse_metadata().unwrap_or_default())
+                });
             }
             Target::Jwks => return self.public_document(&request, || transmitter.jwk_set()),
             _ => {}
@@ -482,7 +523,9 @@ impl SsfTransmitterEndpoints {
             (Target::AddSubject | Target::RemoveSubject | Target::Verification | Target::Poll(_), _) => {
                 SsfEndpointResponse::method_not_allowed("POST")
             }
-            (Target::Metadata | Target::Jwks, _) => SsfEndpointResponse::method_not_allowed("GET"),
+            (Target::Metadata | Target::SseMetadata | Target::Jwks, _) => {
+                SsfEndpointResponse::method_not_allowed("GET")
+            }
         })
     }
 }

@@ -75,6 +75,17 @@ impl SsfOutboxEntry {
     pub fn waits(&self) -> bool {
         matches!(self.status, SsfOutboxStatus::Pending | SsfOutboxStatus::Held)
     }
+
+    /// Makes an entry that was given up or delivered one that was just queued: due, with all
+    /// its attempts before it.
+    pub fn requeue(&mut self) {
+        self.status = SsfOutboxStatus::Pending;
+        self.attempts = 0;
+        self.next_attempt_at = None;
+        self.last_error = None;
+        self.dead_letter_cause = None;
+        self.settled_at = None;
+    }
 }
 
 /// What became of a push, for the entry of the SET.
