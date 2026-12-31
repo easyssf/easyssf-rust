@@ -230,7 +230,10 @@ impl Default for SsfPollerOptions {
     }
 }
 
-/// A poll request failed.
+/// A poll request failed. What it says are the words of the poller, which name no URL of the
+/// transmitter and quote nothing somebody else said, an HTTP client, a store or a token provider:
+/// it is what is logged and kept as the [last error](SsfPoller::last_poll_error) of a poll.
+/// Whatever was underneath is the [source](std::error::Error::source).
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct SsfPollError {
@@ -606,9 +609,7 @@ impl SsfPoller {
                     pause = if held { Duration::ZERO } else { options.interval };
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "Could not poll the SSF transmitter");
-                }
+                Err(error) => tracing::warn!(%error, "Could not poll the SSF transmitter"),
             }
             if !pause.is_zero() {
                 tokio::select! {
@@ -683,6 +684,7 @@ impl SsfPoller {
                 })
             }
             Err(error) => {
+                // shown by the health: what the poller says itself, see SsfPollError
                 state.last_poll_error = Some(error.to_string());
                 Err(error)
             }
@@ -784,11 +786,12 @@ impl SsfPoller {
                 tracing::debug!(jti = %abbreviate(jti), "Not acknowledging polled SET, another instance is handling it");
                 return Processed::Left;
             }
-            Err(SsfSetProcessingError::Store(error)) => {
-                // not acknowledged, the transmitter delivers the SET again
-                tracing::warn!(jti = %abbreviate(jti), %error, "Could not process polled SET, the dedup store failed");
+            Err(SsfSetProcessingError::Store(_)) => {
+                // not acknowledged, the transmitter delivers the SET again. Not what the store
+                // said: a store of the application may name what it was asked for
+                tracing::warn!(jti = %abbreviate(jti), "Could not process polled SET, the dedup store failed");
                 return Processed::Failed(format!(
-                    "Could not process SET {}: the dedup store failed: {error}",
+                    "Could not process SET {}: the dedup store failed",
                     abbreviate(jti)
                 ));
             }
@@ -827,11 +830,14 @@ impl SsfPoller {
         // Unicode is no text for a database at all, and Oracle Database takes an empty string
         // for NULL, which the column of the jti does not allow
         if !jti.is_empty() && length <= MAX_JTI_LENGTH && !jti.contains('\0') && !not_unicode {
-            if let Err(error) = self.inner.options.ack_store.record(key, ack).await {
-                tracing::warn!(jti, %error, "Could not record the acknowledgement of the polled SET");
-                return Processed::Failed(format!(
-                    "Could not process SET {jti}: the acknowledgement store failed: {error}"
-                ));
+            if self.inner.options.ack_store.record(key, ack).await.is_err() {
+                // not what the store said: it is asked under a key that may be the poll
+                // endpoint, and may name it
+                tracing::warn!(
+                    jti,
+                    "Could not record the acknowledgement of the polled SET, the acknowledgement store failed"
+                );
+                return Processed::Failed(format!("Could not process SET {jti}: the acknowledgement store failed"));
             }
             self.report_pending(key).await;
             return Processed::Settled;
@@ -962,7 +968,12 @@ impl SsfPoller {
                 .ack_store
                 .pending(key, options.max_ack_batch - unstored.len())
                 .await
-                .map_err(|e| SsfPollError::new(format!("Could not read the pending acknowledgements: {e}"), Some(e)))?
+                .map_err(|e| {
+                    SsfPollError::new(
+                        "Could not read the pending acknowledgements: the acknowledgement store failed",
+                        Some(e),
+                    )
+                })?
         } else {
             Vec::new()
         };
@@ -1002,19 +1013,20 @@ impl SsfPoller {
         body.push('}');
         let started = tokio::time::Instant::now();
         let transmitter = options.transmitter.as_deref();
-        let failed = |e: BoxError| SsfPollError::new(format!("Poll request to {endpoint} failed: {e}"), Some(e));
+        // without the endpoint, which is a URL of the transmitter and may hold a token: the
+        // message is logged and shown as the last poll error
         let response = match self.exchange(endpoint, &body, return_immediately, deadline).await {
             Ok(response) => response,
-            Err(e) => {
+            Err(error) => {
                 options.metrics.poll_completed(transmitter, started.elapsed(), false);
-                return Err(failed(e));
+                return Err(error);
             }
         };
         if !response.is_successful() {
             options.metrics.poll_completed(transmitter, started.elapsed(), false);
             self.pause_if_asked(&response);
             return Err(SsfPollError::new(
-                format!("Poll request to {endpoint} failed with status {}", response.status),
+                format!("Poll request failed with status {}", response.status),
                 None,
             ));
         }
@@ -1022,10 +1034,7 @@ impl SsfPoller {
             Ok(parsed) => parsed,
             Err(reason) => {
                 options.metrics.poll_completed(transmitter, started.elapsed(), false);
-                return Err(SsfPollError::new(
-                    format!("Poll request to {endpoint} failed: {reason}"),
-                    None,
-                ));
+                return Err(SsfPollError::new(format!("Poll request failed: {reason}"), None));
             }
         };
         // only a poll response tells that the transmitter took the acknowledgements: after any
@@ -1040,8 +1049,9 @@ impl SsfPoller {
         }
         if !pending.is_empty() {
             let jtis: Vec<String> = pending.iter().map(|ack| ack.jti.clone()).collect();
-            if let Err(error) = options.ack_store.remove(key, &jtis).await {
-                tracing::warn!(%error, "Could not remove the delivered acknowledgements");
+            if options.ack_store.remove(key, &jtis).await.is_err() {
+                // not what the store said, see above
+                tracing::warn!("Could not remove the delivered acknowledgements, the acknowledgement store failed");
             }
         }
         if !unstored.is_empty() || !pending.is_empty() {
@@ -1109,8 +1119,8 @@ impl SsfPoller {
         body: &str,
         return_immediately: bool,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<SsfHttpResponse, BoxError> {
-        let token = self.inner.token_provider.access_token().await?;
+    ) -> Result<SsfHttpResponse, SsfPollError> {
+        let token = self.access_token().await?;
         let response = self
             .send(endpoint, body, return_immediately, token.as_deref(), deadline)
             .await?;
@@ -1120,12 +1130,25 @@ impl SsfPoller {
         // the access token expired or was revoked: try once more with a new one. A provider that
         // has no other token, a configured one for example, is not asked the same question twice
         self.inner.token_provider.invalidate().await;
-        let new_token = self.inner.token_provider.access_token().await?;
+        let new_token = self.access_token().await?;
         if new_token == token {
             return Ok(response);
         }
         self.send(endpoint, body, return_immediately, new_token.as_deref(), deadline)
             .await
+    }
+
+    /// The access token of the provider, which may be one of the application: what it failed
+    /// with is said as the provider says it may be, see
+    /// [`SsfTransmitterTokenProvider::reason_of`].
+    async fn access_token(&self) -> Result<Option<String>, SsfPollError> {
+        let provider = &self.inner.token_provider;
+        provider.access_token().await.map_err(|e| {
+            SsfPollError::new(
+                format!("Poll request failed: {}", provider.reason_of(&e)),
+                Some(e.into()),
+            )
+        })
     }
 
     async fn send(
@@ -1135,7 +1158,12 @@ impl SsfPoller {
         return_immediately: bool,
         access_token: Option<&str>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<SsfHttpResponse, BoxError> {
+    ) -> Result<SsfHttpResponse, SsfPollError> {
+        // in the words of an SsfHttpError: what another error of an HTTP client says may quote
+        // the URL it called
+        let failed = |e: easyssf_core::http::SsfHttpError| {
+            SsfPollError::new(format!("Poll request failed: {e}"), Some(e.into()))
+        };
         let mut request = SsfHttpRequest::of("POST", endpoint.clone())
             .with_header("Accept", "application/json")
             .with_bearer_token(access_token)
@@ -1144,18 +1172,24 @@ impl SsfPoller {
             if let (false, Some(hold)) = (return_immediately, self.inner.options.long_polling_hold) {
                 request = request.with_timeout(hold + Self::LONG_POLL_MARGIN);
             }
-            return self.inner.http.execute(request).await;
+            return self.inner.http.send(request).await.map_err(failed);
         };
         // the time the flush on stop has left, so that a transmitter that does not answer holds
         // the shutdown up no longer than that; an HTTP client that does not take a timeout per
         // request is cut off all the same
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err("no time left for the request".into());
+            return Err(SsfPollError::new(
+                "Poll request failed: no time left for the request",
+                None,
+            ));
         }
-        match tokio::time::timeout(remaining, self.inner.http.execute(request.with_timeout(remaining))).await {
-            Ok(response) => response,
-            Err(_) => Err("the transmitter did not answer in the time left for the request".into()),
+        match tokio::time::timeout(remaining, self.inner.http.send(request.with_timeout(remaining))).await {
+            Ok(response) => response.map_err(failed),
+            Err(_) => Err(SsfPollError::new(
+                "Poll request failed: the transmitter did not answer in the time left for the request",
+                None,
+            )),
         }
     }
 

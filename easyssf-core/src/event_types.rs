@@ -605,8 +605,10 @@ pub fn deliverable_event_types() -> Vec<String> {
 ///
 /// # Errors
 ///
-/// If a family is named that has no event types known by name, which would be a list of
-/// nothing.
+/// If a name is no event type, alias or family: a misspelled alias would otherwise be requested
+/// of a transmitter, or published in the metadata of one, as an event type that is no URI (RFC
+/// 8417, section 2.2); an alias is found in any case, as [`resolve_name`] finds it. And if a
+/// family is named that has no event types known by name, which would be a list of nothing.
 pub fn resolve_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, SsfEventTypeError> {
     let mut resolved: Vec<String> = Vec::new();
     let mut add = |event_type: String| {
@@ -617,7 +619,16 @@ pub fn resolve_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, SsfEventTy
     for name in names {
         let name = name.as_ref();
         let Some(family) = SsfEventFamily::named(name) else {
-            add(resolve(name));
+            // not as `resolve` takes it: a misspelled alias would be requested of a transmitter,
+            // or published in the metadata of one, as an event type that is no URI (RFC 8417,
+            // section 2.2)
+            let Some(event_type) = resolve_name(name) else {
+                return Err(SsfEventTypeError(format!(
+                    "'{name}' is no event type: not the URI of one, no alias and not the name of an event family ({})",
+                    SsfEventFamily::names().join(", ")
+                )));
+            };
+            add(event_type);
             continue;
         };
         let of_the_family = event_types_of(&family);
@@ -678,7 +689,9 @@ pub fn register_alias(alias: &str, uri: &str) -> Result<(), SsfEventTypeError> {
             "An event type alias must be a name without ':' or '/' and surrounding whitespace: '{alias}'"
         )));
     }
-    if uri.trim().is_empty() || !uri.contains(':') || uri != uri.trim() {
+    // RFC 8417, section 2.2: an event type is a URI. A text with a colon is not one yet, and the
+    // alias would stand for it wherever event types are listed
+    if uri.trim().is_empty() || uri != uri.trim() || !is_absolute_uri(uri) {
         return Err(SsfEventTypeError(format!(
             "An event type must be an absolute URI: '{uri}'"
         )));
@@ -1158,5 +1171,30 @@ mod tests {
                 assert_eq!(resolve(&family.alias_of(&uri).unwrap()), uri, "{uri}");
             }
         }
+    }
+
+    /// Where event types are listed by the application, a name that is none is refused: a
+    /// misspelled alias is no event type to ask a transmitter for, or to publish in the metadata
+    /// of one.
+    #[test]
+    fn name_that_is_no_event_type_is_refused_where_event_types_are_listed() {
+        for name in ["CaepSesionRevoked", "session-revoked", "Caep Session Revoked", "", " "] {
+            let error = resolve_all(&["CaepSessionRevoked", name]).unwrap_err();
+            assert!(error.to_string().contains("is no event type"), "{name}: {error}");
+        }
+        // an alias in any case, a URI of the application and a family are what they were
+        assert_eq!(
+            resolve_all(&["caepsessionrevoked", "https://events.example/own", "urn:example:own"]).unwrap(),
+            [CAEP_SESSION_REVOKED, "https://events.example/own", "urn:example:own"]
+        );
+        assert!(!resolve_all(&["risc"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_alias_target_cannot_be_included_in_an_event_list() {
+        let error = register_alias("FleetVehicleStoppedCheck", "https://events.example/vehicle stopped").unwrap_err();
+        assert!(error.to_string().contains("must be an absolute URI"), "{error}");
+        assert!(register_alias("FleetVehicleStoppedCheck", "vehicle: stopped").is_err());
+        assert!(resolve_all(&["fleetvehiclestoppedcheck"]).is_err());
     }
 }

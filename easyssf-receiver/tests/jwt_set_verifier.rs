@@ -508,6 +508,55 @@ async fn sets_are_not_rejected_while_the_jwk_set_cannot_be_retrieved() {
     }
 }
 
+/// A transmitter changes its key while its JWK Set cannot be read. A SET of the new key cannot be
+/// verified for now, which says nothing about the SET. A SET of the key that is still kept is
+/// verified meanwhile, and that says nothing about the JWK Set either: the SET of the new key is
+/// not refused for good when it comes again. The Java library noted that the keys could be had
+/// with every SET it verified; here it is the fetch alone that says so, and this pins it.
+#[tokio::test]
+async fn set_of_a_kept_key_does_not_end_an_outage_of_the_jwk_set() {
+    struct Away(TestTransmitter, std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl easyssf_receiver::http::SsfHttpClient for Away {
+        async fn execute(
+            &self,
+            request: easyssf_receiver::http::SsfHttpRequest,
+        ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("GET failed for {}?key=receiver-secret", request.url).into());
+            }
+            self.0.execute(request).await
+        }
+    }
+    let transmitter = TestTransmitter::new();
+    let clock = TestClock::new();
+    let http = Arc::new(Away(transmitter.clone(), false.into()));
+    let keys = HttpSsfJwkSetSource::new(http.clone(), Url::parse(&transmitter.jwks_uri()).unwrap())
+        .with_refresh_rate_limit(Duration::from_secs(30))
+        .with_clock(clock.clock());
+    let verifier = JwtSsfSetVerifier::new(transmitter.issuer(), keys, options());
+    let of_kept_key = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let rotated = TestSigningKey::generate(2048, "rotated");
+    let claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let of_new_key = TestTransmitter::sign(&rotated, Some(TestTransmitter::SECEVENT_JWT_TYPE), &claims);
+
+    verifier.verify(&of_kept_key).await.unwrap();
+    http.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::from_secs(31));
+    for _ in 0..2 {
+        let unavailable = verifier.verify(&of_new_key).await.unwrap_err();
+        let SsfSetVerificationError::TransmitterUnavailable(unavailable) = unavailable else {
+            panic!("{unavailable}");
+        };
+        // and what the HTTP client said of the URL it called is not in the message
+        assert_eq!(
+            unavailable.to_string(),
+            "Could not retrieve the keys to verify the SET: The request failed"
+        );
+        verifier.verify(&of_kept_key).await.unwrap();
+    }
+}
+
 /// The counterpart: here the rate limit means the key is not in a JWK Set that was fetched a
 /// moment ago.
 #[tokio::test]

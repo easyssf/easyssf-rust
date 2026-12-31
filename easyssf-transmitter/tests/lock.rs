@@ -21,7 +21,9 @@ use url::Url;
 
 fn push(header: Option<&str>) -> SsfStreamRequest {
     SsfStreamRequest::builder().delivery(
-        SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap()).with_authorization_header(header),
+        SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap())
+            .unwrap()
+            .with_authorization_header(header),
     )
 }
 

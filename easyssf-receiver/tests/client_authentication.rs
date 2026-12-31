@@ -707,3 +707,44 @@ async fn receiver_that_names_its_certificate_registers_its_stream_and_polls() {
         .unwrap();
     registers_its_stream_and_polls(&transmitter, private_key_jwt(transmitter.clone(), &transmitter, named)).await;
 }
+
+/// The message of a token request that failed is what a poll that needed the token fails with,
+/// and what the health of an application shows: the token endpoint, which is of the
+/// configuration, without what may be a secret, and nothing the HTTP client said.
+#[tokio::test]
+async fn failed_token_request_does_not_name_the_query_of_the_token_endpoint() {
+    let with_key = Url::parse("https://user:pw0rd@auth.example/token?key=token-secret").unwrap();
+    let provider = |http: Arc<dyn easyssf_receiver::http::SsfHttpClient>| {
+        ClientCredentialsSsfTransmitterTokenProvider::new(
+            http,
+            with_key.clone(),
+            "receiver",
+            "secret",
+            SsfClientCredentialsOptions::default(),
+        )
+    };
+    for (http, said) in [
+        (
+            Arc::new(common::Answering(503, "")) as Arc<dyn easyssf_receiver::http::SsfHttpClient>,
+            "the token endpoint answered with status 503",
+        ),
+        (Arc::new(common::Answering(200, "{}")), "has no access_token"),
+        (
+            Arc::new(common::Answering(200, "\"token-secret\"")),
+            "the token response is not a JSON object",
+        ),
+        (Arc::new(common::QuotingItsUrl), "The request failed"),
+        (Arc::new(common::Saying("the proxy is away")), "the proxy is away"),
+    ] {
+        let provider = provider(http);
+        let error = provider.access_token().await.unwrap_err();
+        let described = error.to_string();
+        assert!(described.contains(said), "{said}: {described}");
+        assert!(described.contains("https://auth.example/token"), "{said}: {described}");
+        for secret in ["token-secret", "pw0rd", "connection refused"] {
+            assert!(!described.contains(secret), "{said}: {described}");
+        }
+        // the provider of easyssf says its failure in its own words
+        assert_eq!(provider.reason_of(&error), described);
+    }
+}

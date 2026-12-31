@@ -227,6 +227,30 @@ fn validation_reports_every_failure() {
             .to_string()
             .contains("push.delivery-endpoint-url")
     );
+    // nothing of SSF logs in with a password in a URL: an issuer names a transmitter, and a push
+    // is authorized with the authorization_header of the stream (SSF 1.0, section 6.1.1)
+    let with_password = SsfReceiverConfig::for_transmitter("https://user:pw0rd@idp.example");
+    let refused = with_password.validate().unwrap_err().to_string();
+    assert!(
+        refused.contains("transmitter-issuer: Transmitter issuer must not have user information"),
+        "{refused}"
+    );
+    assert!(
+        !refused.contains("pw0rd") && !refused.contains("idp.example"),
+        "{refused}"
+    );
+    let mut pushed_to = SsfReceiverConfig::for_transmitter("https://idp.example");
+    pushed_to.transmitter.expected_audience = Some("a".into());
+    pushed_to.transmitter.push.delivery_endpoint_url =
+        Some(url::Url::parse("https://user:pw0rd@app.example/ssf/push").unwrap());
+    let refused = pushed_to.validate().unwrap_err().to_string();
+    assert!(
+        refused.contains("push.delivery-endpoint-url: The push endpoint must not have user information"),
+        "{refused}"
+    );
+    assert!(!refused.contains("pw0rd"), "{refused}");
+    pushed_to.transmitter.push.delivery_endpoint_url = Some(url::Url::parse("https://app.example/ssf/push").unwrap());
+    pushed_to.validate().unwrap();
 }
 
 #[tokio::test]

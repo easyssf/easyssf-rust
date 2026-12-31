@@ -88,7 +88,9 @@ async fn failing_handler_does_not_keep_others_from_handling_and_allows_redeliver
         matches!(error, SsfSetProcessingError::Handling { failed: 1, .. }),
         "{error}"
     );
-    assert!(error.to_string().contains("boom"));
+    // what a handler says may quote what it called: it is the source, and not in the message
+    assert_eq!(error.to_string(), "1 handler(s) failed for the SET");
+    assert_eq!(std::error::Error::source(&error).unwrap().to_string(), "boom");
     assert_eq!(after.count(), 1, "the handler after the failing one ran");
     // the redelivery runs the handlers again
     assert!(processor.process(&set, SsfDeliveryMethod::Push).await.is_err());

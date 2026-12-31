@@ -1,6 +1,7 @@
 //! Stream management (SSF 1.0, section 8.1): the client, the stream of the receiver, its
 //! registration and the verification events.
 
+use easyssf_core::uris;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -35,8 +36,9 @@ pub enum SsfStreamError {
     },
     /// The transmitter returned a stream whose issuer is not the issuer the transmitter metadata
     /// was obtained from (SSF 1.0, section 8.1.1). Such a stream must not be used: its SETs would
-    /// not verify.
-    #[error("The transmitter returned stream {} with the issuer '{}' instead of '{expected_issuer}'", stream.stream_id().unwrap_or(""), stream.issuer().unwrap_or(""))]
+    /// not verify. The message does not quote the issuer the transmitter returned, which is text
+    /// of the transmitter: it is at `stream.issuer()` for whoever handles this.
+    #[error("The transmitter returned stream {} with another issuer than {}", stream.stream_id().unwrap_or(""), uris::for_message_text(expected_issuer))]
     IssuerMismatch {
         /// The issuer of the transmitter.
         expected_issuer: String,
@@ -343,15 +345,24 @@ impl SsfStreamClient {
         url: Url,
         body: Option<&Map<String, Value>>,
     ) -> Result<String, SsfStreamError> {
-        let failed = |e: BoxError| SsfStreamError::call(format!("{method} {url} failed: {e}"), 0, Some(e));
-        let token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+        // without the endpoint, which is a URL of the transmitter and may hold a token: the
+        // message is logged and shown by the health of the receiver. And in the words of an
+        // SsfHttpError: what another error of an HTTP client says may quote the URL it called
+        let failed = |e: easyssf_core::http::SsfHttpError| {
+            SsfStreamError::call(
+                format!("Stream management request ({method}) failed: {e}"),
+                0,
+                Some(e.into()),
+            )
+        };
+        let token = self.access_token(method).await?;
         let mut response = self.send(method, &url, body, token.as_deref()).await.map_err(failed)?;
         if response.status == 401 {
             // the access token expired or was revoked: try once more with a new one. A provider
             // that has no other token, a configured one for example, is not asked the same
             // question twice
             self.token_provider.invalidate().await;
-            let new_token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+            let new_token = self.access_token(method).await?;
             if new_token != token {
                 response = self
                     .send(method, &url, body, new_token.as_deref())
@@ -362,9 +373,9 @@ impl SsfStreamClient {
         if !response.is_successful() {
             return Err(SsfStreamError::call(
                 format!(
-                    "{method} {url} failed with status {}{}",
+                    "Stream management request ({method}) failed with status {}{}",
                     response.status,
-                    error_of(&response.body, body)
+                    error_of(&response.body)
                 ),
                 response.status,
                 None,
@@ -373,60 +384,60 @@ impl SsfStreamClient {
         Ok(response.body)
     }
 
+    /// The access token of the provider, which may be one of the application: what it failed
+    /// with is said as the provider says it may be, see
+    /// [`SsfTransmitterTokenProvider::reason_of`].
+    async fn access_token(&self, method: &str) -> Result<Option<String>, SsfStreamError> {
+        self.token_provider.access_token().await.map_err(|e| {
+            SsfStreamError::call(
+                format!(
+                    "Stream management request ({method}) failed: {}",
+                    self.token_provider.reason_of(&e)
+                ),
+                0,
+                Some(e.into()),
+            )
+        })
+    }
+
     async fn send(
         &self,
         method: &str,
         url: &Url,
         body: Option<&Map<String, Value>>,
         access_token: Option<&str>,
-    ) -> Result<SsfHttpResponse, BoxError> {
+    ) -> Result<SsfHttpResponse, easyssf_core::http::SsfHttpError> {
         let mut request = SsfHttpRequest::of(method, url.clone())
             .with_header("Accept", "application/json")
             .with_bearer_token(access_token);
         if let Some(body) = body {
             request = request.with_json_body(Value::Object(body.clone()).to_string());
         }
-        self.http.execute(request).await
+        self.http.send(request).await
     }
 }
 
-const ERROR_MEMBERS: [&str; 4] = ["err", "error", "description", "error_description"];
-const MAX_ERROR_LENGTH: usize = 300;
+const ERROR_CODE_MEMBERS: [&str; 2] = [easyssf_core::protocol::ERR, "error"];
 
 /// What the transmitter says about a failed call, for the message of the error, which is logged
-/// and shown by the health of the receiver. Only the error code and description of an error
-/// document are taken (SSF 1.0 leaves the body of an error response open, transmitters answer
-/// with `err` and `description` or with the `error` and `error_description` of OAuth 2.0), not
-/// the body as it is: a transmitter that echoes the rejected stream configuration would put the
-/// `authorization_header` of the push endpoint into the logs.
-fn error_of(response_body: &str, request_body: Option<&Map<String, Value>>) -> String {
+/// and shown by the health of the receiver: its error code and nothing else (SSF 1.0 leaves the
+/// body of an error response open, transmitters answer with `err` or with the `error` of OAuth
+/// 2.0), if it is one easyssf knows, see [`easyssf_core::protocol::known_error_code`]: a
+/// transmitter may put anything where a code belongs, the `authorization_header` it was sent for
+/// instance. The description is text of the transmitter, which may quote the request with the
+/// `authorization_header` of the push endpoint, or a URL with a token in its query, and what
+/// such a text holds cannot be told for certain: it is not part of the message, and is logged
+/// nowhere.
+fn error_of(response_body: &str) -> String {
     let Ok(Value::Object(error)) = serde_json::from_str::<Value>(response_body) else {
         return String::new();
     };
-    let mut text = String::new();
-    for member in ERROR_MEMBERS {
-        if let Some(value) = error.get(member).and_then(Value::as_str).map(str::trim)
-            && !value.is_empty()
-        {
-            text.push_str(if text.is_empty() { ": " } else { ", " });
-            text.push_str(value);
-        }
-    }
-    if text.chars().count() > MAX_ERROR_LENGTH {
-        text = text.chars().take(MAX_ERROR_LENGTH).collect::<String>() + "...";
-    }
-    // a description may quote the request all the same
-    if let Some(secret) = request_body.and_then(authorization_header_of)
-        && !secret.is_empty()
-    {
-        text = text.replace(secret, "***");
-    }
-    text
-}
-
-/// The `authorization_header` of the delivery of a stream configuration (SSF 1.0, section 8.1.1).
-fn authorization_header_of(stream: &Map<String, Value>) -> Option<&str> {
-    stream.get("delivery")?.get("authorization_header")?.as_str()
+    ERROR_CODE_MEMBERS
+        .iter()
+        .filter_map(|member| error.get(*member).and_then(Value::as_str))
+        .find_map(easyssf_core::protocol::known_error_code)
+        .map(|code| format!(": {code}"))
+        .unwrap_or_default()
 }
 
 fn parse(body: &str) -> Result<Map<String, Value>, SsfStreamError> {
@@ -970,14 +981,17 @@ impl SsfStreamRegistrar {
                 }
                 Err(error @ SsfStreamError::IssuerMismatch { .. }) => {
                     // trying again would only find or create the same stream
-                    tracing::error!(%error, "Not using the SSF stream");
-                    *self.last_error.lock().unwrap() = Some(error.to_string());
+                    let error = error.to_string();
+                    tracing::error!(error, "Not using the SSF stream");
+                    *self.last_error.lock().unwrap() = Some(error);
                     *self.state.lock().unwrap() = SsfStreamRegistrarState::Failed;
                     return;
                 }
                 Err(error) => {
-                    *self.last_error.lock().unwrap() = Some(error.to_string());
-                    tracing::warn!(retry_in = ?delay, %error, "Could not set up the SSF stream, trying again");
+                    // shown by the health: what the stream client says itself
+                    let error = error.to_string();
+                    tracing::warn!(retry_in = ?delay, error, "Could not set up the SSF stream, trying again");
+                    *self.last_error.lock().unwrap() = Some(error);
                 }
             }
             tokio::select! {
@@ -1075,7 +1089,6 @@ impl SsfStreamRegistrar {
         tracing::info!(
             stream = stream.stream_id().unwrap_or(""),
             delivery = stream.delivery_method().unwrap_or(""),
-            endpoint = stream.delivery_endpoint_url().map(|u| u.to_string()).unwrap_or_default(),
             events = ?stream.events_delivered().iter().map(|e| event_types::alias_of(e)).collect::<Vec<_>>(),
             audience = ?stream.audience(),
             "{action} SSF stream"

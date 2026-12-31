@@ -1298,7 +1298,12 @@ async fn set_the_ack_store_fails_on_does_not_keep_the_others_from_being_handled(
     assert_eq!(transmitter.queued_set_count(), 1);
     // and the SET shows, in the health for instance
     let error = poller.last_poll_error().expect("the failure of the SET");
-    assert!(error.contains(&second) && error.contains("value too long"), "{error}");
+    // by what failed and not by what the store said, which may name what it was asked for
+    assert!(
+        error.contains(&second) && error.ends_with("the acknowledgement store failed"),
+        "{error}"
+    );
+    assert!(!error.contains("value too long"), "{error}");
     assert!(poller.last_successful_poll_at().is_some());
 }
 
@@ -1989,4 +1994,180 @@ impl SsfHttpClient for RetryAfter {
     async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
         Ok(self.0.execute(request).await?.with_header("Retry-After", "60"))
     }
+}
+
+/// The poll endpoint is a URL of the transmitter, which may put a token into it. What says that
+/// a poll failed, or that the endpoint is refused, ends up in logs and in the health of the
+/// application, and does not name the URL at all.
+#[tokio::test]
+async fn failed_poll_does_not_name_the_poll_endpoint() {
+    let transmitter = TestTransmitter::new();
+    let poller_for = |endpoint: &str, http: Arc<dyn SsfHttpClient>, uri_policy| {
+        let endpoint = Url::parse(endpoint).unwrap();
+        let endpoint: PollEndpoint = Arc::new(move || Some(endpoint.clone()));
+        let token = FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned());
+        let options = SsfPollerOptions {
+            uri_policy,
+            ..options()
+        };
+        SsfPoller::new(http, token, endpoint, Arc::new(processor(&transmitter)), options)
+    };
+    let unnamed = |poller: &SsfPoller, error: &str| {
+        for named in ["s3cr3t", "pw0rd", "part", "transmitter.example", "connection refused"] {
+            assert!(!error.contains(named), "{error}");
+        }
+        assert_eq!(poller.last_poll_error().as_deref(), Some(error));
+    };
+    // refused by the policy, in the words of the policy
+    let with_token = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t#part",
+        Arc::new(transmitter.clone()),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = with_token.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must not have a fragment");
+    unnamed(&with_token, &error);
+    let insecure = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t",
+        Arc::new(transmitter.clone()),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = insecure.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must use https");
+    unnamed(&insecure, &error);
+
+    // an endpoint with user information is refused, with any policy, and is not called
+    let called = Arc::new(Scripted::default().respond(200, r#"{"sets":{}}"#));
+    let with_password = poller_for(
+        "https://user:pw0rd@transmitter.example/poll",
+        called.clone(),
+        SsfTransmitterUriPolicy::INSECURE,
+    );
+    let error = with_password.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must not have user information");
+    unnamed(&with_password, &error);
+    assert!(called.requests().is_empty());
+
+    // called, and failed with what an HTTP client says, which names the URL it called
+    let failing = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::QuotingItsUrl),
+        SsfTransmitterUriPolicy::INSECURE,
+    );
+    let error = failing.poll_now().await.unwrap_err();
+    assert_eq!(error.to_string(), "Poll request failed: The request failed");
+    unnamed(&failing, &error.to_string());
+    // what the client said is there for whoever handles the error
+    let mut source = std::error::Error::source(&error);
+    let mut underneath = String::new();
+    while let Some(cause) = source {
+        underneath.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    assert!(underneath.contains("connection refused"), "{underneath}");
+
+    // an HTTP client of an integration says what went wrong in an SsfHttpError
+    let saying = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Saying("the proxy is away")),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = saying.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed: the proxy is away");
+
+    // answered with an error
+    let transmitter_says_no = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Answering(
+            503,
+            r#"{"err":"temporarily_unavailable","description":"see https://transmitter.example/poll?token=s3cr3t"}"#,
+        )),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = transmitter_says_no.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed with status 503");
+    unnamed(&transmitter_says_no, &error);
+
+    // answered with what is no poll response: in the words of the poller, not of a parser
+    let no_json = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Answering(200, "\"s3cr3t\"")),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = no_json.poll_now().await.unwrap_err().to_string();
+    assert!(error.starts_with("Poll request failed: "), "{error}");
+    unnamed(&no_json, &error);
+}
+
+/// The acknowledgement store is asked under a key, which is the poll endpoint where the poller
+/// has no name of its transmitter. A store of the application may name that key in what it
+/// returns: what is kept as the last error says that the store failed and no more.
+#[tokio::test]
+async fn failure_of_a_store_is_kept_without_what_the_store_said() {
+    struct NamingItsKey;
+    #[async_trait]
+    impl SsfPollAckStore for NamingItsKey {
+        async fn record(&self, _: &str, _: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn pending(&self, key: &str, _: usize) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+            Err(format!("no acknowledgements for {key}?token=s3cr3t").into())
+        }
+        async fn remove(&self, _: &str, _: &[String]) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn size(&self, _: &str) -> Result<usize, BoxError> {
+            Ok(0)
+        }
+    }
+    let transmitter = TestTransmitter::new();
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: Arc::new(NamingItsKey),
+            ..options()
+        },
+    );
+    let error = poller.poll_now().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Could not read the pending acknowledgements: the acknowledgement store failed"
+    );
+    assert_eq!(poller.last_poll_error(), Some(error.to_string()));
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .to_string()
+            .contains("s3cr3t")
+    );
+}
+
+/// A token provider of an application or an integration says a failure in words of its own,
+/// which may quote the URL it called. They are not put into what the poller logs and shows.
+#[tokio::test]
+async fn failure_of_a_token_provider_that_is_not_the_one_of_easyssf_is_not_quoted() {
+    struct Failing;
+    #[async_trait]
+    impl easyssf_receiver::transmitter::SsfTransmitterTokenProvider for Failing {
+        async fn access_token(
+            &self,
+        ) -> Result<Option<String>, easyssf_receiver::transmitter::SsfTransmitterUnavailable> {
+            Err(easyssf_receiver::transmitter::SsfTransmitterUnavailable::new(
+                "POST https://auth.example/token?key=provider-secret",
+            ))
+        }
+    }
+    let transmitter = TestTransmitter::new();
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        transmitter.clone(),
+        Failing,
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter)),
+        options(),
+    );
+    let error = poller.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed: the token provider failed");
+    assert_eq!(poller.last_poll_error(), Some(error));
 }

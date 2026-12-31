@@ -78,12 +78,52 @@ impl SsfStreamDelivery {
 
     /// The transmitter pushes (RFC 8935) to an endpoint of the receiver, as the transmitter
     /// reaches it.
-    pub fn push(endpoint_url: &Url) -> Self {
-        Self::of(
+    ///
+    /// # Errors
+    ///
+    /// For `delivery.endpoint_url`, if the endpoint has user information: a push is authorized
+    /// with the `authorization_header` of the stream (SSF 1.0, section 6.1.1), not with a
+    /// password in the URL, which RFC 9110, section 4.2.4 deprecates and which ends up wherever
+    /// the URL of a stream does.
+    pub fn push(endpoint_url: &Url) -> Result<Self, SsfStreamRequestError> {
+        Self::without_user_information(endpoint_url)?;
+        Ok(Self::of(
             SsfDeliveryMethod::Push.uri(),
             Some((endpoint_url.clone(), endpoint_url.to_string())),
             None,
-        )
+        ))
+    }
+
+    fn without_user_information(endpoint_url: &Url) -> Result<(), SsfStreamRequestError> {
+        if crate::uris::has_user_information(endpoint_url) {
+            return Err(SsfStreamRequestError::new(
+                "delivery.endpoint_url",
+                "must not have user information",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the endpoint has user information, as it is parsed or as it was written. Only
+    /// what was [read leniently](Self::from) can have it.
+    fn has_user_information(&self) -> bool {
+        self.endpoint_url
+            .as_ref()
+            .is_some_and(crate::uris::has_user_information)
+            || self
+                .endpoint_url_text
+                .as_deref()
+                .is_some_and(crate::uris::has_user_information_text)
+    }
+
+    /// This delivery without an endpoint that has user information, which no request is made
+    /// with.
+    fn without_endpoint_with_user_information(mut self) -> Self {
+        if self.has_user_information() {
+            self.endpoint_url = None;
+            self.endpoint_url_text = None;
+        }
+        self
     }
 
     /// Reads a `delivery` member a peer sent, leniently: `None` if the value is not an object
@@ -110,8 +150,8 @@ impl SsfStreamDelivery {
     /// # Errors
     ///
     /// If it is not an object, has no `method`, an `endpoint_url` that is not an absolute URL
-    /// with a host, none although the transmitter is to push, or an `authorization_header` that
-    /// is not a string. JSON `null` is a member that is not there.
+    /// with a host or has user information, none although the transmitter is to push, or an
+    /// `authorization_header` that is not a string. JSON `null` is a member that is not there.
     pub fn parse(delivery: &Value) -> Result<Self, SsfStreamRequestError> {
         let Some(claims) = delivery.as_object() else {
             return Err(SsfStreamRequestError::new("delivery", "must be an object"));
@@ -134,12 +174,23 @@ impl SsfStreamDelivery {
                 }
                 None
             }
-            Some(url) => Some(
-                url.as_str()
+            Some(url) => {
+                let (url, text) = url
+                    .as_str()
                     .and_then(|text| Url::parse(text).ok().map(|url| (url, text.to_owned())))
                     .filter(|(url, _)| url.has_host())
-                    .ok_or_else(|| SsfStreamRequestError::new("delivery.endpoint_url", "must be an absolute URL"))?,
-            ),
+                    .ok_or_else(|| SsfStreamRequestError::new("delivery.endpoint_url", "must be an absolute URL"))?;
+                // the authorization_header is what a push is authorized with; as it is written
+                // as well, a parser drops user information that is empty
+                Self::without_user_information(&url)?;
+                if crate::uris::has_user_information_text(&text) {
+                    return Err(SsfStreamRequestError::new(
+                        "delivery.endpoint_url",
+                        "must not have user information",
+                    ));
+                }
+                Some((url, text))
+            }
         };
         let header = match claims.get("authorization_header") {
             None | Some(Value::Null) => None,
@@ -180,10 +231,18 @@ impl SsfStreamDelivery {
     }
 
     /// This delivery with another endpoint, `None` for none.
-    pub fn with_endpoint_url(mut self, endpoint_url: Option<&Url>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// For `delivery.endpoint_url`, if the endpoint has user information, as with
+    /// [`push`](Self::push).
+    pub fn with_endpoint_url(mut self, endpoint_url: Option<&Url>) -> Result<Self, SsfStreamRequestError> {
+        if let Some(endpoint_url) = endpoint_url {
+            Self::without_user_information(endpoint_url)?;
+        }
         self.endpoint_url_text = endpoint_url.map(Url::to_string);
         self.endpoint_url = endpoint_url.cloned();
-        self
+        Ok(self)
     }
 
     /// This delivery with the `Authorization` header the transmitter has to send, `None` for
@@ -339,7 +398,8 @@ impl SsfStreamRequest {
     ///
     /// # Errors
     ///
-    /// As [`events_requested`](Self::events_requested).
+    /// As [`events_requested`](Self::events_requested), and for an endpoint with user
+    /// information, see [`SsfStreamDelivery::push`].
     pub fn push(
         endpoint_url: &Url,
         authorization_header: Option<&str>,
@@ -347,7 +407,7 @@ impl SsfStreamRequest {
         description: Option<&str>,
     ) -> Result<Self, SsfStreamRequestError> {
         let mut request = Self::builder()
-            .delivery(SsfStreamDelivery::push(endpoint_url).with_authorization_header(authorization_header))
+            .delivery(SsfStreamDelivery::push(endpoint_url)?.with_authorization_header(authorization_header))
             .events_requested(events_requested)?;
         request.description = description.map(str::to_owned);
         Ok(request)
@@ -417,10 +477,14 @@ impl SsfStreamRequest {
     }
 
     /// Reads what a receiver supplied from the members of a stream configuration, leniently: a
-    /// member that is missing or of another type reads as not named.
+    /// member that is missing or of another type reads as not named. So does the endpoint of a
+    /// delivery that has user information, which no request is made with, see
+    /// [`SsfStreamDelivery::push`]: a transmitter may have kept such a stream from before that
+    /// was so, and reads its streams with this.
     pub fn from(claims: &Map<String, Value>) -> Self {
         let mut request = Self::builder();
-        request.delivery = SsfStreamDelivery::from(claims.get("delivery"));
+        request.delivery = SsfStreamDelivery::from(claims.get("delivery"))
+            .map(SsfStreamDelivery::without_endpoint_with_user_information);
         if let Some(Value::Array(_)) = claims.get("events_requested") {
             request.events_requested = Some(Self::as_sent(&strings_member(claims, "events_requested")));
         }
@@ -428,9 +492,12 @@ impl SsfStreamRequest {
         request
     }
 
-    /// This request with the given delivery.
+    /// This request with the given delivery. An endpoint with user information is left out:
+    /// only a delivery that was [read from what a peer sent](SsfStreamDelivery::from) can have
+    /// one, [`SsfStreamDelivery::push`] and [`SsfStreamDelivery::parse`] refuse it, and no
+    /// request is made with it.
     pub fn delivery(mut self, delivery: SsfStreamDelivery) -> Self {
-        self.delivery = Some(delivery);
+        self.delivery = Some(delivery.without_endpoint_with_user_information());
         self
     }
 
@@ -440,7 +507,8 @@ impl SsfStreamRequest {
     ///
     /// # Errors
     ///
-    /// For `events_requested`, if a family is named that has no event types known by name.
+    /// For `events_requested`, if a name is no event type, alias or family, or if a family is
+    /// named that has no event types known by name.
     pub fn events_requested<S: AsRef<str>>(mut self, events_requested: &[S]) -> Result<Self, SsfStreamRequestError> {
         let events = event_types::resolve_all(events_requested)
             .map_err(|e| SsfStreamRequestError::new("events_requested", e.to_string()))?;
@@ -587,8 +655,16 @@ impl SsfStreamConfiguration {
         events_requested: &[String],
         description: Option<&str>,
     ) -> Self {
-        let mut request = SsfStreamRequest::builder()
-            .delivery(SsfStreamDelivery::push(endpoint_url).with_authorization_header(authorization_header));
+        // an endpoint with user information is left out, which `SsfStreamRequest::push` refuses
+        let mut delivery = SsfStreamDelivery::of(
+            SsfDeliveryMethod::Push.uri(),
+            Some((endpoint_url.clone(), endpoint_url.to_string())),
+            None,
+        );
+        delivery = delivery
+            .without_endpoint_with_user_information()
+            .with_authorization_header(authorization_header);
+        let mut request = SsfStreamRequest::builder().delivery(delivery);
         // as it always was: an alias or a URI, and no name of a family
         request.events_requested = Some(SsfStreamRequest::as_sent(events_requested));
         request.description = description.map(str::to_owned);
@@ -1668,5 +1744,87 @@ mod tests {
         #[allow(deprecated)]
         let configuration = SsfStreamConfiguration::poll(&["risc".to_owned()], None);
         assert_eq!(configuration.events_requested(), ["risc"]);
+    }
+
+    /// A push is authorized with the authorization_header of the stream (SSF 1.0, section
+    /// 6.1.1). A password in the URL of the push endpoint is refused, from a receiver and where
+    /// an application builds the request.
+    #[test]
+    fn push_endpoint_with_user_information_is_refused() {
+        let secret = Url::parse("https://user:pw0rd@receiver.example/push").unwrap();
+        let refused = |error: SsfStreamRequestError| {
+            assert_eq!(error.member(), "delivery.endpoint_url");
+            assert!(error.to_string().contains("user information"), "{error}");
+            assert!(!error.to_string().contains("pw0rd"), "{error}");
+        };
+        for written in [
+            "https://user:pw0rd@receiver.example/push",
+            "https://pw0rd@receiver.example/push",
+            // no user information for a parser, and written all the same
+            "https://@receiver.example/push",
+        ] {
+            refused(
+                SsfStreamDelivery::parse(&json!({ "method": SsfDeliveryMethod::Push.uri(), "endpoint_url": written }))
+                    .unwrap_err(),
+            );
+        }
+        refused(SsfStreamDelivery::push(&secret).unwrap_err());
+        let plain = Url::parse("https://receiver.example/push").unwrap();
+        refused(
+            SsfStreamDelivery::push(&plain)
+                .unwrap()
+                .with_endpoint_url(Some(&secret))
+                .unwrap_err(),
+        );
+        refused(SsfStreamRequest::push(&secret, None, &[], None).unwrap_err());
+        // an @ elsewhere is none
+        let path = Url::parse("https://receiver.example/push/a@b?c=d@e").unwrap();
+        assert_eq!(SsfStreamDelivery::push(&path).unwrap().endpoint_url(), Some(&path));
+    }
+
+    /// What was read of a peer is the one delivery that can have user information.
+    #[test]
+    fn delivery_read_of_a_peer_cannot_send_user_information_in_a_request() {
+        let read = SsfStreamDelivery::from(Some(&json!({
+            "method": SsfDeliveryMethod::Push.uri(),
+            "endpoint_url": "https://user:push-secret@receiver.example/push",
+        })))
+        .unwrap();
+        // what a transmitter returns is read as it is
+        assert!(read.endpoint_url().is_some());
+        let request = SsfStreamRequest::builder().delivery(read);
+        assert!(!Value::Object(request.claims()).to_string().contains("push-secret"));
+        assert!(request.requested_delivery().unwrap().endpoint_url().is_none());
+    }
+
+    /// A transmitter reads the streams it keeps leniently. One of before user information was
+    /// refused must not keep it from reading the others: its endpoint counts as not named, and
+    /// the rest of the request is read.
+    #[test]
+    fn endpoint_with_user_information_counts_as_not_named_when_read_leniently() {
+        let claims = json!({
+            "delivery": {
+                "method": SsfDeliveryMethod::Push.uri(),
+                "endpoint_url": "https://user:pw0rd@receiver.example/push",
+                "authorization_header": "Bearer kept",
+            },
+            "description": "from before",
+        });
+        let read = SsfStreamRequest::from(claims.as_object().unwrap());
+        let delivery = read.requested_delivery().unwrap();
+        assert!(delivery.is_push());
+        assert!(delivery.endpoint_url().is_none());
+        assert_eq!(delivery.authorization_header(), Some("Bearer kept"));
+        assert_eq!(read.requested_description(), Some("from before"));
+        assert!(!Value::Object(read.claims()).to_string().contains("pw0rd"));
+        let configuration = SsfStreamConfiguration::new(claims.as_object().unwrap().clone());
+        assert!(
+            configuration
+                .request()
+                .requested_delivery()
+                .unwrap()
+                .endpoint_url()
+                .is_none()
+        );
     }
 }

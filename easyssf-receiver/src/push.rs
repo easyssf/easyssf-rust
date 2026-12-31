@@ -277,8 +277,9 @@ impl SsfPushHandler {
             Err(SsfSetProcessingError::InProgress) => SsfPushResponse::status(503),
             // already logged per handler
             Err(SsfSetProcessingError::Handling { .. }) => SsfPushResponse::status(500),
-            Err(SsfSetProcessingError::Store(error)) => {
-                tracing::error!(%error, "The dedup store failed, asking the transmitter to deliver the SET again");
+            Err(SsfSetProcessingError::Store(_)) => {
+                // not what the store said, which may name what it was asked for
+                tracing::error!("The dedup store failed, asking the transmitter to deliver the SET again");
                 SsfPushResponse::status(500)
             }
         }

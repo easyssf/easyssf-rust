@@ -42,7 +42,7 @@ async fn id(transmitter: &SsfTransmitter, receiver: &str) -> Option<String> {
 }
 
 fn push_to(endpoint: &str) -> SsfStreamRequest {
-    SsfStreamRequest::builder().delivery(SsfStreamDelivery::push(&Url::parse(endpoint).unwrap()))
+    SsfStreamRequest::builder().delivery(SsfStreamDelivery::push(&Url::parse(endpoint).unwrap()).unwrap())
 }
 
 fn poll() -> SsfStreamRequest {

@@ -213,6 +213,7 @@ fn stream(
     let request = SsfStreamRequest::builder()
         .delivery(
             SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap())
+                .unwrap()
                 .with_authorization_header(Some("Bearer push-secret"))
                 .with_property("https://vendor.example/batch", 10)
                 .unwrap(),
@@ -962,6 +963,7 @@ async fn transmitter_that_starts_again_has_its_streams_subjects_and_sets() {
         assert_eq!(polled.events_supported(), [event_types::CAEP_SESSION_REVOKED], "{name}");
         let push = SsfStreamRequest::builder().delivery(
             SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap())
+                .unwrap()
                 .with_authorization_header(Some("Bearer push-secret")),
         );
         let pushed = before.create_stream("pushed", &push).await.unwrap();

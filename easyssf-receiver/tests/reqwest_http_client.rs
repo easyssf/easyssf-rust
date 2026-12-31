@@ -113,3 +113,53 @@ fn response_bodies_are_bounded_by_default() {
     );
     assert!(std::panic::catch_unwind(|| ReqwestSsfHttpClient::new().with_max_response_size(0)).is_err());
 }
+
+/// reqwest names the URL it called in its error. A transmitter may have a token in the query of
+/// its poll endpoint, and what fails with that error is logged and shown.
+#[tokio::test]
+async fn failure_does_not_name_the_query_of_the_url_that_was_called() {
+    // nobody listens there
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let closed = Url::parse(&format!("http://user:pw0rd@{address}/poll?token=s3cr3t")).unwrap();
+    let client = ReqwestSsfHttpClient::new();
+    let error = client.execute(SsfHttpRequest::get(closed)).await.unwrap_err();
+    let mut said = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        said.push_str(&format!("; {cause}"));
+        source = cause.source();
+    }
+    assert!(!said.contains("s3cr3t") && !said.contains("pw0rd"), "{said}");
+    // said by easyssf, so that it is shown where a message is stored: what kind of failure it
+    // was, and nothing of the URL
+    let said = client
+        .send(SsfHttpRequest::get(
+            Url::parse(&format!("http://{address}/poll?token=s3cr3t")).unwrap(),
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(said.starts_with("Could not connect"), "{said}");
+    assert!(
+        !said.contains("s3cr3t") && !said.contains(&address.port().to_string()),
+        "{said}"
+    );
+
+    // a response that is too large is said without the URL
+    let large = OneResponseServer::start(
+        "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n",
+        vec![b'x'; 1000],
+    )
+    .await;
+    let mut url = large.url.join("poll").unwrap();
+    url.set_query(Some("token=s3cr3t"));
+    let error = client
+        .with_max_response_size(999)
+        .execute(SsfHttpRequest::get(url))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "The response is 1000 bytes, larger than the 999 bytes accepted");
+}

@@ -308,18 +308,18 @@ impl HttpSsfJwkSetSource {
     async fn fetch(&self, url: &Url) -> Result<JwkSet, SsfTransmitterUnavailable> {
         let request =
             SsfHttpRequest::get(url.clone()).with_header("Accept", "application/jwk-set+json, application/json");
-        let response = self.http.execute(request).await.map_err(|e| {
-            SsfTransmitterUnavailable::caused(format!("Could not retrieve the keys to verify the SET from {url}"), e)
+        // the JWK Set URL is one the transmitter names in its metadata, and is not named here
+        let response = self.http.send(request).await.map_err(|e| {
+            SsfTransmitterUnavailable::caused(format!("Could not retrieve the keys to verify the SET: {e}"), e)
         })?;
         if !response.is_successful() {
             return Err(SsfTransmitterUnavailable::new(format!(
-                "The JWK Set endpoint {url} answered with status {}",
+                "The JWK Set endpoint answered with status {}",
                 response.status
             )));
         }
-        serde_json::from_str(&response.body).map_err(|e| {
-            SsfTransmitterUnavailable::caused(format!("The JWK Set endpoint {url} did not answer with a JWK Set"), e)
-        })
+        serde_json::from_str(&response.body)
+            .map_err(|e| SsfTransmitterUnavailable::caused("The JWK Set endpoint did not answer with a JWK Set", e))
     }
 }
 
@@ -1223,16 +1223,20 @@ pub enum SsfSetProcessingError {
     /// Another instance is handling the SET; leave it for redelivery.
     #[error("the SET is being handled by another instance")]
     InProgress,
-    /// A handler failed; the SET must be delivered again.
-    #[error("{failed} handler(s) failed for the SET, the first with: {first}")]
+    /// A handler failed; the SET must be delivered again. What the handler said is the
+    /// [source](std::error::Error::source) and not part of the message: what a handler returns
+    /// may quote what it called.
+    #[error("{failed} handler(s) failed for the SET")]
     Handling {
         /// How many handlers returned an error.
         failed: usize,
         /// The error of the first handler that failed.
+        #[source]
         first: BoxError,
     },
-    /// The dedup store failed.
-    #[error("the dedup store failed: {0}")]
+    /// The dedup store failed. What it said is the [source](std::error::Error::source) and not
+    /// part of the message: a store of the application may name what it was asked for.
+    #[error("the dedup store failed")]
     Store(#[source] BoxError),
 }
 
@@ -1418,7 +1422,9 @@ impl SsfSetProcessor {
         // from reacting to the event
         for handler in &self.handlers {
             if let Err(error) = handler.handle_dyn(context.clone()).await {
-                tracing::error!(jti = token.jti(), handler = handler.name(), %error, "An event handler failed");
+                // by its name and not by what it said: what a handler returns may quote what it
+                // called. The error itself is the source of the SsfSetProcessingError
+                tracing::error!(jti = token.jti(), handler = handler.name(), "An event handler failed");
                 failed += 1;
                 first.get_or_insert(error);
             }
@@ -1538,7 +1544,11 @@ impl ClaimRenewal {
                         return;
                     }
                     // tried again at the next interval
-                    Err(error) => tracing::warn!(jti = token.jti(), %error, "Could not renew the claim of the SET"),
+                    // not what the store said, which may name what it was asked for
+                    Err(_) => tracing::warn!(
+                        jti = token.jti(),
+                        "Could not renew the claim of the SET, the dedup store failed"
+                    ),
                 }
             }
         });

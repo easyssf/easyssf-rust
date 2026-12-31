@@ -34,7 +34,7 @@ let app = Router::new().merge(push_router_for(&receiver)); // POST /ssf/push
 | `easyssf-receiver-actix-web` | `configure_push_for()`, `SsfRevocation` middleware, `SsfSessionRevocation` for actix-session |
 | `easyssf-receiver-sqlx` | The three tables shared with Java and .NET, on SQLite, PostgreSQL, MySQL and MariaDB |
 | `easyssf-test` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues access tokens, emulates stream management and polling, in-process through the receiver's HTTP client trait |
-| [`easyssf-transmitter`](easyssf-transmitter) | **Not published, a proof of concept:** a minimal transmitter in memory, to use the types of `easyssf-core` from the producing side and to test the receiver against something real |
+| [`easyssf-transmitter`](easyssf-transmitter) | **Not published, a proof of concept:** a minimal transmitter, to use the types of `easyssf-core` from the producing side and to test the receiver against something real; with [`easyssf-transmitter-sqlx`](easyssf-transmitter-sqlx) for its stores on a database and [`easyssf-transmitter-axum`](easyssf-transmitter-axum) for its endpoints |
 
 Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and the body, call
 `SsfPushHandler::handle`, answer with its status and body (see [Plain Rust](#plain-rust)).
@@ -111,7 +111,11 @@ Rocket, Poem, Salvo and warp need no crate: read the `Authorization` header and 
 - **Maps event types to what they do** (`event-actions`), in any application, see
   [What an event does](#what-an-event-does).
 - Records **metrics** with the `metrics` facade under the Java names (feature `metrics`) and
-  reports its **health** (`receiver.health()`).
+  reports its **health** (`receiver.health()`). A URL of the transmitter is not named there, in
+  messages or in the log, as a transmitter may put a token into the URL of its poll endpoint: a
+  poll that failed reads "Poll request failed with status 503". A URL of the configuration is
+  named without its query, its fragment and its user information. What somebody else says is
+  not quoted either, see [What a message says](#what-a-message-says).
 
 ## Getting started
 
@@ -363,6 +367,26 @@ let receiver = SsfReceiver::builder(config)
     .http_client(ReqwestSsfHttpClient::from_client(client, Duration::from_secs(5)))
     .build()?;
 ```
+
+### What a message says
+
+The messages of the receiver end up in logs and in `receiver.health()`, so they hold nothing the
+other side or another library chose:
+
+- **Of an error response of the transmitter** the error code is taken if it is a known one
+  (`easyssf_core::protocol::known_error_code`), and not its description.
+- **An HTTP client of your own** says what went wrong with an `SsfHttpError` from `execute`:
+  `Err(SsfHttpError::new("The proxy is away").into())`. Its words are shown, "Poll request
+  failed: The proxy is away". Any other error reads "The request failed" and is the `source()` of
+  the `SsfPollError` or `SsfStreamError`. `ReqwestSsfHttpClient` says what kind of failure it
+  was, "Could not connect: connection refused", without the URL reqwest names.
+- **A token provider of your own** reads "the token provider failed" unless it implements
+  `SsfTransmitterTokenProvider::reason_of` and returns what may be shown.
+- **A handler** that fails is logged by its name, and a store by what it is ("the
+  acknowledgement store failed"), without what they returned: log it where it happens. The error
+  is the `source()` of the `SsfSetProcessingError`.
+- **User information in a URL** (`https://user:password@host/`) is refused: in
+  `transmitter-issuer`, in every endpoint of a transmitter and in `push.delivery-endpoint-url`.
 
 ### An endpoint per transmitter
 

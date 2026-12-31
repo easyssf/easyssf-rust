@@ -473,7 +473,8 @@ impl SsfReceiverConfig {
                         && let Some(other) = by_issuer.insert(issuer, name)
                     {
                         failures.push(format!(
-                            "{CONFIGURATION_SECTION}.transmitters: The transmitters '{name}' and '{other}' have the same issuer {issuer}"
+                            "{CONFIGURATION_SECTION}.transmitters: The transmitters '{name}' and '{other}' have the same issuer {}",
+                            easyssf_core::uris::for_message_text(issuer)
                         ));
                     }
                 }
@@ -720,6 +721,16 @@ impl SsfTransmitterConfig {
             failures.push(format!(
                 "{prefix}push.delivery-endpoint-url: A stream managed by the receiver needs the URL under which the transmitter \
                  reaches the push endpoint of this application"
+            ));
+        }
+        if let Some(url) = &self.push.delivery_endpoint_url
+            && easyssf_core::uris::has_user_information(url)
+        {
+            // a push is authorized with the authorization_header of the stream (SSF 1.0, section
+            // 6.1.1), not with a password in the URL, which ends up wherever the URL of a stream
+            // does
+            failures.push(format!(
+                "{prefix}push.delivery-endpoint-url: The push endpoint must not have user information"
             ));
         }
         if self.delivery_method == SsfDeliveryMethodConfig::Poll {

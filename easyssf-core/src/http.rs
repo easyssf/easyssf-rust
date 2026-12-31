@@ -11,7 +11,7 @@ use url::Url;
 use crate::BoxError;
 
 /// An HTTP request to the transmitter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SsfHttpRequest {
     /// The HTTP method.
     pub method: String,
@@ -24,6 +24,21 @@ pub struct SsfHttpRequest {
     /// How long to wait for the response, `None` for the timeout of the client; a long poll (RFC
     /// 8936) waits longer than other calls.
     pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for SsfHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never the values of the headers, of which one is the access token, nor the body, nor
+        // the query of the URL, where a transmitter may have a token
+        let headers: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("SsfHttpRequest")
+            .field("method", &self.method)
+            .field("url", &crate::uris::for_message(&self.url))
+            .field("headers", &headers)
+            .field("body", &self.body.as_ref().map(String::len))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl SsfHttpRequest {
@@ -134,13 +149,100 @@ impl SsfHttpResponse {
     }
 }
 
+/// A failed HTTP call as easyssf describes it: its message says what failed and names no URL of
+/// the other side, which may hold a secret, a transmitter that puts a token into the URL of its
+/// poll endpoint for instance. That tells it from any other error of an HTTP client, whose
+/// message may quote the URL it called as it is: where a message is stored, logged or shown,
+/// the last error of a poll in the health of an application for instance, the words of an
+/// `SsfHttpError` are taken and the words of no other error.
+///
+/// An [`SsfHttpClient`] of an application that has something to say returns one of these from
+/// [`execute`](SsfHttpClient::execute).
+pub struct SsfHttpError {
+    message: String,
+    source: Option<BoxError>,
+}
+
+impl SsfHttpError {
+    /// A failed call. `message` says what went wrong, without a URL of the other side.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// A failed call with what was underneath, which is its [source](std::error::Error::source)
+    /// and whose message is not shown with this one.
+    pub fn caused(message: impl Into<String>, source: impl Into<BoxError>) -> Self {
+        Self {
+            message: message.into(),
+            source: Some(source.into()),
+        }
+    }
+
+    /// What went wrong.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// What an error has to say in a message that is stored, logged or shown: its message if it
+    /// is an `SsfHttpError`, and `None` for any other error, whose message is text of somebody
+    /// else and may quote a URL as it is. For what an application hands in, an introspector or
+    /// an HTTP client of its own, which says what went wrong with one of these.
+    pub fn said_by<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a str> {
+        error.downcast_ref::<Self>().map(Self::message)
+    }
+}
+
+impl std::fmt::Display for SsfHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::fmt::Debug for SsfHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // not the source as it is: it is the error of somebody else, see above
+        f.debug_struct("SsfHttpError")
+            .field("message", &self.message)
+            .field("source", &self.source.as_ref().map(|_| "(not shown)"))
+            .finish()
+    }
+}
+
+impl std::error::Error for SsfHttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|source| source as _)
+    }
+}
+
 /// Sends HTTP requests to the transmitter. All calls of the receiver go through this trait,
 /// implement it to use the HTTP client of your framework.
+///
+/// The library calls [`send`](Self::send), which takes the words of an [`SsfHttpError`] only:
+/// an implementation that has something to say about a call that failed returns one.
 #[async_trait]
 pub trait SsfHttpClient: Send + Sync + 'static {
     /// Sends the request and returns the response, whatever its status. An error means no
     /// response was received.
     async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError>;
+
+    /// Sends the request as [`execute`](Self::execute) does, and says a call that failed as an
+    /// [`SsfHttpError`]: the one `execute` returned, or one that says no more than that the
+    /// request failed. The message of another error may quote the URL that was called, with a
+    /// token of the other side in its query, and what such a text holds cannot be told for
+    /// certain; the error is the [source](std::error::Error::source) of what is returned, for
+    /// whoever handles it, and is written to no log and no status by easyssf.
+    async fn send(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, SsfHttpError> {
+        match self.execute(request).await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(match error.downcast::<SsfHttpError>() {
+                Ok(said) => *said,
+                Err(other) => SsfHttpError::caused("The request failed", other),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -236,7 +338,8 @@ impl Default for ReqwestSsfHttpClient {
 #[async_trait]
 impl SsfHttpClient for ReqwestSsfHttpClient {
     async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| SsfHttpError::new("The method of the request is no HTTP method"))?;
         let mut builder = self
             .client
             .request(method, request.url)
@@ -247,7 +350,7 @@ impl SsfHttpClient for ReqwestSsfHttpClient {
         if let Some(body) = request.body {
             builder = builder.body(body);
         }
-        let mut response = builder.send().await?;
+        let mut response = builder.send().await.map_err(failed)?;
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -260,19 +363,17 @@ impl SsfHttpClient for ReqwestSsfHttpClient {
         if let Some(declared) = response.content_length()
             && declared > max as u64
         {
-            return Err(format!(
-                "The response of {} is {declared} bytes, larger than the {max} bytes accepted",
-                response.url()
-            )
+            return Err(SsfHttpError::new(format!(
+                "The response is {declared} bytes, larger than the {max} bytes accepted"
+            ))
             .into());
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
             if bytes.len() + chunk.len() > max {
-                return Err(format!(
-                    "The response of {} is larger than the {max} bytes accepted and was cut off",
-                    response.url()
-                )
+                return Err(SsfHttpError::new(format!(
+                    "The response is larger than the {max} bytes accepted and was cut off"
+                ))
                 .into());
             }
             bytes.extend_from_slice(&chunk);
@@ -288,6 +389,40 @@ impl SsfHttpClient for ReqwestSsfHttpClient {
             body: body.into_owned(),
         })
     }
+}
+
+/// What reqwest says of a call that failed, in the words of easyssf: reqwest names the URL it
+/// called in its error, with its query, and a transmitter may have a token there. What kind of
+/// failure it was is said, and what the operating system said of the connection
+/// ([`std::io::ErrorKind`]), which names nothing of the request. The error of reqwest is the
+/// source, without its URL.
+#[cfg(feature = "reqwest")]
+fn failed(error: reqwest::Error) -> BoxError {
+    let error = error.without_url();
+    let what = if error.is_timeout() {
+        "No response within the time the request was given"
+    } else if error.is_connect() {
+        "Could not connect"
+    } else if error.is_body() || error.is_decode() {
+        "The response could not be read"
+    } else if error.is_redirect() {
+        "The response redirects further than is followed"
+    } else {
+        "The request failed"
+    };
+    let mut kind = None;
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            kind = Some(io.kind());
+        }
+        source = cause.source();
+    }
+    let message = match kind {
+        Some(kind) => format!("{what}: {kind}"),
+        None => what.to_owned(),
+    };
+    SsfHttpError::caused(message, error).into()
 }
 
 /// The charset the `Content-Type` header names, UTF-8 if it names none or an unknown one.
@@ -400,6 +535,41 @@ mod tests {
         assert_eq!(request.header("content-type"), Some("application/json"));
         assert_eq!(request.body.as_deref(), Some("{}"));
         assert_eq!(request.timeout, Some(Duration::from_secs(1)));
+    }
+
+    /// What an HTTP client says of a call that failed may quote the URL it called.
+    #[tokio::test]
+    async fn send_takes_the_words_of_an_ssf_http_error_and_of_no_other_error() {
+        struct Failing(bool);
+        #[async_trait]
+        impl SsfHttpClient for Failing {
+            async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+                match self.0 {
+                    true => Err(SsfHttpError::new("The gateway is closed").into()),
+                    false => Err(format!("error sending request for url ({})", request.url).into()),
+                }
+            }
+        }
+        let request = || SsfHttpRequest::get(Url::parse("https://t.example/poll?token=s3cr3t").unwrap());
+
+        let foreign = Failing(false).send(request()).await.unwrap_err();
+        assert_eq!(foreign.to_string(), "The request failed");
+        assert!(!format!("{foreign:?}").contains("s3cr3t"), "{foreign:?}");
+        // for whoever handles it
+        assert!(
+            std::error::Error::source(&foreign)
+                .unwrap()
+                .to_string()
+                .contains("s3cr3t")
+        );
+
+        let said = Arc::new(Failing(true)).send(request()).await.unwrap_err();
+        assert_eq!(said.to_string(), "The gateway is closed");
+        let client: Arc<dyn SsfHttpClient> = Arc::new(Failing(true));
+        assert_eq!(
+            client.send(request()).await.unwrap_err().message(),
+            "The gateway is closed"
+        );
     }
 
     #[test]

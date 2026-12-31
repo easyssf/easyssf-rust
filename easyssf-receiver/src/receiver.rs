@@ -29,7 +29,6 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use easyssf_core::stream::{SsfStreamDelivery, SsfStreamRequest};
 use easyssf_core::{SsfEventToken, event_types};
-use url::Url;
 
 use crate::config::{
     CONFIGURATION_SECTION, SsfClientAuthenticationMethod, SsfConfig, SsfDeliveryMethodConfig, SsfPrivateKeyJwtConfig,
@@ -444,8 +443,9 @@ impl SsfSetVerifier for TransmittersVerifier {
 }
 
 fn describe(name: &str, issuer: &str) -> String {
+    let issuer = easyssf_core::uris::for_message_text(issuer);
     if name == SsfTransmitter::DEFAULT_NAME {
-        issuer.to_owned()
+        issuer
     } else {
         format!("'{name}' ({issuer})")
     }
@@ -484,7 +484,11 @@ pub fn transmitter_builder(
     );
     tracing::info!(
         transmitter = describe(name, &issuer),
-        metadata_uris = ?metadata_resolver.metadata_uris().iter().map(Url::as_str).collect::<Vec<_>>(),
+        metadata_uris = ?metadata_resolver
+            .metadata_uris()
+            .iter()
+            .map(easyssf_core::uris::for_message)
+            .collect::<Vec<_>>(),
         "SSF transmitter: metadata is resolved from"
     );
     if config.allow_insecure_http {
@@ -782,13 +786,19 @@ fn desired_stream(config: &SsfTransmitterConfig, prefix: &str) -> Result<SsfStre
         SsfStreamDelivery::poll()
     } else {
         let endpoint = config.push.delivery_endpoint_url.as_ref().expect("validated");
-        SsfStreamDelivery::push(endpoint).with_authorization_header(
-            config
-                .push
-                .expected_auth_header
-                .as_deref()
-                .filter(|h| !h.trim().is_empty()),
-        )
+        SsfStreamDelivery::push(endpoint)
+            .map_err(|_| {
+                SsfReceiverConfigError::new(format!(
+                    "{prefix}push.delivery-endpoint-url: The push endpoint must not have user information"
+                ))
+            })?
+            .with_authorization_header(
+                config
+                    .push
+                    .expected_auth_header
+                    .as_deref()
+                    .filter(|h| !h.trim().is_empty()),
+            )
     };
     // an alias, a URI, or the name of a family for all its event types
     let request = SsfStreamRequest::builder()
@@ -1027,8 +1037,6 @@ pub struct SsfTransmitterHealth {
     pub delivery: &'static str,
     /// Whether the metadata was retrieved.
     pub metadata_resolved: bool,
-    /// The JWK Set location from the metadata.
-    pub jwks_uri: Option<String>,
     /// The identifier of the stream, once known.
     pub stream_id: Option<String>,
     /// The state of the stream registration, `None` if the stream is neither looked up nor
@@ -1079,7 +1087,6 @@ impl SsfTransmitterHealth {
             issuer: transmitter.issuer().to_owned(),
             delivery: if poller.is_some() { "poll" } else { "push" },
             metadata_resolved: metadata.is_some(),
-            jwks_uri: metadata.as_ref().and_then(|m| m.jwks_uri().map(ToString::to_string)),
             stream_id: transmitter.receiver_stream().stream_id(),
             stream_registration: registrar.map(|r| r.state()),
             stream_registration_error: registrar.and_then(|r| r.last_error()),

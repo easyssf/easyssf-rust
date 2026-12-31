@@ -621,12 +621,14 @@ impl SsfTransmitter {
         let delivery = match request.requested_delivery() {
             Some(delivery) if delivery.is_push() => delivery.clone(),
             // the poll endpoint is this transmitter's, one per stream
-            other => other
-                .cloned()
-                .unwrap_or_else(easyssf_core::stream::SsfStreamDelivery::poll)
-                .with_endpoint_url(Some(
-                    &self.endpoint(&format!("{}/{stream_id}", crate::endpoints::POLL_PATH)),
-                )),
+            other => {
+                let polled = other
+                    .cloned()
+                    .unwrap_or_else(easyssf_core::stream::SsfStreamDelivery::poll);
+                // below the issuer, which has no user information
+                let endpoint = self.endpoint(&format!("{}/{stream_id}", crate::endpoints::POLL_PATH));
+                polled.clone().with_endpoint_url(Some(&endpoint)).unwrap_or(polled)
+            }
         };
         let interval = self.min_verification_interval(registration);
         SsfStreamConfiguration::builder(request.clone())

@@ -183,3 +183,54 @@ impl SsfHttpClient for Capturing {
         self.transmitter.execute(request).await
     }
 }
+
+/// An HTTP client as one that names the URL it called in its error, with all of it: what a
+/// message of the library quotes, and may not pass on.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct QuotingItsUrl;
+
+#[async_trait::async_trait]
+impl easyssf_receiver::http::SsfHttpClient for QuotingItsUrl {
+    async fn execute(
+        &self,
+        request: easyssf_receiver::http::SsfHttpRequest,
+    ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+        Err(format!("error sending request for url ({}): connection refused", request.url).into())
+    }
+}
+
+/// An HTTP client of an integration that says what went wrong in the one error whose words are
+/// shown.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct Saying(pub &'static str);
+
+#[async_trait::async_trait]
+impl easyssf_receiver::http::SsfHttpClient for Saying {
+    async fn execute(
+        &self,
+        _request: easyssf_receiver::http::SsfHttpRequest,
+    ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+        Err(easyssf_receiver::http::SsfHttpError::new(self.0).into())
+    }
+}
+
+/// An HTTP client that answers every request the same.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct Answering(pub u16, pub &'static str);
+
+#[async_trait::async_trait]
+impl easyssf_receiver::http::SsfHttpClient for Answering {
+    async fn execute(
+        &self,
+        _request: easyssf_receiver::http::SsfHttpRequest,
+    ) -> Result<easyssf_receiver::http::SsfHttpResponse, easyssf_receiver::BoxError> {
+        Ok(easyssf_receiver::http::SsfHttpResponse {
+            status: self.0,
+            headers: Vec::new(),
+            body: self.1.to_owned(),
+        })
+    }
+}
