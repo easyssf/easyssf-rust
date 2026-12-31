@@ -31,10 +31,11 @@ Cargo workspace, edition 2024. Crates, in dependency order:
 | `easyssf-receiver-sqlx` | The three database stores, the schema and migrations, `SsfSqlStores`; exports the SQL types of core | receiver, core with `sql` |
 | `easyssf-receiver-axum` | Push route, `SsfRevocationLayer`, the tower-sessions layer | receiver, `axum`, `tower` |
 | `easyssf-receiver-actix-web` | `configure_push`, `SsfRevocation`, the actix-session middleware | receiver, `actix-web` |
-| `easyssf-transmitter` | **Not published.** A minimal transmitter: metadata, stream management, receiver authentication (also bound tokens), registrations of receivers, signing, outbox with push and poll, behind store traits that are in memory by default; its README says what it leaves out | core, `jsonwebtoken`, `tokio` (dev-depends on receiver and test, which do not depend on it) |
+| `easyssf-transmitter` | **Not published.** A minimal transmitter: metadata, stream management, receiver authentication (also bound tokens, introspection), registrations of receivers, signing, outbox with push and poll, behind store traits that are in memory by default, the legacy profile of the SSE drafts, a transmitter per tenant; `config` binds it from `easyssf.transmitter` and refuses a key it does not know; its README says what it leaves out | core, `jsonwebtoken`, `tokio`, `serde` (dev-depends on receiver and test, which do not depend on it) |
 | `easyssf-transmitter-sqlx` | **Not published.** The stores of the transmitter on a database, with the schema and the migrations of `easyssf-transmitter-jdbc` of the Java library | transmitter, core with `sql` |
+| `easyssf-transmitter-axum` | **Not published.** The endpoints of a transmitter, or of one for each tenant, as an axum router | transmitter, `axum` |
 | `examples-receiver/*` | The port of the Spring Boot examples (resource server, OIDC client, SCIM provisioning, Keycloak compose), not published; see `examples-receiver/AGENTS.md` | receiver, axum crate, test |
-| `examples-transmitter/*` | Three of the transmitter examples of the Java library (plain transmitter, WISE transmitter, relay) and what they share, not published; see `examples-transmitter/AGENTS.md` | transmitter, core; the relay also receiver and axum crate |
+| `examples-transmitter/*` | Four of the transmitter examples of the Java library (plain transmitter, WISE transmitter, relay, a transmitter per tenant), not published; see `examples-transmitter/AGENTS.md` | transmitter, its axum crate, core; the relay also receiver and its axum crate |
 
 New protocol behaviour goes into `easyssf-receiver`, new vocabulary into `easyssf-core`, framework
 code only into the framework crates. Nothing that is published depends on `easyssf-transmitter`:
@@ -60,7 +61,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   `aws-lc-rs` means turning the defaults off on every easyssf crate at once.
 
 - The examples are workspace members and build with everything else; `example-scim-provisioning`
-  and the three of `examples-transmitter` have tests, and they run in-process. The two Keycloak examples are
+  and the four of `examples-transmitter` have tests, and they run in-process. The two Keycloak examples are
   verified by hand against the compose setup in `examples-receiver/keycloak`, see
   `examples-receiver/AGENTS.md` before starting it.
 - The tests need no network and no Docker: `TestTransmitter` answers in-process and the sqlx tests
@@ -153,8 +154,23 @@ RUSTDOCFLAGS="-D warnings" cargo doc-all
   `subject-issuers`, never from the SET.
 - **Nothing a caller chooses becomes a metric tag or a log line as it is.** The `iss` of a SET
   that was not verified is only used once `SsfSetVerifier::knows_issuer` says it is a transmitter
-  of the receiver, and the body of a transmitter's error response is reduced to its error code and
-  description (it may echo the `authorization_header` of the push endpoint).
+  of the receiver, and the body of a transmitter's error response is reduced to its error code, if
+  it is one that is known (it may echo the `authorization_header` of the push endpoint).
+- **A URL of the other side is not named, and what somebody else says is not quoted,** in a
+  message, a log line or a status. A transmitter may put a token into the URL of its poll
+  endpoint, a receiver into the URL it is pushed to: such a message says what failed and not
+  where. A URL of the configuration (issuer, metadata location, token endpoint) is named with
+  `easyssf_core::uris::for_message` or `for_message_text`, without query, fragment and user
+  information. The error of an HTTP client, a parser, a store, a handler or a token provider is
+  the `source()` of what is returned and never part of its message: HTTP calls go through
+  `SsfHttpClient::send`, whose `SsfHttpError` is the one error whose words are shown, and of an
+  error response of a peer only `protocol::known_error_code` is taken. Do not look for URLs in a
+  text to cut them: that was tried and was a guess. A type that holds a request has a `Debug`
+  written by hand.
+- **No user information in a URL.** An issuer, an endpoint of a transmitter or of an
+  authorization server and a push endpoint are refused with it, as parsed
+  (`uris::has_user_information`) and as written (`has_user_information_text`); what a peer sent
+  and is read leniently counts as not named.
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again. State that
   must survive a restart belongs in a store trait with an in-memory and a sqlx implementation.
 - `#![forbid(unsafe_code)]` and `missing_docs` are workspace lints; every public item has a doc

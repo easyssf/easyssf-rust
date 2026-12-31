@@ -15,6 +15,61 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
 
 ### Security
 
+- **URLs that the other side provides are no longer named in messages and logs, and what
+  somebody else says is not quoted.** A transmitter may put a token into the URL of its poll
+  endpoint, and the message of a poll that failed had the whole URL: it was logged and shown as
+  `poll_error` of the health.
+  - The messages about a failed poll, a failed stream management request, a response that is too
+    large, an endpoint that is refused and the JWK Set say what failed and not where: "Poll
+    request failed with status 503". The line about the stream that is used has no delivery
+    endpoint, and `SsfTransmitterHealth` has no `jwks_uri` any more, see Breaking changes.
+  - A URL from the configuration of the application, the issuer, the metadata locations derived
+    from it and the token endpoint, is still named, without query, fragment and user information
+    (`easyssf_core::uris::for_message`, `for_message_text`).
+  - What an HTTP client says of a call that failed is not quoted: its message may quote the URL
+    it called, as the one of reqwest does. The library calls the new `SsfHttpClient::send`, which
+    hands on the words of an `SsfHttpError` and of no other error; `ReqwestSsfHttpClient` says
+    what kind of failure it was in one ("Could not connect: connection refused"), and an
+    `SsfHttpClient` of an application can do the same. Any other error reads "The request
+    failed" and is the `source()` of what is returned, for whoever handles it. The same goes for
+    what a parser says, which quotes what it stumbled over.
+  - Of an error response of the transmitter the error code is taken if it is one of RFC 8935,
+    RFC 6749 or RFC 6750, or one of the transmitter of easyssf
+    (`easyssf_core::protocol::known_error_code`), and not the description, which was quoted
+    until now. The issuer a transmitter returns for a stream is not quoted either
+    (`SsfStreamError::IssuerMismatch` still has the stream), nor the issuer its metadata names.
+  - What a store, a handler or a token provider of the application returns is not part of a
+    message or a log line: a store is asked under a key that may be the poll endpoint, and a
+    handler may quote what it called. `SsfSetProcessingError::Handling` and `Store` say that a
+    handler or the dedup store failed and have the error as their `source()`; the line the
+    processor logs names the handler. Rust has no name of the type of such an error to show in
+    its place, as the Java library does. A token provider says what may be shown of its
+    failures with the new `SsfTransmitterTokenProvider::reason_of`:
+    `ClientCredentialsSsfTransmitterTokenProvider` answers with its message, which names the
+    token endpoint without what may be a secret, and any other provider reads "the token
+    provider failed" unless it implements the method.
+  - **The issuer of a transmitter, its endpoints and the push endpoint of a stream are refused
+    with user information** (`https://user:password@host/`): `transmitter-issuer`,
+    `transmitter-metadata-url`, `transmitter-jwks-url`, `poll.endpoint-url`, the endpoints of the
+    metadata, the poll endpoint of a stream, `push.delivery-endpoint-url`, `SsfStreamDelivery::push`
+    and `SsfStreamRequest::push`. An issuer names a transmitter, a push is authorized with the
+    `authorization_header` of the stream and a poll with an access token: nothing of SSF needs a
+    password in a URL, and RFC 9110, section 4.2.4 deprecates it. A URL is checked as it is
+    written as well: `https://@host/` has user information that a parser drops.
+    `SsfStreamRequest::from` and `SsfStreamConfiguration::request` read a push endpoint with
+    user information as one that is not named, rather than failing: what a peer sent is read
+    leniently.
+  - `SsfHttpRequest` is shown (`Debug`) with the names of its headers and without their values,
+    its body and the query of its URL.
+- `SqlSsfTokenRevocationStore` kept the older of two revocations of the same session or subject
+  that two instances recorded at the same moment: the instance with the more recent time found no
+  row, the other one wrote its row, and the first then took that row for recorded. A token issued
+  between the two times was not rejected. An instance that began earlier could also set the time
+  until which the row of the other is kept to its own, earlier one. The store asks for a more
+  recent row where it means one, keeps the later of two times, reads the row when no statement
+  changed one, as MySQL counts no row for a revocation that is the same, and goes through update
+  and insert again when another instance got in between, ten times at most: after that the
+  revocation fails and the SET is delivered again.
 - **MySQL and MariaDB can treat distinct event IDs as duplicates.** Their default collations match
   `order-A` and `order-a`, so that the receiver acknowledged the second event without running its
   handlers, and a revocation could apply to the wrong session. `SsfSqlSchema::prepare_table`, and
@@ -30,6 +85,26 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
 
 ### Breaking changes
 
+- `SsfStreamDelivery::push` and `SsfStreamDelivery::with_endpoint_url` return a `Result`: an
+  endpoint with user information is refused, see Security. `SsfStreamRequest::delivery` and the
+  deprecated `SsfStreamConfiguration::push` leave such an endpoint out.
+- `SsfTransmitterHealth` has no `jwks_uri`: the JWK Set URL is one the transmitter names, and a
+  status is shown.
+- The helpers that cut the URLs out of a text, `easyssf_core::uris::without_secrets_of`,
+  `without_url_secrets` and `describe`, which were never released, are gone with what they were
+  for: finding a URL in the text of somebody else was a guess. `SsfTransmitterUriPolicy` no
+  longer names the URL it refuses, and the messages of `SsfPollError`, `SsfStreamError` and
+  `SsfTransmitterUnavailable` changed as Security says; `SsfSetProcessingError` no longer has the
+  error of a handler or of the dedup store in its message.
+- **A name that is no event type is refused where an application lists event types**:
+  `event_types::resolve_all`, and with it `SsfStreamRequest::events_requested` and
+  `stream.events-requested`, return an error for a name that is not an absolute URI, no alias
+  and not the name of an event family. It was passed on as it is, so a misspelled alias was
+  requested of the transmitter as an event type that is no URI (RFC 8417, section 2.2). An alias
+  is found in any case. What a transmitter sends is not read that way. For the same reason an
+  alias is registered for an absolute URI only (`event_types::register_alias`,
+  `easyssf.event-aliases`): a text with a colon that is no URI was taken. An application with
+  such a name in its configuration no longer starts.
 - **What a receiver asks of a stream is a type of its own, `SsfStreamRequest`.** Until now
   `SsfStreamConfiguration` was both the request of a receiver and the answer of a transmitter.
   `SsfStreamClient::create_stream` and `replace_stream` and `SsfStreamRegistrar::for_managed_stream`
@@ -73,6 +148,15 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   is handled as one that logs the user out.
 
 ### Added
+
+- `easyssf_core::http::SsfHttpError`, the error an HTTP client says something with, and
+  `SsfHttpClient::send`, a provided method that calls `execute` and returns one, see Security.
+- `easyssf_core::protocol` groups the members it names by the message they belong to:
+  `POLL_REQUEST_MEMBERS` and `POLL_RESPONSE_MEMBERS` (RFC 8936, sections 2.2 and 2.3) and
+  `ERROR_MEMBERS` (RFC 8935, section 2.3). `ERROR_INVALID_STATE` is the code the receiver refuses
+  a verification event with whose state it did not ask with; it is among the codes
+  `known_error_code` takes.
+- `easyssf_core::uris::has_user_information` and `has_user_information_text`.
 
 - **Families of event types can be registered.** `SsfEventFamily` names the event types of a
   specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`, `RISC` and
@@ -229,12 +313,40 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   which the instances of an application share on a database, the `Authorization` header of the
   pushes can be kept in an `SsfSecretStore`, a registration says how the streams of its receiver
   start and whether they are verified, and a `Retry-After` that is a date is read
-  (`easyssf_core::http::parse_http_date`).
+  (`easyssf_core::http::parse_http_date`). Whoever operates it looks at its outbox and queues
+  what was given up anew (`SsfOutboxAdministration`), a stream whose receiver went quiet expires
+  (`inactivity_timeout`), and what it does is counted (`SsfTransmitterMetrics`, with the feature
+  `metrics` under `easyssf.transmitter.*`). An application with tenants has a transmitter for each
+  (`SsfTransmitters`, `SsfTransmittersEndpoints`).
+  A stream can be kept from an event and given the subject and the payload its receiver knows
+  (`SsfStreamEventFilter`, `SsfSubjectMapper`, `SsfEventMapper`), a receiver can have a stream
+  that is pushed to and one it polls (`stream_per_delivery_method`), and an authorization server
+  can be asked about every access token (`IntrospectionSsfReceiverAuthenticator`, RFC 7662). An
+  access token that is a JWT has to be for the transmitter that is called (`aud`), unless other
+  audiences are named, its keys can be found by the metadata of its issuer when the first token
+  comes (`with_issuer_metadata`), and an authenticator can be told its own clients
+  (`with_receivers`), so that the client of one authorization server is not the receiver that is
+  a client of that name at another. Receivers of the SSE drafts are spoken with in their profile
+  (`SsfProfile::SseCaep`: the metadata at `/.well-known/sse-configuration`, the delivery methods
+  by their old names, the subject in the event). The transmitter is put together from a
+  configuration at `easyssf.transmitter` (`easyssf_transmitter::config`), which refuses a key it
+  does not know, and the crate [`easyssf-transmitter-axum`](easyssf-transmitter-axum), not
+  published either, serves its endpoints with axum, for one transmitter or one for each tenant.
+  Its metadata names `urn:ietf:rfc:6750` as its authorization scheme by default, as the Java
+  transmitter does.
+  What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an
+  HTTP client or a store said: a push that failed is kept in the outbox by what an
+  `SsfHttpError` says, a SET that is refused by its error code if it is a known one and without
+  its description. Its request types are shown without their credentials (`SsfEndpointRequest`,
+  `SsfAuthenticationRequest`). User information is refused in its issuer, in the issuer and the
+  URLs of an authorization server and in the push endpoint of a stream.
 - **Examples of a transmitter**, in [`examples-transmitter/`](examples-transmitter), not
   published: an application that is a transmitter and nothing else, a transmitter for the
   workload identity events of the OpenID WISE profile (a draft), whose event types are a family
   of the configuration, and an application that is a receiver of its identity provider and a
-  transmitter for the services behind it. Each has a test that is the walk through its README.
+  transmitter for the services behind it, and an application with a transmitter for each of its
+  tenants. Each has a test that is the walk through its README, and they are configured at
+  `easyssf.transmitter`.
 
 ### Changed
 

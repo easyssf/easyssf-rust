@@ -36,9 +36,8 @@ CaepSessionRevoked = "ignore"
 CaepCredentialChange = "ignore"
 
 # Downstream: the same application is a transmitter, with an issuer of its own. Its receivers are
-# the services behind it, which the identity provider does not know and need not reach. The
-# table of the examples, see example-transmitter/config.toml
-[transmitter]
+# the services behind it, which the identity provider does not know and need not reach.
+[easyssf.transmitter]
 issuer = "${BASE_URL:http://localhost:8082}"
 # what it passes on; an event of another type is received and stays here
 events-supported = ["CaepSessionRevoked", "CaepCredentialChange"]
@@ -46,11 +45,10 @@ events-supported = ["CaepSessionRevoked", "CaepCredentialChange"]
 # wants its SETs pushed gets them without TLS. Not for production
 insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 
-[transmitter.receiver]
-name = "example-resource-server"
+[easyssf.transmitter.receivers.example-resource-server]
 access-token = "${RESOURCE_SERVER_TOKEN:example-resource-server-token}"
 events = ["CaepSessionRevoked", "CaepCredentialChange"]
 
-[transmitter.outbox]
+[easyssf.transmitter.outbox]
 max-attempts = 4
 backoff = ["2s", "10s", "1m"]

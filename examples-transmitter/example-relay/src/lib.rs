@@ -13,13 +13,14 @@
 use std::sync::Arc;
 
 use axum::Router;
+use easyssf_core::http::ReqwestSsfHttpClient;
 use easyssf_core::http::SsfHttpClient;
 use easyssf_core::{BoxError, event_types};
 use easyssf_receiver::SsfReceiver;
 use easyssf_receiver::config::{SsfConfig, SsfReceiverConfig};
 use easyssf_receiver::event::{SsfEventContext, SsfEventHandler};
-use easyssf_transmitter::{SsfPublication, SsfTransmitter};
-use example_transmitter_support::TransmitterConfig;
+use easyssf_transmitter::config::{CONFIGURATION_SECTION, SsfTransmitterConfig};
+use easyssf_transmitter::{JwtSsfSetSigner, SsfPublication, SsfTransmitter};
 
 /// `config.toml`.
 pub const CONFIG: &str = include_str!("../config.toml");
@@ -35,13 +36,13 @@ pub struct Application {
 }
 
 /// What `config.toml` says: what both halves share (`easyssf`), the receiver
-/// (`easyssf.receiver`) and the transmitter (`transmitter`).
-pub fn configuration() -> Result<(SsfConfig, SsfReceiverConfig, TransmitterConfig), BoxError> {
+/// (`easyssf.receiver`) and the transmitter (`easyssf.transmitter`).
+pub fn configuration() -> Result<(SsfConfig, SsfReceiverConfig, SsfTransmitterConfig), BoxError> {
     let settings = example_support::load(&[CONFIG])?;
     Ok((
         example_support::section(&settings, "easyssf")?,
         example_support::section(&settings, "easyssf.receiver")?,
-        example_support::section(&settings, "transmitter")?,
+        example_support::section(&settings, CONFIGURATION_SECTION)?,
     ))
 }
 
@@ -92,11 +93,15 @@ pub fn relay(transmitter: SsfTransmitter) -> impl SsfEventHandler {
 pub fn build(
     shared: SsfConfig,
     receiver: SsfReceiverConfig,
-    transmitter: &TransmitterConfig,
+    config: &SsfTransmitterConfig,
     upstream: Option<Arc<dyn SsfHttpClient>>,
 ) -> Result<Application, BoxError> {
-    let endpoints = transmitter.build()?;
-    let transmitter = endpoints.transmitter().clone();
+    // a key of its own with every start: streams and SETs are in memory as well
+    let transmitter = config
+        .builder(JwtSsfSetSigner::generate())?
+        .http_client(ReqwestSsfHttpClient::new())
+        .build()?;
+    let endpoints = config.endpoints(transmitter.clone(), ReqwestSsfHttpClient::new())?;
     let mut builder = SsfReceiver::builder(receiver)
         .shared_config(shared)
         .handler(relay(transmitter.clone()));
@@ -104,8 +109,7 @@ pub fn build(
         builder = builder.http_client(upstream);
     }
     let receiver = Arc::new(builder.build()?);
-    let router =
-        easyssf_receiver_axum::push_router_for(&receiver).merge(example_transmitter_support::router(endpoints));
+    let router = easyssf_receiver_axum::push_router_for(&receiver).merge(easyssf_transmitter_axum::router(endpoints));
     Ok(Application {
         router,
         receiver,

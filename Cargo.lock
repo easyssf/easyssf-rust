@@ -1100,6 +1100,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "easyssf-transmitter-axum"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "http 1.6.0",
+ "http-body-util",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "easyssf-transmitter-sqlx"
 version = "0.10.0-alpha.1"
 dependencies = [
@@ -1252,6 +1269,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-multi-tenant-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "easyssf-transmitter-axum",
+ "example-support",
+ "http 1.6.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "example-oidc-client"
 version = "0.10.0-alpha.1"
 dependencies = [
@@ -1282,8 +1319,8 @@ dependencies = [
  "easyssf-receiver-axum",
  "easyssf-test",
  "easyssf-transmitter",
+ "easyssf-transmitter-axum",
  "example-support",
- "example-transmitter-support",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -1347,29 +1384,14 @@ dependencies = [
  "base64 0.23.1",
  "easyssf-core",
  "easyssf-transmitter",
+ "easyssf-transmitter-axum",
  "example-support",
- "example-transmitter-support",
  "http 1.6.0",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "example-transmitter-support"
-version = "0.10.0-alpha.1"
-dependencies = [
- "axum",
- "easyssf-core",
- "easyssf-transmitter",
- "http 1.6.0",
- "humantime-serde",
- "reqwest 0.13.5",
- "serde",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -1380,8 +1402,8 @@ dependencies = [
  "base64 0.23.1",
  "easyssf-core",
  "easyssf-transmitter",
+ "easyssf-transmitter-axum",
  "example-support",
- "example-transmitter-support",
  "http 1.6.0",
  "reqwest 0.13.5",
  "serde",

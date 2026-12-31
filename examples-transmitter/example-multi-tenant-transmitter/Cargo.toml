@@ -1,0 +1,30 @@
+[package]
+name = "example-multi-tenant-transmitter"
+description = "Example: one application, an SSF transmitter for each tenant, added and removed while it runs. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+example-support.workspace = true
+easyssf-transmitter-axum.workspace = true
+easyssf-core = { workspace = true, features = ["reqwest"] }
+easyssf-transmitter.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["tokio", "http1", "json"] }
+http.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }
+base64.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+
+[lints]
+workspace = true

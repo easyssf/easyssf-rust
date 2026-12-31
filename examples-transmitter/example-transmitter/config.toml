@@ -4,10 +4,9 @@
 # SERVER_PORT overrides the port
 port = ${SERVER_PORT:9003}
 
-# easyssf-transmitter is a proof of concept without a configuration of its own: this table is the
-# one of the examples (example-transmitter-support), with the names the Spring Boot starter of the
-# Java library has at easyssf.transmitter.
-[transmitter]
+# the names the Spring Boot starter of the Java library has at easyssf.transmitter; a key the
+# transmitter does not know is refused
+[easyssf.transmitter]
 # where the receivers reach the application; http is accepted for a loopback address only
 issuer = "${BASE_URL:http://localhost:9003}"
 events-supported = ["CaepSessionRevoked", "CaepCredentialChange"]
@@ -15,13 +14,12 @@ events-supported = ["CaepSessionRevoked", "CaepCredentialChange"]
 # on any machine be pushed to without TLS, to try things out. Not for production
 insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 
-# one receiver, known by a token
-[transmitter.receiver]
-name = "demo"
+# one receiver, known by a token; its name is the audience of its SETs
+[easyssf.transmitter.receivers.demo]
 access-token = "${RECEIVER_TOKEN:demo-token}"
 events = ["CaepSessionRevoked", "CaepCredentialChange"]
 
 # a push that failed is tried again after these, and given up after the fourth attempt
-[transmitter.outbox]
+[easyssf.transmitter.outbox]
 max-attempts = 4
 backoff = ["2s", "10s", "1m"]

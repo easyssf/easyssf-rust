@@ -52,8 +52,7 @@ event-types = [
     "workload-vulnerability-status-changed",
 ]
 
-# the table of the examples, see example-transmitter/config.toml
-[transmitter]
+[easyssf.transmitter]
 # where the receivers reach the application; http is accepted for a loopback address only
 issuer = "${BASE_URL:http://localhost:9005}"
 # the name of the family stands for all its event types
@@ -68,6 +67,5 @@ match-subjects-by-origin = true
 insecure-push-endpoint-urls = ["${INSECURE_PUSH_URLS:http://*}"]
 
 # one receiver, known by a token, which may get every event type the transmitter supports
-[transmitter.receiver]
-name = "demo"
+[easyssf.transmitter.receivers.demo]
 access-token = "${RECEIVER_TOKEN:demo-token}"

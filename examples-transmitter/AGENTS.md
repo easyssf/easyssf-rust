@@ -3,17 +3,19 @@
 Three of the examples of `easyssf-transmitter-spring-boot-examples` of the Java library, on axum:
 a transmitter and nothing else (`example-transmitter`, port 9003), a transmitter for the events of
 the OpenID WISE profile (`example-wise-transmitter`, port 9005) and an application that is a
-receiver and a transmitter (`example-relay`, port 8082). `example-transmitter-support` holds what
-they share. Workspace members, `publish = false`. The README walks through running them.
+receiver and a transmitter (`example-relay`, port 8082), and one with a transmitter for each
+tenant (`example-multi-tenant-transmitter`, port 9002). Workspace members, `publish = false`. The README walks through running them.
 
-- `easyssf-transmitter` is a proof of concept without a configuration and without a crate for a
-  web framework. `example-transmitter-support` has both for the examples: `TransmitterConfig` is
-  their `[transmitter]` table, with the names of `easyssf.transmitter.*` of the Spring Boot
-  starter, and `router` hands the requests of axum to `SsfTransmitterEndpoints`. When the
-  transmitter gets either of its own, the examples use that and the support crate shrinks.
+- The examples are configured at `[easyssf.transmitter]` (`easyssf_transmitter::config`, which
+  refuses a key it does not know) and served by `easyssf-transmitter-axum`. They bring neither
+  a configuration nor a router of their own: what one of them needs and the two do not have
+  goes into the library, with its tests.
 - Left out: `example-authorization-server` with `example-oauth2-client` (there is no
-  authorization server here) and `example-multi-tenant-transmitter` (a transmitter for each
-  tenant). Do not fake them. The examples keep their state in memory; `easyssf-transmitter-sqlx`
+  authorization server here). Do not fake it.
+- `example-multi-tenant-transmitter` (port 9002) has no `[easyssf.transmitter]` table on purpose: the
+  table describes one transmitter. Its `TenantDirectory` is the `SsfTransmitterResolver` and the
+  `SsfReceiverAuthenticator`, and every answer of it depends on the issuer. Keep it without
+  anything the other examples show, so that it shows tenants and nothing else. The examples keep their state in memory; `easyssf-transmitter-sqlx`
   has the stores for a database, which an example may use when it is to show a restart.
 - Each example is a library with `build`, so that its test starts it on a port of its own, and a
   `main.rs`. The test is the walk through its README section; change the two together.

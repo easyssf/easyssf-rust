@@ -12,18 +12,19 @@ on axum. Not published, like the [transmitter](../easyssf-transmitter) they show
 | [`example-transmitter/`](example-transmitter) | 9003 | The place to start: an issuer, the events it supports and one receiver. Stands on its own, see [Just a transmitter](#just-a-transmitter). |
 | [`example-wise-transmitter/`](example-wise-transmitter) | 9005 | A transmitter for workload identity events, as the OpenID WISE profile (a draft) has them: all its event types, workloads and trust domains as subjects. Stands on its own, see [Workload identity events](#workload-identity-events). |
 | [`example-relay/`](example-relay) | 8082 | A receiver and a transmitter in one: it hears from Keycloak and tells the services behind it. See [Receiver and transmitter in one](#receiver-and-transmitter-in-one). |
-| [`example-transmitter-support/`](example-transmitter-support) | | What the three share: the `[transmitter]` table of their `config.toml`, and the endpoints of a transmitter as an axum router. |
+| [`example-multi-tenant-transmitter/`](example-multi-tenant-transmitter) | 9002 | One application, a transmitter for each tenant, added and removed while it runs. Stands on its own, see [Several tenants](#several-tenants). |
 
-`easyssf-transmitter` is a proof of concept. It has no configuration of its own and no crate for a
-web framework, so `example-transmitter-support` brings both, and it keeps streams, SETs and its
-signing key in memory in these examples: all of it is gone when an application stops
+`easyssf-transmitter` is a proof of concept. The examples are configured at `[easyssf.transmitter]`
+(`easyssf_transmitter::config`) and served by
+[`easyssf-transmitter-axum`](../easyssf-transmitter-axum), and they keep streams, SETs and their
+signing key in memory: all of it is gone when an application stops
 ([`easyssf-transmitter-sqlx`](../easyssf-transmitter-sqlx) has stores for a database, which the
 examples do not use). The Java examples that are not here need what there is no counterpart of: an
-authorization server with its client, and a transmitter for each tenant.
+authorization server with its client.
 
 ## Just a transmitter
 
-`example-transmitter` is an issuer, the events it supports and one receiver under `[transmitter]`
+`example-transmitter` is an issuer, the events it supports and one receiver under `[easyssf.transmitter]`
 in [`config.toml`](example-transmitter/config.toml), and two routes in
 [`lib.rs`](example-transmitter/src/lib.rs), which stand for whatever in an application knows that
 something happened to a user and calls `SsfTransmitter::publish`.
@@ -59,7 +60,7 @@ curl -s -X POST "$POLL" -H 'Authorization: Bearer demo-token' -H 'Content-Type: 
 For a stream that is pushed to, give `delivery` the method `urn:ietf:rfc:8935` and an
 `endpoint_url`. A transmitter pushes over https only; this example lets it push to any `http` URL
 (`insecure-push-endpoint-urls = ["http://*"]`), which is for trying things out. A push that failed
-is tried again after 2 s, 10 s and a minute, as `[transmitter.outbox]` says.
+is tried again after 2 s, 10 s and a minute, as `[easyssf.transmitter.outbox]` says.
 
 ## Workload identity events
 
@@ -104,6 +105,40 @@ The relying party follows the trust domain and gets the events of every workload
 (`match-subjects-by-origin = true`): `wimse://trust.example.com` stands for
 `wimse://trust.example.com/workload/...`.
 
+## Several tenants
+
+`example-multi-tenant-transmitter` is one application with a transmitter for each tenant. A tenant
+is an issuer of its own below `/tenants/<name>`, with its signing key, its receiver and its
+streams; the stores are shared. [`TenantDirectory`](example-multi-tenant-transmitter/src/lib.rs)
+is what finds the transmitter of an issuer and what says who calls it, and
+[`config.toml`](example-multi-tenant-transmitter/config.toml) has no `[easyssf.transmitter]` table, which
+would describe one transmitter.
+
+```sh
+cargo run -p example-multi-tenant-transmitter
+
+A=http://localhost:9002
+curl -s $A/admin/tenants | jq
+curl -s $A/.well-known/ssf-configuration/tenants/acme | jq '{issuer, jwks_uri}'
+
+# the receiver of acme creates its stream, with the token of acme
+STREAM=$(curl -s -X POST $A/tenants/acme/streams -H 'Authorization: Bearer acme-token' \
+  -H 'Content-Type: application/json' -d '{"delivery":{"method":"urn:ietf:rfc:8936"}}')
+POLL=$(echo "$STREAM" | jq -r .delivery.endpoint_url)
+
+# something happens to a user of acme, which the receiver of globex does not hear of
+curl -s -X POST $A/admin/tenants/acme/users/alice/revoke-sessions | jq
+curl -s -X POST "$POLL" -H 'Authorization: Bearer acme-token' -H 'Content-Type: application/json' -d '{}' \
+  | jq -r '.sets[]' | cut -d. -f2 | jq -R 'gsub("-";"+") | gsub("_";"/") | @base64d | fromjson'
+
+# a tenant is added while the application runs, and removed with its streams
+curl -s -X POST $A/admin/tenants/initech | jq
+curl -s -X DELETE $A/admin/tenants/acme -o /dev/null -w '%{http_code}\n'
+```
+
+The token of the receiver of `acme` is refused at `globex`, and a tenant nobody has is no
+transmitter at all: its metadata is answered with 404.
+
 ## Receiver and transmitter in one
 
 `example-relay` is an application between an identity provider and the services it calls. Towards
@@ -117,7 +152,7 @@ transmitter with an issuer of its own, and they are its receivers:
 
 That is for services the identity provider does not know as clients, cannot reach, or is not to be
 asked for a stream each. [`config.toml`](example-relay/config.toml) has a half for each,
-`[easyssf.receiver]` for upstream and `[transmitter]` for downstream, and the one piece of SSF code
+`[easyssf.receiver]` for upstream and `[easyssf.transmitter]` for downstream, and the one piece of SSF code
 is `relay` in [`lib.rs`](example-relay/src/lib.rs), a handler that publishes every event of a
 verified SET again, under the idempotency key of the SET it received:
 

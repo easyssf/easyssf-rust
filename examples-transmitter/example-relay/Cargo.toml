@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 example-support.workspace = true
-example-transmitter-support.workspace = true
-easyssf-core.workspace = true
+easyssf-transmitter-axum.workspace = true
+easyssf-core = { workspace = true, features = ["reqwest"] }
 easyssf-transmitter.workspace = true
 # the workspace dependency turns the default features off; the crypto backend and the HTTP client
 # that calls the identity provider are needed here

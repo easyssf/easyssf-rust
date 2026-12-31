@@ -16,9 +16,12 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use easyssf_core::event::subjects;
+use easyssf_core::http::ReqwestSsfHttpClient;
 use easyssf_core::{BoxError, SsfGenericEvent, SsfInitiatingEntity, SsfSubject};
-use easyssf_transmitter::{SsfPublication, SsfTransmitter};
-use example_transmitter_support::{SharedConfig, TransmitterConfig};
+use easyssf_transmitter::config::{
+    CONFIGURATION_SECTION, SHARED_CONFIGURATION_SECTION, SsfConfig, SsfTransmitterConfig,
+};
+use easyssf_transmitter::{JwtSsfSetSigner, SsfPublication, SsfTransmitter};
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -53,12 +56,12 @@ pub struct Application {
 }
 
 /// What `config.toml` says: the trust domain, the event families and the transmitter.
-pub fn configuration() -> Result<(ExampleConfig, SharedConfig, TransmitterConfig), BoxError> {
+pub fn configuration() -> Result<(ExampleConfig, SsfConfig, SsfTransmitterConfig), BoxError> {
     let settings = example_support::load(&[CONFIG])?;
     Ok((
         example_support::section(&settings, "example")?,
-        example_support::section(&settings, "easyssf")?,
-        example_support::section(&settings, "transmitter")?,
+        example_support::section(&settings, SHARED_CONFIGURATION_SECTION)?,
+        example_support::section(&settings, CONFIGURATION_SECTION)?,
     ))
 }
 
@@ -72,13 +75,17 @@ struct WorkloadEvents {
 /// transmitter, whose `events-supported` names the family.
 pub fn build(
     example: &ExampleConfig,
-    shared: &SharedConfig,
-    config: &TransmitterConfig,
+    shared: &SsfConfig,
+    config: &SsfTransmitterConfig,
 ) -> Result<Application, BoxError> {
     // before anything names an event type of the family
     shared.apply()?;
-    let endpoints = config.build()?;
-    let transmitter = endpoints.transmitter().clone();
+    // a key of its own with every start: streams and SETs are in memory as well
+    let transmitter = config
+        .builder(JwtSsfSetSigner::generate())?
+        .http_client(ReqwestSsfHttpClient::new())
+        .build()?;
+    let endpoints = config.endpoints(transmitter.clone(), ReqwestSsfHttpClient::new())?;
     let events = WorkloadEvents {
         transmitter: transmitter.clone(),
         trust_domain: example.trust_domain.clone(),
@@ -89,7 +96,7 @@ pub fn build(
         .route("/workloads/{workload}/disable", post(disable))
         .route("/events/{event}", post(publish))
         .with_state(events)
-        .merge(example_transmitter_support::router(endpoints));
+        .merge(easyssf_transmitter_axum::router(endpoints));
     Ok(Application { router, transmitter })
 }
 

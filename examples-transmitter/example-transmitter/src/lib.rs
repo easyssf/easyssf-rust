@@ -15,9 +15,10 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use easyssf_core::event::subjects;
+use easyssf_core::http::ReqwestSsfHttpClient;
 use easyssf_core::{BoxError, SsfEvent, SsfGenericEvent, SsfInitiatingEntity, SsfSubject};
-use easyssf_transmitter::SsfTransmitter;
-use example_transmitter_support::TransmitterConfig;
+use easyssf_transmitter::config::{CONFIGURATION_SECTION, SsfTransmitterConfig};
+use easyssf_transmitter::{JwtSsfSetSigner, SsfTransmitter};
 use http::StatusCode;
 use serde_json::json;
 
@@ -32,23 +33,27 @@ pub struct Application {
     pub transmitter: SsfTransmitter,
 }
 
-/// The `[transmitter]` table of `config.toml`.
-pub fn transmitter_config() -> Result<TransmitterConfig, BoxError> {
+/// The `[easyssf.transmitter]` table of `config.toml`.
+pub fn transmitter_config() -> Result<SsfTransmitterConfig, BoxError> {
     let settings = example_support::load(&[CONFIG])?;
-    Ok(example_support::section(&settings, "transmitter")?)
+    Ok(example_support::section(&settings, CONFIGURATION_SECTION)?)
 }
 
 /// Assembles the application; [`SsfTransmitter::start`] makes it push in the background.
-pub fn build(config: &TransmitterConfig) -> Result<Application, BoxError> {
-    let endpoints = config.build()?;
-    let transmitter = endpoints.transmitter().clone();
+pub fn build(config: &SsfTransmitterConfig) -> Result<Application, BoxError> {
+    // a key of its own with every start: streams and SETs are in memory as well
+    let transmitter = config
+        .builder(JwtSsfSetSigner::generate())?
+        .http_client(ReqwestSsfHttpClient::new())
+        .build()?;
+    let endpoints = config.endpoints(transmitter.clone(), ReqwestSsfHttpClient::new())?;
     // open to everybody: this is a demo, an application would publish from where it ends
     // sessions and changes credentials
     let router = Router::new()
         .route("/users/{user}/revoke-sessions", post(revoke_sessions))
         .route("/users/{user}/change-password", post(change_password))
         .with_state(transmitter.clone())
-        .merge(example_transmitter_support::router(endpoints));
+        .merge(easyssf_transmitter_axum::router(endpoints));
     Ok(Application { router, transmitter })
 }
 
