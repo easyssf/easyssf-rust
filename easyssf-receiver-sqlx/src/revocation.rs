@@ -145,6 +145,9 @@ impl SqlSsfTokenRevocationStore {
         .await
     }
 
+    /// How often a revocation is tried when other instances change the same row.
+    const MAX_ATTEMPTS: usize = 10;
+
     async fn revoke(&self, kind: &str, issuer: &str, id: &str, revoked_at: SystemTime) -> Result<(), BoxError> {
         if issuer.trim().is_empty() || id.trim().is_empty() {
             return Err("issuer and id must not be empty".into());
@@ -155,37 +158,51 @@ impl SqlSsfTokenRevocationStore {
         let now = (self.clock)();
         self.purge_expired().await?;
         let expires_at = millis(now + self.ttl);
-        if self.update(kind, issuer, id, millis(revoked_at), expires_at).await? {
-            return Ok(());
-        }
+        let revoked_at = millis(revoked_at);
         let insert = format!(
             "INSERT INTO {} (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES (?, ?, ?, ?, ?)",
             self.table
         );
-        match self
-            .db
-            .update(
-                &insert,
-                &[
-                    kind.into(),
-                    issuer.into(),
-                    id.into(),
-                    millis(revoked_at).into(),
-                    expires_at.into(),
-                ],
-            )
-            .await
-        {
-            Ok(_) => Ok(()),
-            // revoked by another instance at the same time
-            Err(error) if error.is_duplicate_key() => {
-                self.update(kind, issuer, id, millis(revoked_at), expires_at).await?;
-                Ok(())
+        // Another instance may revoke the same session or subject at this moment, or remove an
+        // expired row: a row that turns up between two of the statements, or goes away, is seen
+        // by the next round, as each statement says what the row has to be like for it to count
+        for _ in 0..Self::MAX_ATTEMPTS {
+            if self.update(kind, issuer, id, revoked_at, expires_at).await?
+                || self.is_recorded(kind, issuer, id, revoked_at, expires_at).await?
+            {
+                return Ok(());
             }
-            Err(error) => Err(error.into()),
+            let inserted = self
+                .db
+                .update(
+                    &insert,
+                    &[
+                        kind.into(),
+                        issuer.into(),
+                        id.into(),
+                        revoked_at.into(),
+                        expires_at.into(),
+                    ],
+                )
+                .await;
+            match inserted {
+                Ok(_) => return Ok(()),
+                // revoked by another instance in between: the next round sees its row
+                Err(error) if error.is_duplicate_key() => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        // not recorded: the handler fails and the SET is delivered again
+        Err(
+            "The revocation could not be recorded, as other instances kept changing it; it is tried again when the \
+             SET is delivered again"
+                .into(),
+        )
     }
 
+    /// Records the revocation in a row that is there, and says whether a row was changed.
+    /// `false` does not say that there is no row: one that has the revocation already, or a more
+    /// recent one that is kept for as long, is not changed, see [`is_recorded`](Self::is_recorded).
     async fn update(
         &self,
         kind: &str,
@@ -194,16 +211,21 @@ impl SqlSsfTokenRevocationStore {
         revoked_at: i64,
         expires_at: i64,
     ) -> Result<bool, SsfSqlError> {
+        // an older revocation, or one of the same time, moves to this one, and is kept for as
+        // long as the longer of the two: an instance that began before another one must not
+        // shorten what the other one wrote
         let update = format!(
-            "UPDATE {} SET REVOKED_AT = ?, EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?",
+            "UPDATE {} SET REVOKED_AT = ?, EXPIRES_AT = CASE WHEN EXPIRES_AT > ? THEN EXPIRES_AT ELSE ? END WHERE \
+             KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?",
             self.table
         );
-        let mut updated = self
+        let updated = self
             .db
             .update(
                 &update,
                 &[
                     revoked_at.into(),
+                    expires_at.into(),
                     expires_at.into(),
                     kind.into(),
                     issuer.into(),
@@ -212,18 +234,59 @@ impl SqlSsfTokenRevocationStore {
                 ],
             )
             .await?;
-        if updated == 0 {
-            // an event delivered late must not shorten a more recent revocation
-            let extend = format!(
-                "UPDATE {} SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ?",
-                self.table
-            );
-            updated = self
-                .db
-                .update(&extend, &[expires_at.into(), kind.into(), issuer.into(), id.into()])
-                .await?;
+        if updated > 0 {
+            return Ok(true);
         }
-        Ok(updated > 0)
+        // an event delivered late does not shorten a more recent revocation, which is only kept
+        // for longer, never for less long. The statement asks for a more recent one: a row
+        // another instance wrote since the statement above may be an older one, and this
+        // revocation would be lost if that row counted as recorded
+        let extend = format!(
+            "UPDATE {} SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT > ? AND EXPIRES_AT \
+             < ?",
+            self.table
+        );
+        let extended = self
+            .db
+            .update(
+                &extend,
+                &[
+                    expires_at.into(),
+                    kind.into(),
+                    issuer.into(),
+                    id.into(),
+                    revoked_at.into(),
+                    expires_at.into(),
+                ],
+            )
+            .await?;
+        Ok(extended > 0)
+    }
+
+    /// Whether the row there is has what was to be recorded: a revocation of this time or a more
+    /// recent one, kept for as long at least. That is the row neither update changes, and also a
+    /// row an update did set to what it has, on a database that counts the rows whose values
+    /// changed and not the ones that matched, as MySQL does.
+    async fn is_recorded(
+        &self,
+        kind: &str,
+        issuer: &str,
+        id: &str,
+        revoked_at: i64,
+        expires_at: i64,
+    ) -> Result<bool, SsfSqlError> {
+        let select = format!(
+            "SELECT REVOKED_AT, EXPIRES_AT FROM {} WHERE KIND = ? AND ISSUER = ? AND ID = ?",
+            self.table
+        );
+        let rows = self
+            .db
+            .query(&select, Some(1), &[kind.into(), issuer.into(), id.into()])
+            .await?;
+        Ok(rows.first().is_some_and(|row| {
+            row.i64(0).is_some_and(|revoked| revoked >= revoked_at)
+                && row.i64(1).is_some_and(|expires| expires >= expires_at)
+        }))
     }
 }
 

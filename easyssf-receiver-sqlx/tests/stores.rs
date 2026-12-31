@@ -1842,3 +1842,233 @@ async fn issuer_longer_than_its_column_is_refused_with_a_message_that_says_so() 
         drop_tables(&*db).await;
     }
 }
+
+// ---- two instances that record a revocation at the same moment
+
+type AnotherInstance = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The operations of a test with something that happens right after the first update of a
+/// revocation that changed no row: what another instance does between two statements of a store.
+struct Interleaving {
+    real: Arc<dyn SsfSqlOperations>,
+    then: tokio::sync::Mutex<Option<AnotherInstance>>,
+}
+
+impl Interleaving {
+    fn new(real: Arc<dyn SsfSqlOperations>, then: AnotherInstance) -> Arc<Self> {
+        Arc::new(Self {
+            real,
+            then: tokio::sync::Mutex::new(Some(then)),
+        })
+    }
+
+    async fn interleaved(&self) -> bool {
+        self.then.lock().await.is_none()
+    }
+}
+
+#[async_trait::async_trait]
+impl SsfSqlOperations for Interleaving {
+    async fn update(&self, sql: &str, args: &[SsfSqlValue]) -> Result<u64, SsfSqlError> {
+        let updated = self.real.update(sql, args).await?;
+        if updated == 0 && sql.contains("SET REVOKED_AT = ?") {
+            let then = self.then.lock().await.take();
+            if let Some(then) = then {
+                then.await;
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+        max_rows: Option<usize>,
+        args: &[SsfSqlValue],
+    ) -> Result<Vec<SsfSqlRow>, SsfSqlError> {
+        self.real.query(sql, max_rows, args).await
+    }
+
+    async fn execute(&self, sql: &str) -> Result<(), SsfSqlError> {
+        self.real.execute(sql).await
+    }
+
+    async fn table_exists(&self, table: &str) -> Result<bool, SsfSqlError> {
+        self.real.table_exists(table).await
+    }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        self.real.database_product_name().await
+    }
+}
+
+/// Two instances get a revocation of the same subject at the same moment, the events of two
+/// sessions for instance. The one with the more recent time finds no row yet, and the other one
+/// writes its older row before the first goes on.
+#[tokio::test]
+async fn most_recent_of_revocations_that_arrive_at_the_same_moment_is_kept() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let now = clock.now();
+        let ttl = Duration::from_secs(600);
+        let other = SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, ttl).with_clock(clock.clock());
+        let older = now - Duration::from_secs(60);
+        let between = Interleaving::new(
+            db.clone(),
+            Box::pin(async move {
+                other
+                    .revoke_subject("https://idp.example", "alice", older)
+                    .await
+                    .unwrap();
+            }),
+        );
+        let store = SqlSsfTokenRevocationStore::new(between.clone(), PREFIX, ttl).with_clock(clock.clock());
+
+        store.revoke_subject("https://idp.example", "alice", now).await.unwrap();
+
+        assert!(between.interleaved().await, "{name}");
+        // a token issued between the two revocations is revoked: the older row alone would let
+        // it through
+        let stored = store
+            .subject_revoked_at("https://idp.example", "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            now.duration_since(stored).unwrap_or_default() < Duration::from_millis(2),
+            "{name}: the older revocation was kept"
+        );
+        assert!(
+            store
+                .is_revoked(&claims(
+                    "https://idp.example",
+                    Some("alice"),
+                    None,
+                    Some(now - Duration::from_secs(30))
+                ))
+                .await
+                .unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revocation_that_loses_the_insert_to_a_more_recent_one_leaves_that_one() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let now = clock.now();
+        let ttl = Duration::from_secs(600);
+        let other = SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, ttl).with_clock(clock.clock());
+        let later = now + Duration::from_secs(60);
+        let moved = clock.clone();
+        let between = Interleaving::new(
+            db.clone(),
+            Box::pin(async move {
+                moved.advance(Duration::from_secs(60));
+                other
+                    .revoke_subject("https://idp.example", "alice", later)
+                    .await
+                    .unwrap();
+            }),
+        );
+        // the store began before the other one, and would keep the row until an earlier time
+        let began = TestClock::new();
+        *began.0.lock().unwrap() = now;
+        let store = SqlSsfTokenRevocationStore::new(between.clone(), PREFIX, ttl).with_clock(began.clock());
+
+        store.revoke_subject("https://idp.example", "alice", now).await.unwrap();
+
+        assert!(between.interleaved().await, "{name}");
+        let reader = SqlSsfTokenRevocationStore::new(db.clone(), PREFIX, ttl).with_clock(clock.clock());
+        let stored = reader
+            .subject_revoked_at("https://idp.example", "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            later.duration_since(stored).unwrap_or_default() < Duration::from_millis(2),
+            "{name}"
+        );
+        // the second instance recorded its revocation a minute later and keeps it for ten
+        // minutes: the first one, which began earlier, did not make that less long
+        clock.advance(Duration::from_secs(9 * 60 + 30));
+        assert!(
+            reader
+                .is_revoked(&claims(
+                    "https://idp.example",
+                    Some("alice"),
+                    None,
+                    Some(now + Duration::from_secs(15))
+                ))
+                .await
+                .unwrap(),
+            "{name}: the revocation was kept for less long"
+        );
+    }
+}
+
+/// A driver that counts the rows an update changed and not the ones it matched, as MySQL does
+/// for a row that is the same already.
+struct CountsNoChange(Arc<dyn SsfSqlOperations>);
+
+#[async_trait::async_trait]
+impl SsfSqlOperations for CountsNoChange {
+    async fn update(&self, sql: &str, args: &[SsfSqlValue]) -> Result<u64, SsfSqlError> {
+        let updated = self.0.update(sql, args).await?;
+        Ok(if sql.starts_with("UPDATE ") { 0 } else { updated })
+    }
+
+    async fn query(
+        &self,
+        sql: &str,
+        max_rows: Option<usize>,
+        args: &[SsfSqlValue],
+    ) -> Result<Vec<SsfSqlRow>, SsfSqlError> {
+        self.0.query(sql, max_rows, args).await
+    }
+
+    async fn execute(&self, sql: &str) -> Result<(), SsfSqlError> {
+        self.0.execute(sql).await
+    }
+
+    async fn table_exists(&self, table: &str) -> Result<bool, SsfSqlError> {
+        self.0.table_exists(table).await
+    }
+
+    async fn database_product_name(&self) -> Result<Option<String>, SsfSqlError> {
+        self.0.database_product_name().await
+    }
+}
+
+/// A revocation that is there already, or a more recent one, then looks like no row. It is
+/// recorded all the same, and is not tried until the store gives up.
+#[tokio::test]
+async fn revocation_that_changes_nothing_is_recorded_whatever_the_driver_counts() {
+    for (name, db) in databases().await {
+        create_tables(&*db).await;
+        let clock = TestClock::new();
+        let now = clock.now();
+        let store =
+            SqlSsfTokenRevocationStore::new(Arc::new(CountsNoChange(db.clone())), PREFIX, Duration::from_secs(600))
+                .with_clock(clock.clock());
+        store.revoke_subject("https://idp.example", "alice", now).await.unwrap();
+        // the same again, and one that was delivered late
+        store.revoke_subject("https://idp.example", "alice", now).await.unwrap();
+        store
+            .revoke_subject("https://idp.example", "alice", now - Duration::from_secs(60))
+            .await
+            .unwrap();
+        let stored = store
+            .subject_revoked_at("https://idp.example", "alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            now.duration_since(stored).unwrap_or_default() < Duration::from_millis(2),
+            "{name}"
+        );
+    }
+}
