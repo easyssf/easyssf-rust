@@ -2380,6 +2380,7 @@ impl SsfTransmitter {
             .push_to(entry, seen, &stream, endpoint, as_sent, &set)
             .instrument(span.clone())
             .await;
+        let pushed = self.unless_polled_now(entry, pushed).await;
         let outcome = match &pushed {
             Push::Delivered => "delivered",
             Push::GivenUp(..) => "dead_letter",
@@ -2388,6 +2389,30 @@ impl SsfTransmitter {
         };
         observations.pushed(&set, &span, outcome);
         pushed
+    }
+
+    /// A push that failed is tried again by the rules of a push, and given up by them: after
+    /// the last attempt, or when the receiver asked for more patience than a SET may wait. None
+    /// of that is for a stream that became a polled one while the push was under way. A change
+    /// of the stream leaves the entry of such a push to the look that has it, so the look reads
+    /// the stream once more before it says that the push failed, and hands the SET over. A SET
+    /// the receiver refused is given up all the same: the receiver has seen it (RFC 8935,
+    /// section 2.3).
+    async fn unless_polled_now(&self, entry: &SsfOutboxEntry, pushed: Push) -> Push {
+        if !matches!(pushed, Push::Failed(_) | Push::Deferred(..)) {
+            return pushed;
+        }
+        match self.find(&entry.stream_id).await {
+            Ok(Some(stream)) if !stream.is_push() => Push::NoLongerPushed,
+            Ok(_) => pushed,
+            // not known: put off without an attempt counted, as the attempt that would be
+            // counted may be the last one of a SET that is to be fetched. Not by what the store
+            // said, which is kept with the entry
+            Err(_) => Push::Deferred(
+                Self::HAND_OVER_DELAY,
+                "the push failed and the stream could not be read".to_owned(),
+            ),
+        }
     }
 
     /// The push itself, in the span of its observation.

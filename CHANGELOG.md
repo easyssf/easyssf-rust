@@ -358,7 +358,8 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   of a SET another instance has by now changes nothing (`SsfOutboxEntry::claim`;
   `SsfOutboxStore::update` takes the claim). A SET that is being pushed when its stream becomes
   a polled one stays with its push, and is delivered or handed over afterwards, not both
-  (`SsfOutboxStore::change_delivery` leaves what is held, `hand_over` takes it). A SET that is
+  (`SsfOutboxStore::change_delivery` leaves what is held, `hand_over` takes it); a push that
+  failed for a stream that is polled by now counts no attempt. A SET that is
   fetched waits and is kept for a time of its own (`outbox.poll`), and one that is pushed is
   given up after 3 days and no longer after a week, as in the Java library.
   What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an

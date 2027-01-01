@@ -318,7 +318,8 @@ the stream was changed while the SET was being queued, and it is handed over to 
 what else waits for the stream, or put off for 5 s while the streams are being changed or if
 that fails, without counting an attempt. A push that is under way when its stream becomes a
 polled one is finished first: if the receiver accepts the SET it is delivered and not offered
-to the poll as well, and if the push fails the SET is handed over with the next look at it.
+to the poll as well, and if the push fails the stream is read once more and the SET is handed
+over then, without an attempt counted; the same if the stream cannot be read just then.
 What a push says of a SET that was handed over meanwhile changes nothing. Delivery is at least
 once.
 

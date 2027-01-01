@@ -1462,7 +1462,7 @@ async fn hand_over_that_fails_costs_no_attempt_and_does_not_say_what_the_store_s
 /// After `setPublishedWhileItsStreamBecomesPolledIsPushedOrFetched` of the Java library. A push
 /// that is under way when its stream becomes a polled one is finished first: if the receiver
 /// accepts the SET it is delivered and not offered to the poll as well, and if the push fails
-/// the SET is handed over with the next look at it.
+/// the SET is handed over then, by the look that pushed it.
 #[tokio::test]
 async fn set_that_is_being_pushed_when_its_stream_becomes_polled_is_pushed_or_fetched_and_not_both() {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1498,6 +1498,8 @@ async fn set_that_is_being_pushed_when_its_stream_becomes_polled_is_pushed_or_fe
         let clock = TestClock::new();
         let mut settings = settings();
         settings.clock = clock.clock();
+        // the rules of a push are not for a SET that is to be fetched: not its last attempt
+        settings.outbox.max_attempts = 1;
         let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
             .http_client(receiver.clone())
             .outbox_store(Arc::new(InMemorySsfOutboxStore::new()))
@@ -1523,13 +1525,82 @@ async fn set_that_is_being_pushed_when_its_stream_becomes_polled_is_pushed_or_fe
             assert_eq!(pushed, [SsfOutboxStatus::Delivered]);
             assert!(!fetched().await.contains(&jti));
         } else {
-            // the push failed: it is the pusher's still, and handed over with the next look
-            assert_eq!((summary.retried, summary.given_up), (1, 0));
-            assert!(!fetched().await.contains(&jti));
-            clock.advance(Duration::from_secs(2));
-            let summary = transmitter.drain_now().await;
-            assert_eq!((summary.delivered, summary.given_up), (0, 0));
+            // the push failed: the look reads the stream once more before it says so, and
+            // hands the SET over; no attempt is counted, and the last one is not spent
+            assert_eq!((summary.retried, summary.given_up, summary.deferred), (0, 0, 1));
+            let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
+            let handed_over: Vec<_> = entries.iter().filter(|entry| entry.jti == jti).collect();
+            assert_eq!(
+                (handed_over[0].status, handed_over[0].attempts),
+                (SsfOutboxStatus::Pending, 0)
+            );
             assert!(fetched().await.contains(&jti));
         }
     }
+}
+
+/// After `failedPushOfAStreamThatCannotBeReadAfterwardsCostsNoAttempt` of the Java library.
+/// After a push that failed the stream is read once more, as it may be polled by now. If it
+/// cannot be read, the attempt is not counted: it might be the last one of a SET that is to be
+/// fetched.
+#[tokio::test]
+async fn failed_push_of_a_stream_that_cannot_be_read_afterwards_costs_no_attempt() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::SystemTime;
+
+    use easyssf_core::BoxError;
+    use easyssf_transmitter::{InMemorySsfStreamStore, SsfEventStream, SsfStreamStore};
+
+    /// Streams that cannot be read once a number of reads is used up.
+    struct Streams(InMemorySsfStreamStore, Arc<AtomicI32>);
+    #[async_trait::async_trait]
+    impl SsfStreamStore for Streams {
+        async fn find(&self, issuer: &str, stream_id: &str) -> Result<Option<SsfEventStream>, BoxError> {
+            if self.1.fetch_sub(1, Ordering::SeqCst) <= 0 {
+                return Err("jdbc:postgresql://db.internal/streams is away".into());
+            }
+            self.0.find(issuer, stream_id).await
+        }
+
+        async fn find_all(&self, issuer: &str) -> Result<Vec<SsfEventStream>, BoxError> {
+            self.0.find_all(issuer).await
+        }
+
+        async fn save(&self, issuer: &str, stream: &SsfEventStream) -> Result<(), BoxError> {
+            self.0.save(issuer, stream).await
+        }
+
+        async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError> {
+            self.0.touch(issuer, stream_id, at).await
+        }
+
+        async fn delete(&self, issuer: &str, stream_id: &str) -> Result<bool, BoxError> {
+            self.0.delete(issuer, stream_id).await
+        }
+    }
+
+    let receiver = PushReceiver::default().respond(SsfHttpResponse::new(503, ""));
+    let reads_left = Arc::new(AtomicI32::new(i32::MAX));
+    let mut settings = settings();
+    settings.outbox.max_attempts = 1;
+    let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(receiver.clone())
+        .stream_store(Streams(InMemorySsfStreamStore::new(), reads_left.clone()))
+        .build()
+        .unwrap();
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    // the stream of the SET is read, and cannot be read again after the push
+    reads_left.store(1, Ordering::SeqCst);
+    let summary = transmitter.drain_now().await;
+    reads_left.store(i32::MAX, Ordering::SeqCst);
+    assert_eq!(receiver.pushed(), 1);
+    assert_eq!((summary.given_up, summary.retried, summary.deferred), (0, 0, 1));
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
+    assert_eq!((entry.status, entry.attempts), (SsfOutboxStatus::Pending, 0));
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("the push failed and the stream could not be read")
+    );
 }
