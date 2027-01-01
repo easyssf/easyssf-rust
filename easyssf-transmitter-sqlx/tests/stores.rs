@@ -429,6 +429,7 @@ fn entry(id: &str, stream_id: &str, jti: &str, delivery: SsfDeliveryMethod, queu
         dead_letter_cause: None,
         generation: 2,
         carried: Default::default(),
+        claim: None,
         queued_at,
         settled_at: None,
     }
@@ -596,7 +597,7 @@ async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_
         // delivered, tried again later, and given up
         let now = clock.now();
         outbox
-            .update(ISSUER, "1", &SsfOutboxUpdate::Delivered { at: now })
+            .update(ISSUER, "1", None, &SsfOutboxUpdate::Delivered { at: now })
             .await
             .unwrap();
         let retry = SsfOutboxUpdate::Retry {
@@ -604,14 +605,14 @@ async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_
             next_attempt_at: now + Duration::from_secs(5),
             error: "503".to_owned(),
         };
-        outbox.update(ISSUER, "2", &retry).await.unwrap();
+        outbox.update(ISSUER, "2", None, &retry).await.unwrap();
         let given_up = SsfOutboxUpdate::GivenUp {
             cause: SsfDeadLetterCause::Refused,
             reason: "400 with\u{0} a NUL".to_owned(),
             attempts: 1,
             at: now,
         };
-        other_instance.update(ISSUER, "3", &given_up).await.unwrap();
+        other_instance.update(ISSUER, "3", None, &given_up).await.unwrap();
         let entries = outbox.entries(ISSUER, "s").await.unwrap();
         assert_eq!(entries[0].status, SsfOutboxStatus::Delivered, "{name}");
         assert_eq!(entries[0].settled_at, Some(now), "{name}");
@@ -630,7 +631,7 @@ async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_
         );
         assert_eq!(entries[2].last_error.as_deref(), Some("400 with a NUL"), "{name}");
         // what was settled is not changed by a late word of whoever had it
-        outbox.update(ISSUER, "1", &SsfOutboxUpdate::Held).await.unwrap();
+        outbox.update(ISSUER, "1", None, &SsfOutboxUpdate::Held).await.unwrap();
         assert_eq!(
             outbox.entries(ISSUER, "s").await.unwrap()[0].status,
             SsfOutboxStatus::Delivered,
@@ -732,9 +733,9 @@ async fn outbox_is_looked_at_and_put_right_by_whoever_operates_the_transmitter()
             at: clock.now(),
         };
         for id in ["1", "2"] {
-            outbox.update(ISSUER, id, &given_up).await.unwrap();
+            outbox.update(ISSUER, id, None, &given_up).await.unwrap();
         }
-        outbox.update(OTHER, "9", &given_up).await.unwrap();
+        outbox.update(OTHER, "9", None, &given_up).await.unwrap();
 
         let counts = outbox.count_by_status(ISSUER, SsfDeliveryMethod::Push).await.unwrap();
         assert_eq!(counts.get(&SsfOutboxStatus::DeadLetter), Some(&2), "{name}");
@@ -822,7 +823,7 @@ async fn what_waits_follows_its_stream() {
         let of_another = entry("9", "t", "a", SsfDeliveryMethod::Push, clock.now());
         outbox.enqueue_if_absent(ISSUER, &of_another).await.unwrap();
         outbox
-            .update(ISSUER, "3", &SsfOutboxUpdate::Delivered { at: clock.now() })
+            .update(ISSUER, "3", None, &SsfOutboxUpdate::Delivered { at: clock.now() })
             .await
             .unwrap();
 
@@ -838,9 +839,9 @@ async fn what_waits_follows_its_stream() {
             next_attempt_at: clock.now() + Duration::from_secs(60),
             error: "503".to_owned(),
         };
-        outbox.update(ISSUER, "2", &retry).await.unwrap();
+        outbox.update(ISSUER, "2", None, &retry).await.unwrap();
         outbox
-            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, clock.now())
             .await
             .unwrap();
         let entries = outbox.entries(ISSUER, "s").await.unwrap();
@@ -872,9 +873,77 @@ async fn what_waits_follows_its_stream() {
     }
 }
 
-/// After `entryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore` of the Java library.
+/// An instance that took a SET and did not get to it in time: another has it by now, and what
+/// the first says of it afterwards would undo what the other does.
 #[tokio::test]
-async fn entry_an_instance_holds_changes_its_delivery_as_well_and_is_not_that_instances_any_more() {
+async fn instance_whose_lease_ran_out_says_nothing_of_a_set_another_instance_has_by_now() {
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let (outbox, other_instance) = (stores.outbox(), stores.outbox());
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        let pushed = entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &pushed).await.unwrap();
+        let slow = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert!(slow[0].claim.is_some(), "{name}");
+        clock.advance(lease + Duration::from_secs(1));
+        let fast = other_instance
+            .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+            .await
+            .unwrap();
+        assert_eq!(fast.len(), 1, "{name}");
+        assert_ne!(fast[0].claim, slow[0].claim, "{name}");
+        for update in [
+            SsfOutboxUpdate::GivenUp {
+                cause: SsfDeadLetterCause::AttemptsExhausted,
+                reason: "down".to_owned(),
+                attempts: 9,
+                at: clock.now(),
+            },
+            SsfOutboxUpdate::Retry {
+                attempts: 3,
+                next_attempt_at: clock.now() + Duration::from_secs(600),
+                error: "down".to_owned(),
+            },
+            SsfOutboxUpdate::Held,
+            SsfOutboxUpdate::Delivered { at: clock.now() },
+        ] {
+            outbox
+                .update(ISSUER, "1", slow[0].claim.as_deref(), &update)
+                .await
+                .unwrap();
+            // and a claim nobody has
+            outbox.update(ISSUER, "1", Some("made-up"), &update).await.unwrap();
+        }
+        let entry = &outbox.entries(ISSUER, "s").await.unwrap()[0];
+        assert_eq!(
+            (entry.status, entry.attempts, entry.last_error.as_deref(), &entry.claim),
+            (SsfOutboxStatus::Pending, 0, None, &fast[0].claim),
+            "{name}"
+        );
+        // the one that has it says what became of it, and it is nobody's then
+        other_instance
+            .update(
+                ISSUER,
+                "1",
+                fast[0].claim.as_deref(),
+                &SsfOutboxUpdate::Delivered { at: clock.now() },
+            )
+            .await
+            .unwrap();
+        let entry = &outbox.entries(ISSUER, "s").await.unwrap()[0];
+        assert_eq!(
+            (entry.status, &entry.claim),
+            (SsfOutboxStatus::Delivered, &None),
+            "{name}"
+        );
+    }
+}
+
+/// After `entryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut` and
+/// `entryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore` of the Java library.
+#[tokio::test]
+async fn entry_an_instance_holds_keeps_its_delivery_when_its_stream_changes_and_is_handed_over_by_that_instance() {
     for (name, db) in databases().await.databases {
         let outbox = stores(&db).await.outbox();
         let clock = TestClock::new();
@@ -883,10 +952,57 @@ async fn entry_an_instance_holds_changes_its_delivery_as_well_and_is_not_that_in
         outbox.enqueue_if_absent(ISSUER, &pushed).await.unwrap();
         let held = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
         assert_eq!(held.len(), 1, "{name}");
+        let later = entry("2", "s", "b", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &later).await.unwrap();
+        // its stream changes: a push may be under way, so it stays with the instance that has
+        // it, and what that instance says of it counts
         outbox
-            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, clock.now())
             .await
             .unwrap();
+        assert_eq!(
+            outbox
+                .pending_polls(ISSUER, "s", 10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|entry| entry.jti.as_str())
+                .collect::<Vec<_>>(),
+            ["b"],
+            "{name}"
+        );
+        outbox
+            .update(
+                ISSUER,
+                "1",
+                held[0].claim.as_deref(),
+                &SsfOutboxUpdate::Retry {
+                    attempts: 1,
+                    next_attempt_at: clock.now(),
+                    error: "down".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outbox.entries(ISSUER, "s").await.unwrap()[0].attempts, 1, "{name}");
+        // one whose instance is gone, its claim run out, goes with the others
+        let held = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(held.len(), 1, "{name}");
+        clock.advance(lease + Duration::from_secs(1));
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, clock.now())
+            .await
+            .unwrap();
+        assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 2, "{name}");
+        // back, taken again, and handed over by the instance that has it
+        outbox.delete(ISSUER, &["2".to_owned()]).await.unwrap();
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Push, clock.now())
+            .await
+            .unwrap();
+        let held = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(held.len(), 1, "{name}");
+        outbox.hand_over(ISSUER, "s", SsfDeliveryMethod::Poll).await.unwrap();
         // what the instance says of it afterwards changes nothing
         for update in [
             SsfOutboxUpdate::Retry {
@@ -903,13 +1019,14 @@ async fn entry_an_instance_holds_changes_its_delivery_as_well_and_is_not_that_in
             },
             SsfOutboxUpdate::Delivered { at: clock.now() },
         ] {
-            outbox.update(ISSUER, "1", &update).await.unwrap();
+            outbox.update(ISSUER, "1", None, &update).await.unwrap();
         }
         let polled = outbox.pending_polls(ISSUER, "s", 10).await.unwrap();
         assert_eq!(polled.len(), 1, "{name}");
+        // as it was when it was handed over: what the push before said of it
         assert_eq!(
             (polled[0].next_attempt_at, polled[0].last_error.as_deref()),
-            (None, None),
+            (None, Some("down")),
             "{name}"
         );
         assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 1, "{name}");
@@ -933,8 +1050,27 @@ async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgo
             pending_max_age: Duration::from_secs(600),
             delivered_retention: Duration::from_secs(60),
             dead_letter_retention: Duration::from_secs(3600),
+            // what is fetched waits and is kept for longer
+            poll: easyssf_transmitter::SsfPollOutboxSettings {
+                pending_max_age: Duration::from_secs(6000),
+                delivered_retention: Duration::from_secs(6000),
+                dead_letter_retention: Duration::from_secs(36000),
+            },
             ..SsfOutboxSettings::default()
         };
+        for (id, jti) in [("7", "fetched"), ("8", "to-fetch")] {
+            let queued = entry(id, "polled", jti, SsfDeliveryMethod::Poll, clock.now());
+            outbox.enqueue_if_absent(ISSUER, &queued).await.unwrap();
+        }
+        let fetched = ["fetched".to_owned()];
+        assert_eq!(
+            outbox
+                .acknowledge(ISSUER, "polled", &fetched, clock.now())
+                .await
+                .unwrap(),
+            1,
+            "{name}"
+        );
         for (id, jti) in [("1", "delivered"), ("2", "waits")] {
             let queued = entry(id, "s", jti, SsfDeliveryMethod::Push, clock.now());
             outbox.enqueue_if_absent(ISSUER, &queued).await.unwrap();
@@ -942,7 +1078,7 @@ async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgo
         let of_another = entry("9", "s", "waits", SsfDeliveryMethod::Push, clock.now());
         outbox.enqueue_if_absent(OTHER, &of_another).await.unwrap();
         outbox
-            .update(ISSUER, "1", &SsfOutboxUpdate::Delivered { at: clock.now() })
+            .update(ISSUER, "1", None, &SsfOutboxUpdate::Delivered { at: clock.now() })
             .await
             .unwrap();
 
@@ -975,6 +1111,26 @@ async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgo
         clock.advance(Duration::from_secs(3601));
         outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
         assert!(outbox.entries(ISSUER, "s").await.unwrap().is_empty(), "{name}");
+        // all the while what is fetched was kept, by the times of its own
+        assert_eq!(
+            jtis(&outbox, "polled", SsfOutboxStatus::Delivered).await,
+            ["fetched"],
+            "{name}"
+        );
+        assert_eq!(
+            jtis(&outbox, "polled", SsfOutboxStatus::Pending).await,
+            ["to-fetch"],
+            "{name}"
+        );
+        clock.advance(Duration::from_secs(2000));
+        outbox.tidy(ISSUER, &settings, clock.now()).await.unwrap();
+        let polled = outbox.entries(ISSUER, "polled").await.unwrap();
+        assert_eq!(polled.len(), 1, "{name}");
+        assert_eq!(
+            (polled[0].jti.as_str(), polled[0].dead_letter_cause),
+            ("to-fetch", Some(SsfDeadLetterCause::PendingMaxAge)),
+            "{name}"
+        );
     }
 }
 

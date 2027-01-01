@@ -68,6 +68,10 @@ pub struct SsfOutboxEntry {
     /// the headers of W3C Trace Context for most. Empty if nothing is traced, see
     /// [`SsfTransmitterObservations::queued`](crate::SsfTransmitterObservations::queued).
     pub carried: std::collections::BTreeMap<String, String>,
+    /// What whoever took the SET to push it holds it by, see
+    /// [`SsfOutboxStore::claim_due_pushes`](crate::SsfOutboxStore::claim_due_pushes); `None` for
+    /// a SET nobody took. It is not the entry's own: a store sets it and nobody else does.
+    pub claim: Option<String>,
     /// When it was queued.
     pub queued_at: SystemTime,
     /// When it was delivered or given up.
@@ -89,6 +93,7 @@ impl SsfOutboxEntry {
         self.last_error = None;
         self.dead_letter_cause = None;
         self.settled_at = None;
+        self.claim = None;
     }
 }
 
@@ -125,8 +130,10 @@ pub enum SsfOutboxUpdate {
 }
 
 impl SsfOutboxUpdate {
-    /// Makes the entry what the update says.
+    /// Makes the entry what the update says, and nobody's: whoever had it said what became of
+    /// it.
     pub fn apply(&self, entry: &mut SsfOutboxEntry) {
+        entry.claim = None;
         match self {
             Self::Delivered { at } => {
                 entry.status = SsfOutboxStatus::Delivered;

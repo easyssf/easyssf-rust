@@ -108,6 +108,13 @@ client-id = "ops-client"
 [easyssf.transmitter.outbox]
 max-attempts = 4
 backoff = ["2s", "10s", "1m"]
+# claim-lease = "5m"                         pending-max-age = "3d"
+# delivered-retention = "1h"                 dead-letter-retention = "7d"
+
+# what a receiver fetches waits and is kept for longer
+[easyssf.transmitter.outbox.poll]
+# pending-max-age = "7d"                     delivered-retention = "1h"
+# dead-letter-retention = "14d"
 
 [easyssf.transmitter.oauth2]
 # audiences = ["ssf-api"]                    introspection-cache-duration = "30s"
@@ -285,7 +292,14 @@ is answered with 409, to be tried again.
 A signed SET is written into the outbox for its stream, and an entry is in one of four states:
 `Pending` (waits to be pushed, or fetched with the next poll), `Held` (its stream is paused),
 `Delivered` (kept for an hour so that the same SET is not queued twice) and `DeadLetter` (given
-up, kept for a week for whoever operates the transmitter, with the cause).
+up, kept for a week for whoever operates the transmitter, with the cause). A SET that waits
+longer than `pending_max_age` is given up: 3 days for one that is pushed, and a week for one
+that is fetched, which is kept for two weeks once it is given up (`outbox.poll`).
+
+A look through the outbox takes the SETs that are due with a claim, for `claim_lease` (5
+minutes, longer than a push may take). What it says of a SET holds only while the SET is still
+held by that claim: if the lease ran out and another instance took the SET, or its stream
+changed meanwhile, the entry is left as the other has it (`SsfOutboxStore::update`).
 
 A look through the outbox pushes one SET per request, the SETs of one stream in the order they
 were queued. It runs when a SET is queued and every five seconds (`start()`), or when the
@@ -301,9 +315,12 @@ application calls `drain_now()`.
 After a failure the other SETs of that stream are left for the next look. A SET whose stream is
 gone or disabled is given up as orphaned. A SET whose stream is polled by now is not given up:
 the stream was changed while the SET was being queued, and it is handed over to the poll with
-what else waits for the stream, or put off for 5 s while the streams are being changed or if that fails, without counting an
-attempt. What a
-push says of a SET that was handed over meanwhile changes nothing. Delivery is at least once.
+what else waits for the stream, or put off for 5 s while the streams are being changed or if
+that fails, without counting an attempt. A push that is under way when its stream becomes a
+polled one is finished first: if the receiver accepts the SET it is delivered and not offered
+to the poll as well, and if the push fails the SET is handed over with the next look at it.
+What a push says of a SET that was handed over meanwhile changes nothing. Delivery is at least
+once.
 
 A poll is answered at once, also with `returnImmediately: false`. The whole request is read
 before any of it is acted on, so a request that is refused has acknowledged nothing. A SET the
@@ -507,6 +524,9 @@ own stream, is not behind the endpoints:
   `reconcile_streams()`.
 - No authorization server of its own: a receiver is known by a token or is the client of one
   that is named.
+- SETs are pushed one after another by the instance that claimed them: no pushes to several
+  streams at the same time, and no share of a batch for each stream
+  (`delivery-concurrency`, `parallel`, `per-stream-batch-size` of the Java library).
 - No nonce for DPoP proofs, as in the Java library.
 - A failed push is tried again by the clock, not by the order: SETs may arrive out of order after
   a failure.

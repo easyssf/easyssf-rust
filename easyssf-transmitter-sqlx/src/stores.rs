@@ -491,7 +491,7 @@ pub struct SqlSsfOutboxStore {
 }
 
 const OUTBOX_COLUMNS: &str = "ID, KIND, OWNER_NAME, CORRELATION_ID, ENTRY_TYPE, STATUS, PAYLOAD, METADATA, ATTEMPTS, \
-                              NEXT_ATTEMPT_AT, LAST_ERROR, DEAD_LETTER_CAUSE, CREATED_AT, SETTLED_AT";
+                              NEXT_ATTEMPT_AT, LAST_ERROR, DEAD_LETTER_CAUSE, CREATED_AT, SETTLED_AT, CLAIM_TOKEN";
 
 /// The statuses of a SET that still waits.
 const WAITS: &str = "('PENDING', 'HELD')";
@@ -551,9 +551,41 @@ impl SqlSsfOutboxStore {
             dead_letter_cause: row.string(11).as_deref().and_then(SsfDeadLetterCause::from_value),
             generation,
             carried,
+            claim: row.string(14),
             queued_at: time_of_millis(row.i64(12).unwrap_or_default()),
             settled_at: row.i64(13).map(time_of_millis),
         })
+    }
+
+    /// What waits for a stream under another delivery method goes the way of the stream; what
+    /// somebody holds at `held_at` is left, if a time is given.
+    async fn move_to(
+        &self,
+        issuer: &str,
+        stream_id: &str,
+        delivery: SsfDeliveryMethod,
+        held_at: Option<SystemTime>,
+    ) -> Result<(), BoxError> {
+        let free = match held_at {
+            Some(_) => " AND (CLAIM_TOKEN IS NULL OR CLAIMED_UNTIL <= ?)",
+            None => "",
+        };
+        let sql = format!(
+            "UPDATE {} SET KIND = ?, ATTEMPTS = 0, NEXT_ATTEMPT_AT = 0, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL \
+             WHERE ISSUER_KEY = ? AND OWNER_KEY = ? AND KIND <> ? AND STATUS IN {WAITS}{free}",
+            self.table
+        );
+        let mut args: Vec<SsfSqlValue> = vec![
+            kind(delivery).into(),
+            key(&[issuer]).into(),
+            key(&[stream_id]).into(),
+            kind(delivery).into(),
+        ];
+        if let Some(now) = held_at {
+            args.push(millis(now).into());
+        }
+        self.db.update(&sql, &args).await?;
+        Ok(())
     }
 
     async fn select(
@@ -744,7 +776,13 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         self.select("CLAIM_TOKEN = ?", None, &[token.into()]).await
     }
 
-    async fn update(&self, _issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError> {
+    async fn update(
+        &self,
+        _issuer: &str,
+        id: &str,
+        claim: Option<&str>,
+        update: &SsfOutboxUpdate,
+    ) -> Result<(), BoxError> {
         // given back with it, and only an entry that still waits to be pushed: one that is polled
         // by now is not the pusher's any more
         let (set, mut args): (&str, Vec<SsfSqlValue>) = match update {
@@ -780,11 +818,20 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
                 ],
             ),
         };
+        // and only one that is still held by the claim it was taken with, where one is told
+        let held = match claim {
+            Some(_) => " AND CLAIM_TOKEN = ?",
+            None => "",
+        };
         let sql = format!(
-            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND KIND = 'push' AND STATUS IN {WAITS}",
+            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND KIND = 'push' AND STATUS IN \
+             {WAITS}{held}",
             self.table
         );
         args.push(id.into());
+        if let Some(claim) = claim {
+            args.push(claim.into());
+        }
         self.db.update(&sql, &args).await?;
         Ok(())
     }
@@ -893,20 +940,13 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         issuer: &str,
         stream_id: &str,
         delivery: SsfDeliveryMethod,
+        now: SystemTime,
     ) -> Result<(), BoxError> {
-        let sql = format!(
-            "UPDATE {} SET KIND = ?, ATTEMPTS = 0, NEXT_ATTEMPT_AT = 0, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL \
-             WHERE ISSUER_KEY = ? AND OWNER_KEY = ? AND KIND <> ? AND STATUS IN {WAITS}",
-            self.table
-        );
-        let args = [
-            kind(delivery).into(),
-            key(&[issuer]).into(),
-            key(&[stream_id]).into(),
-            kind(delivery).into(),
-        ];
-        self.db.update(&sql, &args).await?;
-        Ok(())
+        self.move_to(issuer, stream_id, delivery, Some(now)).await
+    }
+
+    async fn hand_over(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod) -> Result<(), BoxError> {
+        self.move_to(issuer, stream_id, delivery, None).await
     }
 
     async fn tidy(&self, issuer: &str, settings: &SsfOutboxSettings, now: SystemTime) -> Result<(), BoxError> {
@@ -915,30 +955,36 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         let issuer_key = key(&[issuer]);
         let give_up = format!(
             "UPDATE {} SET STATUS = 'DEAD_LETTER', DEAD_LETTER_CAUSE = ?, SETTLED_AT = ?, CLAIM_TOKEN = NULL, \
-             CLAIMED_UNTIL = NULL WHERE ISSUER_KEY = ? AND STATUS IN {WAITS} AND CREATED_AT < ?",
+             CLAIMED_UNTIL = NULL WHERE ISSUER_KEY = ? AND KIND = ? AND STATUS IN {WAITS} AND CREATED_AT < ?",
             self.table
         );
-        let args = [
-            SsfDeadLetterCause::PendingMaxAge.value().into(),
-            now.into(),
-            issuer_key.as_str().into(),
-            before(settings.pending_max_age).into(),
-        ];
-        self.db.update(&give_up, &args).await?;
         let forget = format!(
-            "DELETE FROM {} WHERE ISSUER_KEY = ? AND STATUS = ? AND SETTLED_AT < ?",
+            "DELETE FROM {} WHERE ISSUER_KEY = ? AND KIND = ? AND STATUS = ? AND SETTLED_AT < ?",
             self.table
         );
-        for (status, retention) in [
-            (SsfOutboxStatus::Delivered, settings.delivered_retention),
-            (SsfOutboxStatus::DeadLetter, settings.dead_letter_retention),
-        ] {
+        // what is fetched waits and is kept for another time than what is pushed
+        for delivery in [SsfDeliveryMethod::Push, SsfDeliveryMethod::Poll] {
+            let (pending_max_age, delivered_retention, dead_letter_retention) = settings.retention(delivery);
             let args = [
+                SsfDeadLetterCause::PendingMaxAge.value().into(),
+                now.into(),
                 issuer_key.as_str().into(),
-                status.value().into(),
-                before(retention).into(),
+                kind(delivery).into(),
+                before(pending_max_age).into(),
             ];
-            self.db.update(&forget, &args).await?;
+            self.db.update(&give_up, &args).await?;
+            for (status, retention) in [
+                (SsfOutboxStatus::Delivered, delivered_retention),
+                (SsfOutboxStatus::DeadLetter, dead_letter_retention),
+            ] {
+                let args = [
+                    issuer_key.as_str().into(),
+                    kind(delivery).into(),
+                    status.value().into(),
+                    before(retention).into(),
+                ];
+                self.db.update(&forget, &args).await?;
+            }
         }
         Ok(())
     }

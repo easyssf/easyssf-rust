@@ -520,7 +520,7 @@ impl SsfTransmitter {
     /// instance: that is no attempt to push either.
     async fn hand_over(&self, stream_id: &str) -> bool {
         let handed_over = match tokio::time::timeout(Self::HAND_OVER_LOCK_WAIT, self.lock_streams()).await {
-            Ok(Ok(_changing)) => self.reconcile(stream_id).await,
+            Ok(Ok(_changing)) => self.reconcile(stream_id, true).await,
             Ok(Err(error)) => Err(error),
             Err(_) => return false,
         };
@@ -1489,6 +1489,14 @@ impl SsfTransmitter {
     /// itself are left alone: this is called for every change of the stream, and the event that
     /// says so may not have been fetched yet.
     async fn stream_changed(&self, stream: &SsfEventStream) -> Result<(), SsfTransmitterError> {
+        self.put_right(stream, false).await
+    }
+
+    /// `held` for the entries somebody took to push going the way of the stream as well: for
+    /// the look through the outbox that found one of its own to be of a stream that is not
+    /// pushed to any more. For a change of the stream they stay, as a push may be under way
+    /// for them.
+    async fn put_right(&self, stream: &SsfEventStream, held: bool) -> Result<(), SsfTransmitterError> {
         let outbox = &self.inner.outbox;
         let issuer = self.issuer();
         let independent = self.independent_for(stream).await?;
@@ -1497,7 +1505,14 @@ impl SsfTransmitter {
         } else {
             SsfDeliveryMethod::Poll
         };
-        outbox.change_delivery(issuer, stream.stream_id(), delivery).await?;
+        match held {
+            true => outbox.hand_over(issuer, stream.stream_id(), delivery).await?,
+            false => {
+                outbox
+                    .change_delivery(issuer, stream.stream_id(), delivery, self.now())
+                    .await?
+            }
+        }
         match stream.state() {
             SsfStreamState::Disabled => outbox.discard_queued(issuer, stream.stream_id(), &independent).await?,
             SsfStreamState::Paused => outbox.hold(issuer, stream.stream_id(), &independent).await?,
@@ -1951,6 +1966,7 @@ impl SsfTransmitter {
             dead_letter_cause: None,
             generation: stream.generation(),
             carried,
+            claim: None,
             queued_at: now,
             settled_at: None,
         };
@@ -1990,13 +2006,13 @@ impl SsfTransmitter {
         match tokio::time::timeout(Self::STREAM_LOCK_WAIT, self.lock_streams()).await {
             Ok(changing) => {
                 let _changing = changing?;
-                self.reconcile(&stream_id).await
+                self.reconcile(&stream_id, false).await
             }
             Err(_) => {
                 let transmitter = self.clone();
                 tokio::spawn(async move {
                     let reconciled = match transmitter.lock_streams().await {
-                        Ok(_changing) => transmitter.reconcile(&stream_id).await,
+                        Ok(_changing) => transmitter.reconcile(&stream_id, false).await,
                         Err(error) => Err(error),
                     };
                     if let Err(error) = reconciled {
@@ -2010,9 +2026,9 @@ impl SsfTransmitter {
 
     /// Puts right what waits for a stream, by the stream as it is now. Called with the streams
     /// locked.
-    async fn reconcile(&self, stream_id: &str) -> Result<(), SsfTransmitterError> {
+    async fn reconcile(&self, stream_id: &str, held: bool) -> Result<(), SsfTransmitterError> {
         match self.find(stream_id).await? {
-            Some(stream) => self.stream_changed(&stream).await,
+            Some(stream) => self.put_right(&stream, held).await,
             // deleted: nothing waits for it
             None => Ok(self.inner.outbox.discard_queued(self.issuer(), stream_id, &[]).await?),
         }
@@ -2204,7 +2220,7 @@ impl SsfTransmitter {
         let mut failed: HashSet<String> = HashSet::new();
         // a SET this instance has for longer than a push and its bookkeeping take is one it
         // did not get to: another instance may have it then
-        let lease = settings.push_timeout * 2 + Duration::from_secs(30);
+        let lease = settings.claim_lease;
         for entry in outbox
             .claim_due_pushes(issuer, self.now(), settings.batch_size, lease)
             .await?
@@ -2307,7 +2323,9 @@ impl SsfTransmitter {
                     }
                 }
             };
-            outbox.update(issuer, &entry.id, &update).await?;
+            outbox
+                .update(issuer, &entry.id, entry.claim.as_deref(), &update)
+                .await?;
         }
         Ok(())
     }

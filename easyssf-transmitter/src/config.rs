@@ -537,6 +537,27 @@ pub struct SsfOutboxConfig {
     /// How long a SET that was given up is kept.
     #[serde(with = "humantime_serde::option")]
     pub dead_letter_retention: Option<Duration>,
+    /// How long an instance may hold the SETs it took before another instance takes them;
+    /// longer than a push takes.
+    #[serde(with = "humantime_serde::option")]
+    pub claim_lease: Option<Duration>,
+    /// How long the SETs of a stream that is polled are kept.
+    pub poll: SsfPollOutboxConfig,
+}
+
+/// How long the SETs a receiver fetches are kept, at `easyssf.transmitter.outbox.poll`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct SsfPollOutboxConfig {
+    /// How long a SET may wait to be fetched before it is given up.
+    #[serde(with = "humantime_serde::option")]
+    pub pending_max_age: Option<Duration>,
+    /// How long a SET that was acknowledged is kept.
+    #[serde(with = "humantime_serde::option")]
+    pub delivered_retention: Option<Duration>,
+    /// How long a SET that was given up is kept.
+    #[serde(with = "humantime_serde::option")]
+    pub dead_letter_retention: Option<Duration>,
 }
 
 /// What holds for the receivers that are OAuth 2.0 clients, at `easyssf.transmitter.oauth2`.
@@ -675,6 +696,16 @@ impl SsfTransmitterConfig {
         set(&mut settings.outbox.pending_max_age, outbox.pending_max_age);
         set(&mut settings.outbox.delivered_retention, outbox.delivered_retention);
         set(&mut settings.outbox.dead_letter_retention, outbox.dead_letter_retention);
+        set(&mut settings.outbox.claim_lease, outbox.claim_lease);
+        set(&mut settings.outbox.poll.pending_max_age, outbox.poll.pending_max_age);
+        set(
+            &mut settings.outbox.poll.delivered_retention,
+            outbox.poll.delivered_retention,
+        );
+        set(
+            &mut settings.outbox.poll.dead_letter_retention,
+            outbox.poll.dead_letter_retention,
+        );
         if !outbox.backoff.is_empty() {
             settings.outbox.backoff = outbox.backoff.clone();
         }

@@ -823,6 +823,11 @@ fn settings_are_those_of_the_library_unless_the_configuration_says_otherwise() {
         pending-max-age = "1d"
         delivered-retention = "5m"
         dead-letter-retention = "2d"
+        claim-lease = "90s"
+        [outbox.poll]
+        pending-max-age = "2d"
+        delivered-retention = "10m"
+        dead-letter-retention = "4d"
         "#,
     )
     .to_settings()
@@ -855,6 +860,20 @@ fn settings_are_those_of_the_library_unless_the_configuration_says_otherwise() {
     assert_eq!(settings.outbox.pending_max_age, seconds(24 * 3600));
     assert_eq!(settings.outbox.delivered_retention, seconds(300));
     assert_eq!(settings.outbox.dead_letter_retention, seconds(2 * 24 * 3600));
+    assert_eq!(settings.outbox.claim_lease, seconds(90));
+    assert_eq!(settings.outbox.poll.pending_max_age, seconds(2 * 24 * 3600));
+    assert_eq!(settings.outbox.poll.delivered_retention, seconds(600));
+    assert_eq!(settings.outbox.poll.dead_letter_retention, seconds(4 * 24 * 3600));
+    // as the Java library has them: what is fetched waits longer than what is pushed
+    assert_eq!(defaults.outbox.claim_lease, seconds(300));
+    assert_eq!(defaults.outbox.pending_max_age, seconds(3 * 24 * 3600));
+    assert_eq!(defaults.outbox.poll.pending_max_age, seconds(7 * 24 * 3600));
+    assert_eq!(defaults.outbox.poll.dead_letter_retention, seconds(14 * 24 * 3600));
+    // another instance would take a SET that is still being pushed
+    let refused = config("issuer = \"https://tx.example\"\n[outbox]\nclaim-lease = \"10s\"")
+        .to_settings()
+        .unwrap_err();
+    assert!(refused.message().contains("claim lease"), "{refused}");
 }
 
 #[tokio::test]

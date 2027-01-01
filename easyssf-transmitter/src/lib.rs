@@ -110,7 +110,9 @@ pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxU
 pub use push::{SsfHeaderPushAuthorizer, SsfPushAuthorizer, SsfPushContext};
 pub use registration::{InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore};
 pub use registry::{SsfTransmitterResolver, SsfTransmitters, SsfTransmittersEndpoints};
-pub use settings::{Clock, SsfDefaultSubjects, SsfInactivityAction, SsfOutboxSettings, SsfTransmitterSettings};
+pub use settings::{
+    Clock, SsfDefaultSubjects, SsfInactivityAction, SsfOutboxSettings, SsfPollOutboxSettings, SsfTransmitterSettings,
+};
 pub use signer::{JwtSsfSetSigner, SsfSetSigner};
 pub use store::{
     InMemorySsfOutboxStore, InMemorySsfStreamStore, InMemorySsfStreamSubjectStore, SsfOutboxStore, SsfStreamStore,

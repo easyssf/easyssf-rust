@@ -1146,7 +1146,12 @@ async fn polled_stream_with_a_set_to_push(
     )
     .await;
     outbox
-        .change_delivery(ISSUER, &stream_id, easyssf_core::SsfDeliveryMethod::Push)
+        .change_delivery(
+            ISSUER,
+            &stream_id,
+            easyssf_core::SsfDeliveryMethod::Push,
+            std::time::SystemTime::now(),
+        )
         .await
         .unwrap();
     (stream_id, jti)
@@ -1245,7 +1250,12 @@ async fn set_queued_for_a_stream_that_is_polled_now_and_paused_is_held_for_the_p
         use easyssf_transmitter::SsfOutboxStore;
         outbox.release(ISSUER, &stream_id).await.unwrap();
         outbox
-            .change_delivery(ISSUER, &stream_id, easyssf_core::SsfDeliveryMethod::Push)
+            .change_delivery(
+                ISSUER,
+                &stream_id,
+                easyssf_core::SsfDeliveryMethod::Push,
+                std::time::SystemTime::now(),
+            )
             .await
             .unwrap();
     }
@@ -1257,9 +1267,10 @@ async fn set_queued_for_a_stream_that_is_polled_now_and_paused_is_held_for_the_p
     assert_eq!(waiting[0].status, SsfOutboxStatus::Held);
 }
 
-/// After `entryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore` of the Java library.
+/// After `entryATickHoldsKeepsItsKindWhenItsStreamChangesUntilTheClaimHasRunOut` and
+/// `entryATickHoldsIsHandedOverAndIsNotThatTicksAnyMore` of the Java library.
 #[tokio::test]
-async fn entry_a_look_holds_changes_its_delivery_as_well_and_is_not_that_looks_any_more() {
+async fn entry_a_look_holds_keeps_its_delivery_when_its_stream_changes_and_is_handed_over_by_that_look() {
     use easyssf_core::SsfDeliveryMethod;
     use easyssf_transmitter::{SsfOutboxEntry, SsfOutboxStore, SsfOutboxUpdate};
     let outbox = easyssf_transmitter::InMemorySsfOutboxStore::new();
@@ -1278,16 +1289,32 @@ async fn entry_a_look_holds_changes_its_delivery_as_well_and_is_not_that_looks_a
         dead_letter_cause: None,
         generation: 1,
         carried: Default::default(),
+        claim: None,
         queued_at: now,
         settled_at: None,
     };
     outbox.enqueue_if_absent(ISSUER, &entry).await.unwrap();
     let lease = Duration::from_secs(30);
     assert_eq!(outbox.claim_due_pushes(ISSUER, now, 10, lease).await.unwrap().len(), 1);
+    // its stream changes: a push may be under way, so it stays with the look that has it
     outbox
-        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, now)
         .await
         .unwrap();
+    assert!(outbox.pending_polls(ISSUER, "s", 10).await.unwrap().is_empty());
+    // until its claim has run out
+    outbox
+        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, now + lease)
+        .await
+        .unwrap();
+    assert_eq!(outbox.pending_polls(ISSUER, "s", 10).await.unwrap().len(), 1);
+    outbox
+        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Push, now + lease)
+        .await
+        .unwrap();
+    assert_eq!(outbox.claim_due_pushes(ISSUER, now, 10, lease).await.unwrap().len(), 1);
+    // the look that has it hands it over, and it is not that look's any more
+    outbox.hand_over(ISSUER, "s", SsfDeliveryMethod::Poll).await.unwrap();
     // what the look says of it afterwards changes nothing
     for update in [
         SsfOutboxUpdate::Retry {
@@ -1304,7 +1331,7 @@ async fn entry_a_look_holds_changes_its_delivery_as_well_and_is_not_that_looks_a
         },
         SsfOutboxUpdate::Delivered { at: now },
     ] {
-        outbox.update(ISSUER, "1", &update).await.unwrap();
+        outbox.update(ISSUER, "1", None, &update).await.unwrap();
     }
     let polled = outbox.pending_polls(ISSUER, "s", 10).await.unwrap();
     assert_eq!(polled.len(), 1);
@@ -1319,6 +1346,40 @@ async fn entry_a_look_holds_changes_its_delivery_as_well_and_is_not_that_looks_a
             .unwrap()
             .is_empty()
     );
+}
+
+/// What was taken to be pushed and is taken again is held by who took it last: what one who
+/// took it before says of it changes nothing.
+#[tokio::test]
+async fn look_that_was_overtaken_says_nothing_of_a_set_another_look_has_by_now() {
+    use easyssf_transmitter::{SsfOutboxStore, SsfOutboxUpdate};
+    let receiver = PushReceiver::accepting();
+    let outbox = std::sync::Arc::new(easyssf_transmitter::InMemorySsfOutboxStore::new());
+    let clock = TestClock::new();
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transmitter = transmitter_handing_over(&receiver, &outbox, &clock, &busy);
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    let now = clock.clock()();
+    let lease = Duration::from_secs(30);
+    let first = outbox.claim_due_pushes(ISSUER, now, 10, lease).await.unwrap();
+    let second = outbox.claim_due_pushes(ISSUER, now, 10, lease).await.unwrap();
+    assert!(first[0].claim.is_some());
+    assert_ne!(first[0].claim, second[0].claim);
+    let given_up = SsfOutboxUpdate::GivenUp {
+        cause: SsfDeadLetterCause::AttemptsExhausted,
+        reason: "down".to_owned(),
+        attempts: 9,
+        at: now,
+    };
+    for claim in [first[0].claim.as_deref(), Some("made-up")] {
+        outbox.update(ISSUER, &first[0].id, claim, &given_up).await.unwrap();
+    }
+    assert_eq!(statuses(&transmitter, &stream_id).await, [SsfOutboxStatus::Pending]);
+    // the look of the transmitter has it then, and says what became of it
+    assert_eq!(transmitter.drain_now().await.delivered, 1);
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
+    assert_eq!((entry.status, &entry.claim), (SsfOutboxStatus::Delivered, &None));
 }
 
 /// After `failedHandOverDoesNotSpendTheLastPushAttempt` and `handOverThatFailsCostsNoAttempt`
@@ -1396,4 +1457,79 @@ async fn hand_over_that_fails_costs_no_attempt_and_does_not_say_what_the_store_s
         jtis(&poll(&endpoints(&transmitter), &stream_id, json!({})).await),
         [jti]
     );
+}
+
+/// After `setPublishedWhileItsStreamBecomesPolledIsPushedOrFetched` of the Java library. A push
+/// that is under way when its stream becomes a polled one is finished first: if the receiver
+/// accepts the SET it is delivered and not offered to the poll as well, and if the push fails
+/// the SET is handed over with the next look at it.
+#[tokio::test]
+async fn set_that_is_being_pushed_when_its_stream_becomes_polled_is_pushed_or_fetched_and_not_both() {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use easyssf_core::BoxError;
+    use easyssf_core::http::{SsfHttpClient, SsfHttpRequest};
+    use easyssf_transmitter::{InMemorySsfOutboxStore, SsfTransmitterEndpoints};
+
+    /// A receiver whose stream becomes a polled one while it is pushed to.
+    #[derive(Clone, Default)]
+    struct ChangingItsMind {
+        endpoints: Arc<OnceLock<(SsfTransmitterEndpoints, String)>>,
+        answers: Arc<Mutex<Vec<u16>>>,
+    }
+    #[async_trait::async_trait]
+    impl SsfHttpClient for ChangingItsMind {
+        async fn execute(&self, _request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+            let (endpoints, stream_id) = self.endpoints.get().unwrap();
+            call(
+                endpoints,
+                "PATCH",
+                "/streams",
+                Some(json!({ "stream_id": stream_id, "delivery": poll_delivery() })),
+            )
+            .await;
+            Ok(SsfHttpResponse::new(self.answers.lock().unwrap().remove(0), ""))
+        }
+    }
+
+    for (answer, delivered) in [(202, true), (503, false)] {
+        let receiver = ChangingItsMind::default();
+        receiver.answers.lock().unwrap().push(answer);
+        let clock = TestClock::new();
+        let mut settings = settings();
+        settings.clock = clock.clock();
+        let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+            .http_client(receiver.clone())
+            .outbox_store(Arc::new(InMemorySsfOutboxStore::new()))
+            .build()
+            .unwrap();
+        let endpoints = endpoints(&transmitter);
+        let stream_id = create_stream(&endpoints, push_delivery()).await;
+        let _ = receiver.endpoints.set((endpoints.clone(), stream_id.clone()));
+        let jti = publish(&transmitter).await;
+        let summary = transmitter.drain_now().await;
+        let fetched = || async { jtis(&poll(&endpoints, &stream_id, json!({})).await) };
+        if delivered {
+            // noted when the push was over, and not there to be fetched as well
+            assert_eq!(summary.delivered, 1);
+            let pushed: Vec<_> = transmitter
+                .outbox_entries(&stream_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.jti == jti)
+                .map(|entry| entry.status)
+                .collect();
+            assert_eq!(pushed, [SsfOutboxStatus::Delivered]);
+            assert!(!fetched().await.contains(&jti));
+        } else {
+            // the push failed: it is the pusher's still, and handed over with the next look
+            assert_eq!((summary.retried, summary.given_up), (1, 0));
+            assert!(!fetched().await.contains(&jti));
+            clock.advance(Duration::from_secs(2));
+            let summary = transmitter.drain_now().await;
+            assert_eq!((summary.delivered, summary.given_up), (0, 0));
+            assert!(fetched().await.contains(&jti));
+        }
+    }
 }

@@ -67,16 +67,47 @@ pub struct SsfOutboxSettings {
     pub max_retry_after: Duration,
     /// The most entries one look through the outbox pushes. 100 by default.
     pub batch_size: usize,
-    /// How long a SET may wait to be pushed or fetched before it is given up. A week by default.
+    /// How long a SET may wait to be pushed before it is given up; longer than the backoff
+    /// takes. 3 days by default.
     pub pending_max_age: Duration,
-    /// How long a delivered SET is kept, so that the same SET is not queued twice. An hour by
-    /// default.
+    /// How long a SET that was pushed is kept, so that the same SET is not queued twice. An hour
+    /// by default.
     pub delivered_retention: Duration,
-    /// How long a SET that was given up is kept for whoever operates the transmitter. A week by
-    /// default.
+    /// How long a SET that was to be pushed and was given up is kept for whoever operates the
+    /// transmitter. A week by default.
     pub dead_letter_retention: Duration,
     /// How long a push may take, the response included. 10 seconds by default.
     pub push_timeout: Duration,
+    /// How long an instance may hold the SETs it took before another instance takes them;
+    /// longer than a push takes. 5 minutes by default.
+    pub claim_lease: Duration,
+    /// How long the SETs of a stream that is polled are kept.
+    pub poll: SsfPollOutboxSettings,
+}
+
+/// How long the SETs a receiver fetches are kept: a receiver that polls comes when it likes, so
+/// they wait longer than the ones that are pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsfPollOutboxSettings {
+    /// How long a SET may wait to be fetched before it is given up. A week by default.
+    pub pending_max_age: Duration,
+    /// How long a SET that was acknowledged is kept, so that the same SET is not queued twice.
+    /// An hour by default.
+    pub delivered_retention: Duration,
+    /// How long a SET that was given up is kept for whoever operates the transmitter. Two
+    /// weeks by default.
+    pub dead_letter_retention: Duration,
+}
+
+impl Default for SsfPollOutboxSettings {
+    fn default() -> Self {
+        let days = |days: u64| Duration::from_secs(days * 24 * 3600);
+        Self {
+            pending_max_age: days(7),
+            delivered_retention: Duration::from_secs(3600),
+            dead_letter_retention: days(14),
+        }
+    }
 }
 
 impl Default for SsfOutboxSettings {
@@ -97,15 +128,34 @@ impl Default for SsfOutboxSettings {
             ],
             max_retry_after: seconds(3600),
             batch_size: 100,
-            pending_max_age: seconds(7 * 24 * 3600),
+            pending_max_age: seconds(3 * 24 * 3600),
             delivered_retention: seconds(3600),
             dead_letter_retention: seconds(7 * 24 * 3600),
             push_timeout: seconds(10),
+            claim_lease: seconds(300),
+            poll: SsfPollOutboxSettings::default(),
         }
     }
 }
 
 impl SsfOutboxSettings {
+    /// How long a SET that is delivered in the given way may wait, how long it is kept once it
+    /// is delivered and how long once it is given up.
+    pub fn retention(&self, delivery: easyssf_core::SsfDeliveryMethod) -> (Duration, Duration, Duration) {
+        match delivery {
+            easyssf_core::SsfDeliveryMethod::Push => (
+                self.pending_max_age,
+                self.delivered_retention,
+                self.dead_letter_retention,
+            ),
+            easyssf_core::SsfDeliveryMethod::Poll => (
+                self.poll.pending_max_age,
+                self.poll.delivered_retention,
+                self.poll.dead_letter_retention,
+            ),
+        }
+    }
+
     /// How long a push waits after the given number of failed attempts.
     pub fn delay_after(&self, attempts: u32) -> Duration {
         let index = (attempts.max(1) as usize - 1).min(self.backoff.len().saturating_sub(1));
@@ -266,6 +316,10 @@ impl SsfTransmitterSettings {
             .any(|pattern| !pattern.starts_with("http://"))
         {
             return Err("An insecure push endpoint pattern is one for http URLs".to_owned());
+        }
+        if self.outbox.claim_lease <= self.outbox.push_timeout {
+            // another instance would take a SET while this one still pushes it
+            return Err("The claim lease of the outbox must be longer than a push may take".to_owned());
         }
         if self.delivery_methods.is_empty() {
             return Err("The transmitter must offer a delivery method".to_owned());

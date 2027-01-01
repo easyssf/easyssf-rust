@@ -104,7 +104,8 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
 
     /// The SETs that are due to be pushed, the oldest first, for whoever asks to push them: a
     /// store that several instances of an application share hands each SET to one of them, for
-    /// `lease` at most, after which another may have it.
+    /// `lease` at most, after which another may have it. Each comes with the
+    /// [`claim`](SsfOutboxEntry::claim) it is held by, which [`update`](Self::update) is told.
     async fn claim_due_pushes(
         &self,
         issuer: &str,
@@ -116,7 +117,19 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
     /// Notes what became of a push, for an entry that still waits to be pushed; one that was
     /// settled or dropped meanwhile is left as it is, and so is one that is polled by now: its
     /// stream changed while it was being pushed, and it is not the pusher's any more.
-    async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
+    ///
+    /// `claim` is what the entry was [taken](Self::claim_due_pushes) with: an entry that is
+    /// held by another claim by now, or by none, is left as it is. Its lease ran out and another
+    /// instance has it, or its stream changed; what this one says of it would undo what the
+    /// other does. Without a claim whoever operates the store says what became of an entry,
+    /// whoever has it.
+    async fn update(
+        &self,
+        issuer: &str,
+        id: &str,
+        claim: Option<&str>,
+        update: &SsfOutboxUpdate,
+    ) -> Result<(), BoxError>;
 
     /// Drops entries, and says how many there were.
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
@@ -156,9 +169,24 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
     async fn discard_queued(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
 
     /// What waits for a stream goes the way the stream is delivered now, counted from its first
-    /// attempt again.
-    async fn change_delivery(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod)
-    -> Result<(), BoxError>;
+    /// attempt again. An entry somebody [took](Self::claim_due_pushes) and still holds at `now`
+    /// stays as it is and its holder's: a push that is under way is noted when it is over, and
+    /// the SET is not delivered a second time the other way. If the push fails, the look
+    /// through the outbox finds the entry for a stream that is not pushed to any more and
+    /// [hands it over](Self::hand_over).
+    async fn change_delivery(
+        &self,
+        issuer: &str,
+        stream_id: &str,
+        delivery: SsfDeliveryMethod,
+        now: SystemTime,
+    ) -> Result<(), BoxError>;
+
+    /// What waits for a stream goes the way the stream is delivered now as
+    /// [`change_delivery`](Self::change_delivery) has it, the entries somebody holds included,
+    /// which are nobody's afterwards: for the one that holds an entry and finds that it is not
+    /// its to deliver.
+    async fn hand_over(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod) -> Result<(), BoxError>;
 
     /// Gives up what waited longer than [`SsfOutboxSettings::pending_max_age`] and forgets what
     /// was settled long enough ago.
@@ -304,6 +332,8 @@ impl SsfStreamSubjectStore for InMemorySsfStreamSubjectStore {
 pub struct InMemorySsfOutboxStore {
     /// By issuer, in the order they were queued in.
     entries: Mutex<HashMap<String, Vec<SsfOutboxEntry>>>,
+    /// Until when a claim holds, by the claim.
+    leases: Mutex<HashMap<String, SystemTime>>,
 }
 
 impl InMemorySsfOutboxStore {
@@ -314,6 +344,26 @@ impl InMemorySsfOutboxStore {
 
     fn with<T>(&self, issuer: &str, act: impl FnOnce(&mut Vec<SsfOutboxEntry>) -> T) -> T {
         act(lock(&self.entries).entry(issuer.to_owned()).or_default())
+    }
+
+    /// What waits for a stream under another delivery method goes the way of the stream; what
+    /// somebody holds at `held_at` is left, if a time is given.
+    fn move_to(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod, held_at: Option<SystemTime>) {
+        let leases = lock(&self.leases).clone();
+        let held = |entry: &SsfOutboxEntry| {
+            let until = entry.claim.as_ref().and_then(|claim| leases.get(claim));
+            matches!((held_at, until), (Some(now), Some(until)) if *until > now)
+        };
+        self.with(issuer, |entries| {
+            for entry in entries.iter_mut() {
+                if entry.stream_id == stream_id && entry.waits() && entry.delivery != delivery && !held(entry) {
+                    entry.delivery = delivery;
+                    entry.claim = None;
+                    entry.attempts = 0;
+                    entry.next_attempt_at = None;
+                }
+            }
+        });
     }
 }
 
@@ -429,26 +479,46 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         issuer: &str,
         now: SystemTime,
         limit: usize,
-        _lease: Duration,
+        lease: Duration,
     ) -> Result<Vec<SsfOutboxEntry>, BoxError> {
+        // one process: nobody else pushes, so that a SET is not kept from who asks again. The
+        // claim it gets says who asked last, and what one who asked before says changes nothing
+        let claim = uuid::Uuid::new_v4().to_string();
+        {
+            let mut leases = lock(&self.leases);
+            leases.retain(|_, until| *until > now);
+            leases.insert(claim.clone(), now + lease);
+        }
         Ok(self.with(issuer, |entries| {
             entries
-                .iter()
+                .iter_mut()
                 .filter(|entry| {
                     entry.delivery == SsfDeliveryMethod::Push
                         && entry.status == SsfOutboxStatus::Pending
                         && entry.next_attempt_at.is_none_or(|at| at <= now)
                 })
                 .take(limit)
-                .cloned()
+                .map(|entry| {
+                    entry.claim = Some(claim.clone());
+                    entry.clone()
+                })
                 .collect()
         }))
     }
 
-    async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError> {
+    async fn update(
+        &self,
+        issuer: &str,
+        id: &str,
+        claim: Option<&str>,
+        update: &SsfOutboxUpdate,
+    ) -> Result<(), BoxError> {
         self.with(issuer, |entries| {
             let pushed = |entry: &&mut SsfOutboxEntry| {
-                entry.id == id && entry.waits() && entry.delivery == SsfDeliveryMethod::Push
+                entry.id == id
+                    && entry.waits()
+                    && entry.delivery == SsfDeliveryMethod::Push
+                    && claim.is_none_or(|claim| entry.claim.as_deref() == Some(claim))
             };
             if let Some(entry) = entries.iter_mut().find(pushed) {
                 update.apply(entry);
@@ -520,6 +590,7 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
                     && entry.status == SsfOutboxStatus::Pending
                     && !except.contains(&entry.event_type.as_str())
                 {
+                    entry.claim = None;
                     entry.status = SsfOutboxStatus::Held;
                 }
             }
@@ -552,16 +623,14 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         issuer: &str,
         stream_id: &str,
         delivery: SsfDeliveryMethod,
+        now: SystemTime,
     ) -> Result<(), BoxError> {
-        self.with(issuer, |entries| {
-            for entry in entries.iter_mut() {
-                if entry.stream_id == stream_id && entry.waits() && entry.delivery != delivery {
-                    entry.delivery = delivery;
-                    entry.attempts = 0;
-                    entry.next_attempt_at = None;
-                }
-            }
-        });
+        self.move_to(issuer, stream_id, delivery, Some(now));
+        Ok(())
+    }
+
+    async fn hand_over(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod) -> Result<(), BoxError> {
+        self.move_to(issuer, stream_id, delivery, None);
         Ok(())
     }
 
@@ -569,16 +638,21 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         let older = |since: SystemTime, age| now.duration_since(since).is_ok_and(|waited| waited > age);
         self.with(issuer, |entries| {
             for entry in entries.iter_mut() {
-                if entry.waits() && older(entry.queued_at, settings.pending_max_age) {
+                let (pending_max_age, ..) = settings.retention(entry.delivery);
+                if entry.waits() && older(entry.queued_at, pending_max_age) {
+                    entry.claim = None;
                     entry.status = SsfOutboxStatus::DeadLetter;
                     entry.dead_letter_cause = Some(SsfDeadLetterCause::PendingMaxAge);
                     entry.settled_at = Some(now);
                 }
             }
-            entries.retain(|entry| match (entry.status, entry.settled_at) {
-                (SsfOutboxStatus::Delivered, Some(at)) => !older(at, settings.delivered_retention),
-                (SsfOutboxStatus::DeadLetter, Some(at)) => !older(at, settings.dead_letter_retention),
-                _ => true,
+            entries.retain(|entry| {
+                let (_, delivered_retention, dead_letter_retention) = settings.retention(entry.delivery);
+                match (entry.status, entry.settled_at) {
+                    (SsfOutboxStatus::Delivered, Some(at)) => !older(at, delivered_retention),
+                    (SsfOutboxStatus::DeadLetter, Some(at)) => !older(at, dead_letter_retention),
+                    _ => true,
+                }
             });
         });
         Ok(())
@@ -628,7 +702,7 @@ forward!(SsfOutboxStore {
     async fn pending_polls(&self, issuer: &str, stream_id: &str, limit: usize) -> Result<Vec<SsfOutboxEntry>, BoxError>;
     async fn count_pending_polls(&self, issuer: &str, stream_id: &str) -> Result<usize, BoxError>;
     async fn claim_due_pushes(&self, issuer: &str, now: SystemTime, limit: usize, lease: Duration) -> Result<Vec<SsfOutboxEntry>, BoxError>;
-    async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
+    async fn update(&self, issuer: &str, id: &str, claim: Option<&str>, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
     async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError>;
     async fn count_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError>;
@@ -637,7 +711,8 @@ forward!(SsfOutboxStore {
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
     async fn release(&self, issuer: &str, stream_id: &str) -> Result<(), BoxError>;
     async fn discard_queued(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
-    async fn change_delivery(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod) -> Result<(), BoxError>;
+    async fn change_delivery(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod, now: SystemTime) -> Result<(), BoxError>;
+    async fn hand_over(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod) -> Result<(), BoxError>;
     async fn tidy(&self, issuer: &str, settings: &SsfOutboxSettings, now: SystemTime) -> Result<(), BoxError>;
 });
 
