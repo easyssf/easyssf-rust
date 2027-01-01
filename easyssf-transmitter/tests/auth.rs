@@ -549,3 +549,72 @@ async fn metadata_of_an_authorization_server_is_read_over_https_or_where_it_is_a
             .is_ok()
     );
 }
+
+/// An authorization server names its scopes and the client of its tokens in its own way: what
+/// the default reads is not read then.
+#[tokio::test]
+async fn scopes_and_the_claims_of_the_client_are_the_ones_that_are_named() {
+    let key = TestSigningKey::generate_ec(TestCurve::P384, "as-key");
+    assert!(
+        JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key))
+            .with_scopes("", "ssf.read")
+            .is_err()
+    );
+    assert!(
+        JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key))
+            .with_scopes("ssf.manage", "ssf.read ssf.poll")
+            .is_err()
+    );
+    let authenticator = JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key))
+        .with_scopes("signals:admin", "signals:read")
+        .unwrap()
+        .with_client_id_claims(vec!["cid".to_owned(), "appid".to_owned()]);
+    // the client is not read from a claim that is not named
+    assert_eq!(
+        authenticate(&authenticator, &token(&key, &claims(|_| {}))).await,
+        SsfAuthentication::Rejected
+    );
+    let of = |scope: &str, client_claim: &str| {
+        token(
+            &key,
+            &claims(|c| {
+                c.remove("client_id");
+                c.insert(client_claim.into(), json!("receiver-client"));
+                c.insert("scope".into(), json!(scope));
+            }),
+        )
+    };
+    // the scopes of the default allow nothing
+    assert_eq!(
+        authenticate(&authenticator, &of("ssf.manage ssf.read", "cid")).await,
+        authenticated(SsfReceiverAccess::None)
+    );
+    assert_eq!(
+        authenticate(&authenticator, &of("signals:read", "appid")).await,
+        authenticated(SsfReceiverAccess::Read)
+    );
+    assert_eq!(
+        authenticate(&authenticator, &of("signals:admin signals:read", "cid")).await,
+        authenticated(SsfReceiverAccess::Manage)
+    );
+    // the first that is there, and one that is blank is not there
+    let both = token(
+        &key,
+        &claims(|c| {
+            c.remove("client_id");
+            c.insert("cid".into(), json!(" "));
+            c.insert("appid".into(), json!("receiver-client"));
+            c.insert("scope".into(), json!("signals:admin"));
+        }),
+    );
+    assert_eq!(
+        authenticate(&authenticator, &both).await,
+        authenticated(SsfReceiverAccess::Manage)
+    );
+    // no claims named: the default
+    let default = JwtSsfReceiverAuthenticator::new(AUTHORIZATION_SERVER, keys(&key)).with_client_id_claims(Vec::new());
+    assert_eq!(
+        authenticate(&default, &token(&key, &claims(|_| {}))).await,
+        authenticated(SsfReceiverAccess::Manage)
+    );
+}

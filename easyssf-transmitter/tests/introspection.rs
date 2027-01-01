@@ -410,3 +410,33 @@ async fn client_authenticates_with_an_assertion_signed_with_its_secret_where_tha
     assert!(!jti.is_empty());
     assert_ne!(jti, assertion(&form(&requests[1]))["jti"].as_str().unwrap());
 }
+
+#[tokio::test]
+async fn scopes_and_the_members_of_the_client_are_the_ones_that_are_named() {
+    let server = Scripted::answering(active(|_| {}));
+    assert!(authenticator(&server).with_scopes("ssf.manage", " ").is_err());
+    let named = authenticator(&server)
+        .with_scopes("signals:admin", "signals:read")
+        .unwrap()
+        .with_client_id_claims(vec!["cid".to_owned()]);
+    // the client under a member that is not named
+    assert_eq!(authenticate(&named, "Bearer opaque").await, SsfAuthentication::Rejected);
+    // the scopes of the default allow nothing
+    server.answer(Some(active(|c| {
+        c.remove("client_id");
+        c.insert("cid".into(), json!("acme-client"));
+    })));
+    assert_eq!(
+        authenticate(&named, "Bearer opaque").await,
+        acme(SsfReceiverAccess::None)
+    );
+    server.answer(Some(active(|c| {
+        c.remove("client_id");
+        c.insert("cid".into(), json!("acme-client"));
+        c.insert("scope".into(), json!("signals:read"));
+    })));
+    assert_eq!(
+        authenticate(&named, "Bearer opaque").await,
+        acme(SsfReceiverAccess::Read)
+    );
+}

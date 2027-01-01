@@ -121,7 +121,7 @@ fn key_the_configuration_does_not_know_is_refused() {
         "issuer = \"https://tx.example\"\n[jdbc]\ninitialize-schema = true",
         "issuer = \"https://tx.example\"\n[receivers.acme]\naccess-tokens = \"t\"",
         "issuer = \"https://tx.example\"\n[receivers.acme.introspection]\nassertion-audience = \"x\"",
-        "issuer = \"https://tx.example\"\n[oauth2]\nmanage-scope = \"ssf.admin\"",
+        "issuer = \"https://tx.example\"\n[oauth2]\nmanage-scopes = \"ssf.admin\"",
         "issuer = \"https://tx.example\"\n[outbox]\nmax-attempt = 3",
         "issuer = \"https://tx.example\"\n[endpoints.cors]\nenable = false",
         "issuer = \"https://tx.example\"\ninactivity-action = \"forget\"",
@@ -516,6 +516,72 @@ async fn client_of_one_authorization_server_is_not_the_receiver_that_is_a_client
     assert_eq!(
         authenticate(&by_hand, &acme).await,
         authenticated("acme", SsfReceiverAccess::Read)
+    );
+}
+
+/// A scope with white space is two scopes, and an empty one is none: no token would have it, and
+/// nobody would be let in without anybody being told why.
+#[test]
+fn scope_no_token_can_have_and_a_claim_without_a_name_are_refused() {
+    for (setting, key) in [
+        ("manage-scope = \"\"", "oauth2.manage-scope"),
+        ("manage-scope = \"ssf.manage ssf.read\"", "oauth2.manage-scope"),
+        ("read-scope = \" \"", "oauth2.read-scope"),
+        ("client-id-claims = [\"cid\", \"\"]", "oauth2.client-id-claims"),
+    ] {
+        let refused = refused_authenticator(&format!(
+            "issuer = \"{ISSUER}\"\n[oauth2]\n{setting}\n[receivers.acme]\nissuer-uri = \"{LOGIN}\"\nclient-id = \"acme-client\""
+        ));
+        assert_eq!(refused.property(), format!("easyssf.transmitter.{key}"), "{setting}");
+    }
+}
+
+/// An authorization server that names the scopes and the client of its tokens in its own way.
+#[tokio::test]
+async fn scopes_and_the_claims_of_the_client_are_the_ones_the_configuration_names() {
+    let login = TestSigningKey::generate_ec(TestCurve::P384, "login-key");
+    let http = Documents::default().with(
+        "https://login.example/realms/demo/keys",
+        json!({ "keys": [login.public_jwk()] }),
+    );
+    let config = config(&format!(
+        r#"
+        issuer = "{ISSUER}"
+        [oauth2]
+        manage-scope = "signals:admin"
+        read-scope = "signals:read"
+        client-id-claims = ["cid"]
+        [receivers.acme]
+        issuer-uri = "{LOGIN}"
+        jwk-set-uri = "{LOGIN}/keys"
+        client-id = "acme-client"
+        "#
+    ));
+    let authenticator = config.authenticator(no_registrations(), Arc::new(http)).unwrap();
+    let token = |client_claim: &str, scope: &str| {
+        let claims = object(json!({
+            "iss": LOGIN, "sub": "acme-client", client_claim: "acme-client", "aud": ISSUER, "iat": now(),
+            "exp": now() + 300, "scope": scope
+        }));
+        TestTransmitter::sign(&login, Some("at+jwt"), &claims)
+    };
+    // the client under a claim that is not named is nobody's token
+    assert_eq!(
+        authenticate(&*authenticator, &token("client_id", "signals:admin")).await,
+        SsfAuthentication::Rejected
+    );
+    // the scopes of the default allow nothing
+    assert_eq!(
+        authenticate(&*authenticator, &token("cid", "ssf.manage ssf.read")).await,
+        authenticated("acme", SsfReceiverAccess::None)
+    );
+    assert_eq!(
+        authenticate(&*authenticator, &token("cid", "signals:read")).await,
+        authenticated("acme", SsfReceiverAccess::Read)
+    );
+    assert_eq!(
+        authenticate(&*authenticator, &token("cid", "openid signals:admin")).await,
+        authenticated("acme", SsfReceiverAccess::Manage)
     );
 }
 

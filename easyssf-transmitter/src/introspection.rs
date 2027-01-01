@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::auth::{
-    JwtSsfReceiverAuthenticator, SsfAuthentication, SsfAuthenticationRequest, SsfReceiverAuthenticator, access_of,
-    allows_url, is_of_the_client,
+    JwtSsfReceiverAuthenticator, SsfAccessScopes, SsfAuthentication, SsfAuthenticationRequest,
+    SsfReceiverAuthenticator, allows_url, client_id_claims, client_of, is_of_the_client,
 };
 use crate::dpop::SsfDpopProofVerifier;
 use crate::registration::SsfReceiverRegistrationStore;
@@ -266,6 +266,8 @@ pub struct IntrospectionSsfReceiverAuthenticator {
     introspector: Arc<dyn SsfTokenIntrospector>,
     audiences: Vec<String>,
     own_token_claims: Vec<(String, String)>,
+    scopes: SsfAccessScopes,
+    client_id_claims: Vec<String>,
     client_credentials_only: bool,
     cache_duration: Duration,
     cache: Mutex<HashMap<String, Answer>>,
@@ -298,6 +300,8 @@ impl IntrospectionSsfReceiverAuthenticator {
             introspector: Arc::new(introspector),
             audiences: Vec::new(),
             own_token_claims: vec![("sub".to_owned(), "{client_id}".to_owned())],
+            scopes: SsfAccessScopes::default(),
+            client_id_claims: client_id_claims(Vec::new()),
             client_credentials_only: true,
             cache_duration: Duration::ZERO,
             cache: Mutex::new(HashMap::new()),
@@ -320,6 +324,25 @@ impl IntrospectionSsfReceiverAuthenticator {
     /// introspection response.
     pub fn with_own_token_claims(mut self, claims: Vec<(String, String)>) -> Self {
         self.own_token_claims = claims;
+        self
+    }
+
+    /// The scope that allows everything and the one that allows reading and polling, see
+    /// [`JwtSsfReceiverAuthenticator::with_scopes`].
+    ///
+    /// # Errors
+    ///
+    /// If one is empty or has white space.
+    pub fn with_scopes(mut self, manage: &str, read: &str) -> Result<Self, String> {
+        self.scopes = SsfAccessScopes::new(manage, read)?;
+        Ok(self)
+    }
+
+    /// The members of the response the client of a token is read from, the first that is there.
+    /// `client_id` (RFC 7662, section 2.2) and `azp` by default, which an empty list means as
+    /// well.
+    pub fn with_client_id_claims(mut self, claims: Vec<String>) -> Self {
+        self.client_id_claims = client_id_claims(claims);
         self
     }
 
@@ -463,10 +486,7 @@ impl SsfReceiverAuthenticator for IntrospectionSsfReceiverAuthenticator {
         if !for_the_transmitter {
             return SsfAuthentication::Rejected;
         }
-        let client_id = ["client_id", "azp"]
-            .iter()
-            .find_map(|name| claims.get(*name).and_then(Value::as_str))
-            .filter(|client_id| !client_id.trim().is_empty());
+        let client_id = client_of(&claims, &self.client_id_claims);
         let Some((client_id, receiver)) =
             client_id.and_then(|client_id| self.receivers.get(client_id).map(|receiver| (client_id, receiver)))
         else {
@@ -480,7 +500,7 @@ impl SsfReceiverAuthenticator for IntrospectionSsfReceiverAuthenticator {
         {
             return SsfAuthentication::Rejected;
         }
-        let access = access_of(&claims);
+        let access = self.scopes.access_of(&claims);
         // a client identifier is unique for its authorization server only: the receiver is the
         // one that was named with this client, and its registration is found by its name
         let registered = match &self.registrations {

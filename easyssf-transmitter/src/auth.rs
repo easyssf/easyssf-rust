@@ -285,6 +285,8 @@ pub struct JwtSsfReceiverAuthenticator {
     keys: AccessTokenKeys,
     audiences: Vec<String>,
     own_token_claims: Vec<(String, String)>,
+    scopes: SsfAccessScopes,
+    client_id_claims: Vec<String>,
     client_credentials_only: bool,
     dpop_proof_verifier: Option<Arc<dyn SsfDpopProofVerifier>>,
     registrations: Option<Arc<dyn SsfReceiverRegistrationStore>>,
@@ -429,6 +431,8 @@ impl JwtSsfReceiverAuthenticator {
             keys,
             audiences: Vec::new(),
             own_token_claims: vec![("sub".to_owned(), "{client_id}".to_owned())],
+            scopes: SsfAccessScopes::default(),
+            client_id_claims: client_id_claims(Vec::new()),
             client_credentials_only: true,
             dpop_proof_verifier: None,
             registrations: None,
@@ -589,6 +593,27 @@ impl JwtSsfReceiverAuthenticator {
         self
     }
 
+    /// The scope that allows everything and the one that allows reading and polling, where an
+    /// authorization server names them otherwise than `ssf.manage` and `ssf.read` (CAEP
+    /// Interoperability Profile 1.0, section 2.7). A token with the scopes of the default allows
+    /// nothing then.
+    ///
+    /// # Errors
+    ///
+    /// If one is empty or has white space, which no scope has (RFC 6749, section 3.3): no token
+    /// would ever have it.
+    pub fn with_scopes(mut self, manage: &str, read: &str) -> Result<Self, String> {
+        self.scopes = SsfAccessScopes::new(manage, read)?;
+        Ok(self)
+    }
+
+    /// The claims the client of a token is read from, the first that is there. `client_id`
+    /// (RFC 9068, section 2.2) and `azp` by default, which an empty list means as well.
+    pub fn with_client_id_claims(mut self, claims: Vec<String>) -> Self {
+        self.client_id_claims = client_id_claims(claims);
+        self
+    }
+
     async fn keys(&self, refresh: bool) -> Option<JwkSet> {
         let (http, location, cached) = match &self.keys {
             AccessTokenKeys::Fixed(keys) => return Some(keys.clone()),
@@ -697,13 +722,13 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
         if !expected {
             return SsfAuthentication::Rejected;
         }
-        let Some(client_id) = string("client_id").or_else(|| string("azp")) else {
+        let Some(client_id) = client_of(&claims, &self.client_id_claims) else {
             return SsfAuthentication::Rejected;
         };
         if self.client_credentials_only && !is_of_the_client(&claims, client_id, &self.own_token_claims) {
             return SsfAuthentication::Rejected;
         }
-        let access = access_of(&claims);
+        let access = self.scopes.access_of(&claims);
         if let Some(receivers) = &self.receivers {
             // the client of another authorization server with the same identifier is not here
             let Some(receiver) = receivers.get(client_id) else {
@@ -759,21 +784,74 @@ impl SsfReceiverAuthenticator for JwtSsfReceiverAuthenticator {
     }
 }
 
-/// What the scopes of a token allow (`scope` or `scp`): `ssf.manage` for everything, `ssf.read`
-/// for reading and polling, nothing otherwise.
-pub(crate) fn access_of(claims: &Map<String, Value>) -> SsfReceiverAccess {
-    let scopes: Vec<&str> = match claims.get("scope").or_else(|| claims.get("scp")) {
-        Some(Value::String(scopes)) => scopes.split_whitespace().collect(),
-        Some(Value::Array(scopes)) => scopes.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    };
-    if scopes.contains(&SsfReceiverAccess::MANAGE_SCOPE) {
-        SsfReceiverAccess::Manage
-    } else if scopes.contains(&SsfReceiverAccess::READ_SCOPE) {
-        SsfReceiverAccess::Read
-    } else {
-        SsfReceiverAccess::None
+/// The scopes an access token has to have: one for everything, one for reading and polling.
+#[derive(Debug, Clone)]
+pub(crate) struct SsfAccessScopes {
+    manage: String,
+    read: String,
+}
+
+impl Default for SsfAccessScopes {
+    fn default() -> Self {
+        Self {
+            manage: SsfReceiverAccess::MANAGE_SCOPE.to_owned(),
+            read: SsfReceiverAccess::READ_SCOPE.to_owned(),
+        }
     }
+}
+
+impl SsfAccessScopes {
+    /// RFC 6749, section 3.3: a scope is a token without white space.
+    pub(crate) fn new(manage: &str, read: &str) -> Result<Self, String> {
+        Self::check(manage)?;
+        Self::check(read)?;
+        Ok(Self {
+            manage: manage.to_owned(),
+            read: read.to_owned(),
+        })
+    }
+
+    /// Whether a text is a scope a token can have.
+    pub(crate) fn check(scope: &str) -> Result<(), String> {
+        match scope.is_empty() || scope.contains(char::is_whitespace) {
+            true => Err("A scope must not be empty and has no white space".to_owned()),
+            false => Ok(()),
+        }
+    }
+
+    /// What the scopes of a token allow (`scope` or `scp`): everything, reading and polling,
+    /// or nothing.
+    pub(crate) fn access_of(&self, claims: &Map<String, Value>) -> SsfReceiverAccess {
+        let scopes: Vec<&str> = match claims.get("scope").or_else(|| claims.get("scp")) {
+            Some(Value::String(scopes)) => scopes.split_whitespace().collect(),
+            Some(Value::Array(scopes)) => scopes.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if scopes.contains(&self.manage.as_str()) {
+            SsfReceiverAccess::Manage
+        } else if scopes.contains(&self.read.as_str()) {
+            SsfReceiverAccess::Read
+        } else {
+            SsfReceiverAccess::None
+        }
+    }
+}
+
+/// The claims the client of a token is read from: the ones that are named, `client_id` and
+/// `azp` for none.
+pub(crate) fn client_id_claims(named: Vec<String>) -> Vec<String> {
+    match named.is_empty() {
+        true => vec!["client_id".to_owned(), "azp".to_owned()],
+        false => named,
+    }
+}
+
+/// The client a token was issued to, from the first of the claims that is there.
+pub(crate) fn client_of<'a>(claims: &'a Map<String, Value>, names: &[String]) -> Option<&'a str> {
+    names
+        .iter()
+        .filter_map(|name| claims.get(name).and_then(Value::as_str))
+        .find(|client_id| !client_id.trim().is_empty())
 }
 
 /// Whether a token shows that its client got it for itself: one of the claims has the value it

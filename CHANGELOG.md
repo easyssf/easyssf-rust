@@ -349,6 +349,9 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   A SET that waits to be pushed for a stream that is polled by now is handed over to the poll
   and not given up as orphaned, and what a push says of an entry of the outbox that is polled
   meanwhile changes nothing (`SsfOutboxStore::update`).
+  An authorization server that names its scopes or the client of its tokens in its own way is
+  told (`with_scopes`, `with_client_id_claims`, `oauth2.manage-scope`, `read-scope`,
+  `client-id-claims`).
   What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an
   HTTP client or a store said: a push that failed is kept in the outbox by what an
   `SsfHttpError` says, a SET that is refused by its error code if it is a known one and without

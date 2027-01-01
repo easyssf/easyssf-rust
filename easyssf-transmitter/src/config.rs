@@ -37,9 +37,7 @@
 //! misspelled, or one the Java starter has and this transmitter has not, would otherwise look as
 //! if it held. What is not here: `signing` (the application hands the transmitter its signer),
 //! `jdbc` (the stores are applied by `easyssf-transmitter-sqlx`), `administration`,
-//! `authorization-server`, `metrics`, `observations`, `public-push-endpoints-only`, the scopes and
-//! client identifier claims of `oauth2`, and `client-registration` and `trace-propagation` of a
-//! receiver.
+//! `authorization-server`, `metrics`, `observations`, and `client-registration` of a receiver.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -55,8 +53,8 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::auth::{
-    AnyOfSsfReceiverAuthenticator, FixedTokenSsfReceiverAuthenticator, JwtSsfReceiverAuthenticator, SsfReceiverAccess,
-    SsfReceiverAuthenticator, allows_url,
+    AnyOfSsfReceiverAuthenticator, FixedTokenSsfReceiverAuthenticator, JwtSsfReceiverAuthenticator, SsfAccessScopes,
+    SsfReceiverAccess, SsfReceiverAuthenticator, allows_url,
 };
 use crate::dpop::JwtSsfDpopProofVerifier;
 use crate::endpoints::SsfTransmitterEndpoints;
@@ -529,6 +527,16 @@ pub struct SsfOutboxConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
 pub struct SsfTransmitterOAuth2Config {
+    /// The scope of an access token that allows everything: also to create, change and delete
+    /// streams and to ask for verification (CAEP Interoperability Profile 1.0, section 2.7).
+    /// `ssf.manage` by default.
+    pub manage_scope: Option<String>,
+    /// The scope of an access token that allows to read the configuration and the status of
+    /// streams, and to poll them. `ssf.read` by default.
+    pub read_scope: Option<String>,
+    /// The claims the client of an access token is read from, the first that is there. Empty
+    /// for `client_id` and `azp`.
+    pub client_id_claims: Vec<String>,
     /// Whether only a token a client got for itself is taken, one of the client credentials
     /// grant. On by default.
     pub client_credentials_only: Option<bool>,
@@ -941,6 +949,23 @@ impl SsfTransmitterConfig {
         }
         let dpop_proofs = Arc::new(JwtSsfDpopProofVerifier::new());
         let own_token_claims = oauth2.client_token_claims.clone();
+        // as they are written: a scope that is set and empty is no scope, not the default
+        let scope = |set: &Option<String>, default: &str| set.clone().unwrap_or_else(|| default.to_owned());
+        let manage_scope = scope(&oauth2.manage_scope, SsfReceiverAccess::MANAGE_SCOPE);
+        let read_scope = scope(&oauth2.read_scope, SsfReceiverAccess::READ_SCOPE);
+        for (set, scope) in [
+            ("oauth2.manage-scope", &manage_scope),
+            ("oauth2.read-scope", &read_scope),
+        ] {
+            SsfAccessScopes::check(scope).map_err(|e| SsfTransmitterConfigError::at(Self::key(set), e))?;
+        }
+        let no_scope = |e: String| SsfTransmitterConfigError::at(Self::key("oauth2"), e);
+        if oauth2.client_id_claims.iter().any(|claim| claim.trim().is_empty()) {
+            return Err(SsfTransmitterConfigError::at(
+                Self::key("oauth2.client-id-claims"),
+                "A claim the client of an access token is read from has no name",
+            ));
+        }
         let tokens_of_users = oauth2.client_credentials_only == Some(false);
         for issuer in issuers {
             let clients = issuer.clients.iter().map(|(client, name)| (*client, *name));
@@ -986,7 +1011,10 @@ impl SsfTransmitterConfig {
                             .with_audiences(oauth2.audiences.clone())
                             .with_cache_duration(oauth2.introspection_cache_duration.unwrap_or_default())
                             .with_dpop_proof_verifier(dpop_proofs.clone())
-                            .with_receiver_registrations(registrations.clone());
+                            .with_receiver_registrations(registrations.clone())
+                            .with_client_id_claims(oauth2.client_id_claims.clone())
+                            .with_scopes(&manage_scope, &read_scope)
+                            .map_err(no_scope)?;
                     if !own_token_claims.is_empty() {
                         authenticator = authenticator.with_own_token_claims(own_token_claims.clone());
                     }
@@ -1036,7 +1064,10 @@ impl SsfTransmitterConfig {
                         .with_receivers(clients)
                         .with_audiences(oauth2.audiences.clone())
                         .with_dpop_proof_verifier(dpop_proofs.clone())
-                        .with_receiver_registrations(registrations.clone());
+                        .with_receiver_registrations(registrations.clone())
+                        .with_client_id_claims(oauth2.client_id_claims.clone())
+                        .with_scopes(&manage_scope, &read_scope)
+                        .map_err(no_scope)?;
                     if !own_token_claims.is_empty() {
                         authenticator = authenticator.with_own_token_claims(own_token_claims.clone());
                     }
