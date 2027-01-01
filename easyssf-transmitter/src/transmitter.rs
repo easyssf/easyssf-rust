@@ -145,7 +145,8 @@ pub struct SsfDrainSummary {
     pub delivered: usize,
     /// The push failed and is tried again.
     pub retried: usize,
-    /// The receiver asked to wait with `Retry-After`; no attempt is counted.
+    /// The SET was put off and no attempt is counted: the receiver asked to wait with
+    /// `Retry-After`, or the stream is polled by now and the SET is handed over to the poll.
     pub deferred: usize,
     /// The SET was given up.
     pub given_up: usize,
@@ -499,6 +500,34 @@ impl SsfTransmitter {
         Ok(StreamsLock {
             held: Some((self.inner.lock.clone(), name, holder, local)),
         })
+    }
+
+    /// How long a look through the outbox waits for the lock of the streams at most, to hand a
+    /// SET over to the poll. Not at all would do, were the lock not given back in the background.
+    const HAND_OVER_LOCK_WAIT: Duration = Duration::from_millis(200);
+
+    /// How long a SET of a stream that is polled by now is put off, if it could not be handed
+    /// over at once.
+    const HAND_OVER_DELAY: Duration = Duration::from_secs(5);
+
+    /// A look through the outbox found a SET that waits to be pushed for a stream that is polled
+    /// by now: the stream was changed while the SET was being queued, so that the change did not
+    /// see it, and the look came to it before its publisher looked at the stream again. What
+    /// waits for the stream is put right as for any change of it, under the lock the streams are
+    /// changed under and for the stream as it is then; the entry the look holds goes with the
+    /// others. If the lock is not to be had, somebody is changing a stream: the SET is put off
+    /// and the look comes here again. Returns whether it failed, a store that is away for
+    /// instance: that is no attempt to push either.
+    async fn hand_over(&self, stream_id: &str) -> bool {
+        let handed_over = match tokio::time::timeout(Self::HAND_OVER_LOCK_WAIT, self.lock_streams()).await {
+            Ok(Ok(_changing)) => self.reconcile(stream_id).await,
+            Ok(Err(error)) => Err(error),
+            Err(_) => return false,
+        };
+        if let Err(error) = &handed_over {
+            tracing::warn!(stream = stream_id, %error, "Could not hand a SET over to the poll");
+        }
+        handed_over.is_err()
     }
 
     fn secret_of<'a>(&'a self, receiver: &'a str, stream_id: &'a str) -> SsfSecretContext<'a> {
@@ -2217,6 +2246,22 @@ impl SsfTransmitter {
                     summary.held += 1;
                     SsfOutboxUpdate::Held
                 }
+                Push::NoLongerPushed => {
+                    // moved to the poll with what else waits for the stream, so that putting it
+                    // off changes nothing then; if it could not be moved, it is looked at again
+                    // not by what a store said if it failed: that is kept with the entry
+                    let error = match self.hand_over(&entry.stream_id).await {
+                        false => "the stream is polled now, the SET is handed over",
+                        true => "the stream is polled now, the SET could not be handed over",
+                    };
+                    summary.deferred += 1;
+                    metrics.pushed(issuer, receiver, SsfPushOutcome::Deferred, took);
+                    SsfOutboxUpdate::Retry {
+                        attempts: entry.attempts,
+                        next_attempt_at: now + Self::HAND_OVER_DELAY,
+                        error: error.to_owned(),
+                    }
+                }
                 Push::Deferred(wait, reason) => {
                     summary.deferred += 1;
                     metrics.pushed(issuer, receiver, SsfPushOutcome::Deferred, took);
@@ -2291,7 +2336,8 @@ impl SsfTransmitter {
             return orphaned("queued before the stream was disabled");
         }
         if !stream.is_push() {
-            return orphaned("the stream is not pushed to");
+            // not given up: the SET is one of the stream, which is polled by now
+            return Push::NoLongerPushed;
         }
         if !stream.is_enabled() && !about_status {
             return Push::Held;
@@ -2319,7 +2365,7 @@ impl SsfTransmitter {
         let outcome = match &pushed {
             Push::Delivered => "delivered",
             Push::GivenUp(..) => "dead_letter",
-            Push::Held | Push::Deferred(..) => "defer",
+            Push::Held | Push::Deferred(..) | Push::NoLongerPushed => "defer",
             Push::Failed(_) => "retry",
         };
         observations.pushed(&set, &span, outcome);
@@ -2701,6 +2747,8 @@ enum Push {
     GivenUp(SsfDeadLetterCause, String),
     /// The stream is paused.
     Held,
+    /// The stream is polled by now: the SET is handed over to the poll.
+    NoLongerPushed,
     /// The receiver asked to wait.
     Deferred(Duration, String),
     /// To be tried again.

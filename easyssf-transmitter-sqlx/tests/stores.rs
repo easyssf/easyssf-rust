@@ -872,6 +872,58 @@ async fn what_waits_follows_its_stream() {
     }
 }
 
+/// After `entryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore` of the Java library.
+#[tokio::test]
+async fn entry_an_instance_holds_changes_its_delivery_as_well_and_is_not_that_instances_any_more() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        let pushed = entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &pushed).await.unwrap();
+        let held = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(held.len(), 1, "{name}");
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+            .await
+            .unwrap();
+        // what the instance says of it afterwards changes nothing
+        for update in [
+            SsfOutboxUpdate::Retry {
+                attempts: 0,
+                next_attempt_at: clock.now() + Duration::from_secs(5),
+                error: "handed over".to_owned(),
+            },
+            SsfOutboxUpdate::Held,
+            SsfOutboxUpdate::GivenUp {
+                cause: SsfDeadLetterCause::Orphaned,
+                reason: "orphaned".to_owned(),
+                attempts: 0,
+                at: clock.now(),
+            },
+            SsfOutboxUpdate::Delivered { at: clock.now() },
+        ] {
+            outbox.update(ISSUER, "1", &update).await.unwrap();
+        }
+        let polled = outbox.pending_polls(ISSUER, "s", 10).await.unwrap();
+        assert_eq!(polled.len(), 1, "{name}");
+        assert_eq!(
+            (polled[0].next_attempt_at, polled[0].last_error.as_deref()),
+            (None, None),
+            "{name}"
+        );
+        assert_eq!(outbox.count_pending_polls(ISSUER, "s").await.unwrap(), 1, "{name}");
+        assert!(
+            outbox
+                .claim_due_pushes(ISSUER, clock.now(), 10, lease)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn what_waited_too_long_is_given_up_and_what_was_settled_long_ago_is_forgotten() {
     for (name, db) in databases().await.databases {

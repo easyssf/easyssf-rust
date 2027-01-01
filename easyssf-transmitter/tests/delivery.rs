@@ -1090,3 +1090,310 @@ async fn set_for_a_host_that_leads_into_a_private_network_by_now_is_given_up() {
         Some("the push endpoint is not allowed: delivery.endpoint_url must not lead into a private network")
     );
 }
+
+// ---- a SET that waits to be pushed for a stream that is polled by now
+
+/// A transmitter whose outbox the test has in its hands, with a clock it moves and a lock it
+/// can keep busy.
+fn transmitter_handing_over(
+    receiver: &PushReceiver,
+    outbox: &std::sync::Arc<easyssf_transmitter::InMemorySsfOutboxStore>,
+    clock: &TestClock,
+    busy: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> SsfTransmitter {
+    struct Lock(
+        easyssf_transmitter::SsfLocalTransmitterLock,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    #[async_trait::async_trait]
+    impl easyssf_transmitter::SsfTransmitterLock for Lock {
+        async fn try_acquire(&self, name: &str, holder: &str, lease: Duration) -> Result<bool, easyssf_core::BoxError> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(false);
+            }
+            self.0.try_acquire(name, holder, lease).await
+        }
+
+        async fn release(&self, name: &str, holder: &str) -> Result<(), easyssf_core::BoxError> {
+            self.0.release(name, holder).await
+        }
+    }
+    let mut settings = settings();
+    settings.clock = clock.clock();
+    SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(receiver.clone())
+        .outbox_store(outbox.clone())
+        .lock(Lock(Default::default(), busy.clone()))
+        .build()
+        .unwrap()
+}
+
+/// A stream with a SET that waits to be pushed though the stream is polled by now: the stream
+/// was changed while the SET was being queued, and the change did not see it.
+async fn polled_stream_with_a_set_to_push(
+    transmitter: &SsfTransmitter,
+    outbox: &easyssf_transmitter::InMemorySsfOutboxStore,
+) -> (String, String) {
+    use easyssf_transmitter::SsfOutboxStore;
+    let endpoints = endpoints(transmitter);
+    let stream_id = create_stream(&endpoints, push_delivery()).await;
+    let jti = publish(transmitter).await;
+    call(
+        &endpoints,
+        "PATCH",
+        "/streams",
+        Some(json!({ "stream_id": stream_id, "delivery": poll_delivery() })),
+    )
+    .await;
+    outbox
+        .change_delivery(ISSUER, &stream_id, easyssf_core::SsfDeliveryMethod::Push)
+        .await
+        .unwrap();
+    (stream_id, jti)
+}
+
+/// The SET is one of the stream still: it is not given up as one nobody waits for, and not
+/// pushed to where the stream pointed.
+#[tokio::test]
+async fn set_queued_for_a_stream_that_is_polled_now_is_put_off_and_not_given_up() {
+    let receiver = PushReceiver::accepting();
+    let outbox = std::sync::Arc::new(easyssf_transmitter::InMemorySsfOutboxStore::new());
+    let clock = TestClock::new();
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transmitter = transmitter_handing_over(&receiver, &outbox, &clock, &busy);
+    let (stream_id, jti) = polled_stream_with_a_set_to_push(&transmitter, &outbox).await;
+    // somebody is changing a stream: it cannot be handed over now
+    busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    let queued_at = clock.clock()();
+    let summary = transmitter.drain_now().await;
+    assert_eq!((summary.given_up, summary.delivered, summary.deferred), (0, 0, 1));
+    assert_eq!(receiver.pushed(), 0);
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
+    assert_eq!(entry.status, SsfOutboxStatus::Pending);
+    assert_eq!(entry.dead_letter_cause, None);
+    // put off, and no attempt is counted
+    assert_eq!(entry.attempts, 0);
+    assert_eq!(entry.next_attempt_at, Some(queued_at + Duration::from_secs(5)));
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("the stream is polled now, the SET is handed over")
+    );
+    // not looked at before its time
+    assert_eq!(transmitter.drain_now().await, Default::default());
+    // and handed over once the streams are free
+    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::from_secs(5));
+    let summary = transmitter.drain_now().await;
+    assert_eq!((summary.given_up, summary.delivered), (0, 0));
+    assert_eq!(receiver.pushed(), 0);
+    assert_eq!(
+        jtis(&poll(&endpoints(&transmitter), &stream_id, json!({})).await),
+        [jti]
+    );
+}
+
+/// After `setQueuedForAStreamThatIsPolledByTheTimeItIsPushedGoesToThePoll` of the Java library.
+#[tokio::test]
+async fn set_queued_for_a_stream_that_is_polled_by_the_time_it_is_pushed_goes_to_the_poll() {
+    let receiver = PushReceiver::accepting();
+    let outbox = std::sync::Arc::new(easyssf_transmitter::InMemorySsfOutboxStore::new());
+    let clock = TestClock::new();
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transmitter = transmitter_handing_over(&receiver, &outbox, &clock, &busy);
+    let (stream_id, jti) = polled_stream_with_a_set_to_push(&transmitter, &outbox).await;
+    let second = publish(&transmitter).await;
+    let summary = transmitter.drain_now().await;
+    assert_eq!((summary.given_up, summary.delivered), (0, 0));
+    assert_eq!(receiver.pushed(), 0);
+    let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
+    assert!(entries.iter().all(|entry| {
+        entry.delivery == easyssf_core::SsfDeliveryMethod::Poll
+            && entry.status == SsfOutboxStatus::Pending
+            // what the look through the outbox said of it afterwards changed nothing
+            && entry.next_attempt_at.is_none()
+            && entry.last_error.is_none()
+    }));
+    // to be had with a poll, in the order they were published in
+    assert_eq!(
+        jtis(&poll(&endpoints(&transmitter), &stream_id, json!({})).await),
+        [jti, second]
+    );
+    // nothing is left to push
+    assert_eq!(transmitter.drain_now().await, Default::default());
+}
+
+/// What is handed over is put right as for any change of the stream, for the stream as it is
+/// then: one that is paused as well holds it.
+#[tokio::test]
+async fn set_queued_for_a_stream_that_is_polled_now_and_paused_is_held_for_the_poll() {
+    let receiver = PushReceiver::accepting();
+    let outbox = std::sync::Arc::new(easyssf_transmitter::InMemorySsfOutboxStore::new());
+    let clock = TestClock::new();
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transmitter = transmitter_handing_over(&receiver, &outbox, &clock, &busy);
+    let (stream_id, jti) = polled_stream_with_a_set_to_push(&transmitter, &outbox).await;
+    let endpoints = endpoints(&transmitter);
+    // paused behind the back of what waits: the entry is still due to be pushed
+    call(
+        &endpoints,
+        "POST",
+        "/status",
+        Some(json!({ "stream_id": stream_id, "status": "paused" })),
+    )
+    .await;
+    {
+        use easyssf_transmitter::SsfOutboxStore;
+        outbox.release(ISSUER, &stream_id).await.unwrap();
+        outbox
+            .change_delivery(ISSUER, &stream_id, easyssf_core::SsfDeliveryMethod::Push)
+            .await
+            .unwrap();
+    }
+    transmitter.drain_now().await;
+    assert_eq!(receiver.pushed(), 0);
+    let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
+    let waiting: Vec<_> = entries.iter().filter(|entry| entry.jti == jti).collect();
+    assert_eq!(waiting[0].delivery, easyssf_core::SsfDeliveryMethod::Poll);
+    assert_eq!(waiting[0].status, SsfOutboxStatus::Held);
+}
+
+/// After `entryATickHoldsChangesItsKindAsWellAndIsNotThatTicksAnyMore` of the Java library.
+#[tokio::test]
+async fn entry_a_look_holds_changes_its_delivery_as_well_and_is_not_that_looks_any_more() {
+    use easyssf_core::SsfDeliveryMethod;
+    use easyssf_transmitter::{SsfOutboxEntry, SsfOutboxStore, SsfOutboxUpdate};
+    let outbox = easyssf_transmitter::InMemorySsfOutboxStore::new();
+    let now = std::time::SystemTime::now();
+    let entry = SsfOutboxEntry {
+        id: "1".to_owned(),
+        stream_id: "s".to_owned(),
+        delivery: SsfDeliveryMethod::Push,
+        jti: "a".to_owned(),
+        event_type: event_types::CAEP_SESSION_REVOKED.to_owned(),
+        set: "header.a.signature".to_owned(),
+        status: SsfOutboxStatus::Pending,
+        attempts: 0,
+        next_attempt_at: None,
+        last_error: None,
+        dead_letter_cause: None,
+        generation: 1,
+        carried: Default::default(),
+        queued_at: now,
+        settled_at: None,
+    };
+    outbox.enqueue_if_absent(ISSUER, &entry).await.unwrap();
+    let lease = Duration::from_secs(30);
+    assert_eq!(outbox.claim_due_pushes(ISSUER, now, 10, lease).await.unwrap().len(), 1);
+    outbox
+        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll)
+        .await
+        .unwrap();
+    // what the look says of it afterwards changes nothing
+    for update in [
+        SsfOutboxUpdate::Retry {
+            attempts: 0,
+            next_attempt_at: now + Duration::from_secs(5),
+            error: "handed over".to_owned(),
+        },
+        SsfOutboxUpdate::Held,
+        SsfOutboxUpdate::GivenUp {
+            cause: SsfDeadLetterCause::Orphaned,
+            reason: "orphaned".to_owned(),
+            attempts: 0,
+            at: now,
+        },
+        SsfOutboxUpdate::Delivered { at: now },
+    ] {
+        outbox.update(ISSUER, "1", &update).await.unwrap();
+    }
+    let polled = outbox.pending_polls(ISSUER, "s", 10).await.unwrap();
+    assert_eq!(polled.len(), 1);
+    assert_eq!(
+        (polled[0].next_attempt_at, polled[0].last_error.as_deref()),
+        (None, None)
+    );
+    assert!(
+        outbox
+            .claim_due_pushes(ISSUER, now, 10, lease)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// After `failedHandOverDoesNotSpendTheLastPushAttempt` and `handOverThatFailsCostsNoAttempt`
+/// of the Java library. The hand-over may fail, a store that is away for a moment. That is no
+/// attempt to push: with a single attempt allowed the SET would be given up without ever having
+/// been pushed, and nothing would move it to the poll afterwards.
+#[tokio::test]
+async fn hand_over_that_fails_costs_no_attempt_and_does_not_say_what_the_store_said() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::SystemTime;
+
+    use easyssf_core::BoxError;
+    use easyssf_transmitter::{InMemorySsfOutboxStore, InMemorySsfStreamStore, SsfEventStream, SsfStreamStore};
+
+    /// Streams that cannot be read once a number of reads is used up.
+    struct Streams(InMemorySsfStreamStore, Arc<AtomicI32>);
+    #[async_trait::async_trait]
+    impl SsfStreamStore for Streams {
+        async fn find(&self, issuer: &str, stream_id: &str) -> Result<Option<SsfEventStream>, BoxError> {
+            if self.1.fetch_sub(1, Ordering::SeqCst) == 0 {
+                return Err("jdbc:postgresql://db.internal/outbox is away".into());
+            }
+            self.0.find(issuer, stream_id).await
+        }
+
+        async fn find_all(&self, issuer: &str) -> Result<Vec<SsfEventStream>, BoxError> {
+            self.0.find_all(issuer).await
+        }
+
+        async fn save(&self, issuer: &str, stream: &SsfEventStream) -> Result<(), BoxError> {
+            self.0.save(issuer, stream).await
+        }
+
+        async fn touch(&self, issuer: &str, stream_id: &str, at: SystemTime) -> Result<(), BoxError> {
+            self.0.touch(issuer, stream_id, at).await
+        }
+
+        async fn delete(&self, issuer: &str, stream_id: &str) -> Result<bool, BoxError> {
+            self.0.delete(issuer, stream_id).await
+        }
+    }
+
+    let receiver = PushReceiver::accepting();
+    let outbox = Arc::new(InMemorySsfOutboxStore::new());
+    let clock = TestClock::new();
+    let reads_left = Arc::new(AtomicI32::new(i32::MAX));
+    let mut settings = settings();
+    settings.clock = clock.clock();
+    settings.outbox.max_attempts = 1;
+    let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(receiver.clone())
+        .outbox_store(outbox.clone())
+        .stream_store(Streams(InMemorySsfStreamStore::new(), reads_left.clone()))
+        .build()
+        .unwrap();
+    let (stream_id, jti) = polled_stream_with_a_set_to_push(&transmitter, &outbox).await;
+    // the look reads the stream of the SET, and the hand-over cannot read it again
+    reads_left.store(1, Ordering::SeqCst);
+    let summary = transmitter.drain_now().await;
+    reads_left.store(i32::MAX, Ordering::SeqCst);
+    assert_eq!((summary.given_up, summary.retried, summary.deferred), (0, 0, 1));
+    assert_eq!(receiver.pushed(), 0);
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
+    assert_eq!((entry.status, entry.attempts), (SsfOutboxStatus::Pending, 0));
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("the stream is polled now, the SET could not be handed over")
+    );
+    // the store is back
+    clock.advance(Duration::from_secs(5));
+    assert_eq!(transmitter.drain_now().await.given_up, 0);
+    assert_eq!(receiver.pushed(), 0);
+    assert_eq!(
+        jtis(&poll(&endpoints(&transmitter), &stream_id, json!({})).await),
+        [jti]
+    );
+}

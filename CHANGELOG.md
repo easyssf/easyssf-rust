@@ -346,6 +346,9 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   An `SsfTransmitterObservations` lets a tracer follow an event from its publication to its
   push across the outbox, and the pushes to a receiver carry the trace context where its
   registration says so (`trace_propagation`).
+  A SET that waits to be pushed for a stream that is polled by now is handed over to the poll
+  and not given up as orphaned, and what a push says of an entry of the outbox that is polled
+  meanwhile changes nothing (`SsfOutboxStore::update`).
   What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an
   HTTP client or a store said: a push that failed is kept in the outbox by what an
   `SsfHttpError` says, a SET that is refused by its error code if it is a known one and without

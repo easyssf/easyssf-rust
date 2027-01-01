@@ -745,7 +745,8 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
     }
 
     async fn update(&self, _issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError> {
-        // given back with it, and only an entry that still waits
+        // given back with it, and only an entry that still waits to be pushed: one that is polled
+        // by now is not the pusher's any more
         let (set, mut args): (&str, Vec<SsfSqlValue>) = match update {
             SsfOutboxUpdate::Delivered { at } => (
                 "STATUS = 'DELIVERED', SETTLED_AT = ?, LAST_ERROR = NULL",
@@ -780,7 +781,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
             ),
         };
         let sql = format!(
-            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND STATUS IN {WAITS}",
+            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND KIND = 'push' AND STATUS IN {WAITS}",
             self.table
         );
         args.push(id.into());

@@ -113,8 +113,9 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
         lease: Duration,
     ) -> Result<Vec<SsfOutboxEntry>, BoxError>;
 
-    /// Notes what became of a push, for an entry that still waits; one that was settled or
-    /// dropped meanwhile is left as it is.
+    /// Notes what became of a push, for an entry that still waits to be pushed; one that was
+    /// settled or dropped meanwhile is left as it is, and so is one that is polled by now: its
+    /// stream changed while it was being pushed, and it is not the pusher's any more.
     async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
 
     /// Drops entries, and says how many there were.
@@ -446,7 +447,10 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
 
     async fn update(&self, issuer: &str, id: &str, update: &SsfOutboxUpdate) -> Result<(), BoxError> {
         self.with(issuer, |entries| {
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id && entry.waits()) {
+            let pushed = |entry: &&mut SsfOutboxEntry| {
+                entry.id == id && entry.waits() && entry.delivery == SsfDeliveryMethod::Push
+            };
+            if let Some(entry) = entries.iter_mut().find(pushed) {
                 update.apply(entry);
             }
         });

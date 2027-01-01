@@ -277,7 +277,11 @@ application calls `drain_now()`.
 | fails in another way, cannot be reached or does not answer in time | is tried again after 1 s, 5 s, 30 s, 2 min, 10 min, 1 h, 6 h and 24 h, and given up after the ninth attempt |
 
 After a failure the other SETs of that stream are left for the next look. A SET whose stream is
-gone or no longer pushed to is given up as orphaned. Delivery is at least once.
+gone or disabled is given up as orphaned. A SET whose stream is polled by now is not given up:
+the stream was changed while the SET was being queued, and it is handed over to the poll with
+what else waits for the stream, or put off for 5 s while the streams are being changed or if that fails, without counting an
+attempt. What a
+push says of a SET that was handed over meanwhile changes nothing. Delivery is at least once.
 
 A poll is answered at once, also with `returnImmediately: false`. The whole request is read
 before any of it is acted on, so a request that is refused has acknowledged nothing. A SET the
