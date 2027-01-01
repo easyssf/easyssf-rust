@@ -115,6 +115,41 @@ fn age_limit_for_a_name_that_is_no_event_type_is_refused() {
             .build()
             .is_err()
     );
+    // nor is what ends like a namespace and is the start of no URI
+    for no_namespace in ["foo/", "/", ":", "caep events:", "1abc:"] {
+        let error = SsfSetMaxAgePolicy::builder()
+            .max_age_of(no_namespace, 5 * MINUTE)
+            .build()
+            .expect_err(no_namespace);
+        assert!(error.to_string().contains(no_namespace), "{error}");
+        assert!(
+            SsfSetMaxAgePolicy::builder()
+                .max_age_of_namespace(no_namespace, 5 * MINUTE)
+                .build()
+                .is_err(),
+            "{no_namespace}"
+        );
+    }
+    assert!(
+        SsfSetMaxAgePolicy::builder()
+            .max_age_of_namespace("schemas.openid.net/secevent/", 5 * MINUTE)
+            .build()
+            .is_err()
+    );
+    // what URIs start with is taken, of a URL or of a URN
+    for namespace in [
+        "https://schemas.openid.net/secevent/wise/event-type/",
+        "urn:acme:",
+        "a+b.c-d:",
+    ] {
+        assert!(
+            SsfSetMaxAgePolicy::builder()
+                .max_age_of(namespace, 5 * MINUTE)
+                .build()
+                .is_ok(),
+            "{namespace}"
+        );
+    }
     // the first refusal is told, whatever is said afterwards
     assert!(
         SsfSetMaxAgePolicy::builder()

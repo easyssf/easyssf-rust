@@ -270,6 +270,17 @@ pub struct SsfSetMaxAgePolicyBuilder {
     error: Option<SsfSetPolicyError>,
 }
 
+/// Whether the text starts with the scheme of an absolute URI and its colon (RFC 3986, section
+/// 3.1): a letter, then letters, digits, `+`, `.` and `-`.
+fn starts_with_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once(':') else {
+        return false;
+    };
+    let mut characters = scheme.chars();
+    characters.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '.' | '-'))
+}
+
 impl SsfSetMaxAgePolicyBuilder {
     /// How old a SET may be whose events nothing else is said of.
     pub fn max_age(mut self, max_age: Duration) -> Self {
@@ -304,10 +315,21 @@ impl SsfSetMaxAgePolicyBuilder {
 
     /// How old a SET with an event may be whose type starts with the namespace: the event types
     /// of a profile or of an application,
-    /// `https://schemas.openid.net/secevent/wise/event-type/` for instance.
+    /// `https://schemas.openid.net/secevent/wise/event-type/` for instance. A namespace that does
+    /// not start with the scheme of a URI, `foo/` for instance, is refused, as it is the start of
+    /// no event type.
     pub fn max_age_of_namespace(mut self, namespace: &str, max_age: Duration) -> Self {
         if namespace.trim().is_empty() {
             return self.refuse("The namespace of an age limit must not be empty".to_owned());
+        }
+        // an event type is an absolute URI (RFC 8417, section 2.2), which starts with a scheme
+        // (RFC 3986, section 3.1): what starts otherwise is the start of no event type, and would
+        // be a limit for nothing
+        if !starts_with_scheme(namespace) {
+            return self.refuse(format!(
+                "The namespace of an age limit must be what absolute URIs start with, a scheme at least: \
+                 '{namespace}'"
+            ));
         }
         if self.positive(max_age) {
             self.policy.by_namespace.insert(namespace.to_owned(), max_age);

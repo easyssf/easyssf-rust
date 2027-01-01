@@ -1114,6 +1114,8 @@ fn age_limit_for_a_name_that_is_no_event_type_stops_the_start() {
             r#"event-max-age = { wise-not-registered = "5m" }"#,
             "wise-not-registered",
         ),
+        // ends like a namespace and is the start of no URI
+        (r#"event-max-age = { "foo/" = "5m" }"#, "foo/"),
         (r#"event-max-age = { caep = "0s" }"#, "positive"),
         (r#"max-age = "0s""#, "positive"),
     ] {

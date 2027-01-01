@@ -293,8 +293,9 @@ the one of its family, and that before `max-age`; a SET with several events is h
 shortest. A transmitter delivers a SET again that could not be delivered, with the `iat` it had,
 so a limit has to be longer than the transmitter keeps trying. An alias is found whatever its
 case is, as an environment variable does not keep it. A name that is no event type, family or
-namespace stops the start, so that a limit is never one for nothing; a name is a family or an
-alias and never both.
+namespace stops the start, so that a limit is never one for nothing; a namespace is what absolute
+URIs start with, a scheme at least, so `foo/` is none. A name is a family or an alias and never
+both.
 
 What else an application demands, by event type, family or transmitter, is a policy of its own:
 `SsfReceiver::builder(config).set_policy(|token: &SsfEventToken| ...)`, which refuses with one of

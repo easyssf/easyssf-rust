@@ -207,7 +207,8 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   events the strictest limit applies, and no clock skew is added. Its builder reads the names a
   configuration has with `max_age_of(name, max_age)`: an alias is found whatever its case is, and
   a name that is no event type, family or start of URIs is refused, so that a limit is never one
-  for nothing. In the configuration: `set-validation.max-age` and `set-validation.event-max-age`,
+  for nothing; what URIs start with begins with a scheme, so `foo/` is refused as well, also by
+  `max_age_of_namespace`. In the configuration: `set-validation.max-age` and `set-validation.event-max-age`,
   per transmitter; nothing is refused by default. `SsfReceiverBuilder::set_policy` adds the
   policies of the application.
 - `set::apply_policies(verifier, policies)` gives the verifier a transmitter ends up with the
