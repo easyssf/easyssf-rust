@@ -51,7 +51,15 @@ pub enum SsfIntrospectionClientAuthentication {
     Basic,
     /// In the body of the request, `client_secret_post`.
     Post,
+    /// With a JWT the client signs with its secret (RFC 7523, section 2.2, `client_secret_jwt`
+    /// of OpenID Connect Core 1.0, section 9), so that the secret itself is not sent. Set with
+    /// [`HttpSsfTokenIntrospector::with_client_assertion`], which says whom the JWT is for.
+    Jwt,
 }
+
+/// RFC 7518, section 3.2: a key of HS256 has 256 bits or more.
+const MIN_SECRET_LENGTH_FOR_JWT: usize = 32;
+const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 /// [`SsfTokenIntrospector`] over HTTP: posts the token to the introspection endpoint as a client
 /// of the authorization server, with its identifier and its secret.
@@ -60,6 +68,9 @@ pub struct HttpSsfTokenIntrospector {
     client_id: String,
     client_secret: String,
     authentication: SsfIntrospectionClientAuthentication,
+    /// whom a client assertion is for
+    audience: Option<String>,
+    clock: Clock,
     http: Arc<dyn SsfHttpClient>,
 }
 
@@ -92,11 +103,78 @@ impl HttpSsfTokenIntrospector {
             client_id: client_id.to_owned(),
             client_secret: client_secret.to_owned(),
             authentication: SsfIntrospectionClientAuthentication::Basic,
+            audience: None,
+            clock: Arc::new(SystemTime::now),
             http: Arc::new(http),
         })
     }
 
-    /// How the client authenticates, with the `Authorization` header by default.
+    /// Lets the client authenticate with a JWT it signs with its secret
+    /// ([`SsfIntrospectionClientAuthentication::Jwt`]): the client as issuer and subject, good
+    /// for a minute and for one use (RFC 7523, section 3).
+    ///
+    /// `audience` is how the authorization server is named in the JWT, which RFC 7523 leaves
+    /// open: its issuer for most.
+    ///
+    /// # Errors
+    ///
+    /// If the audience is empty, or the secret has fewer than 32 bytes (RFC 7518, section 3.2).
+    pub fn with_client_assertion(mut self, audience: &str) -> Result<Self, String> {
+        if audience.trim().is_empty() {
+            return Err("The audience of the client assertion is not set".to_owned());
+        }
+        if self.client_secret.len() < MIN_SECRET_LENGTH_FOR_JWT {
+            return Err(format!(
+                "The secret of the client is too short to sign with: client_secret_jwt needs \
+                 {MIN_SECRET_LENGTH_FOR_JWT} bytes or more"
+            ));
+        }
+        self.authentication = SsfIntrospectionClientAuthentication::Jwt;
+        self.audience = Some(audience.to_owned());
+        Ok(self)
+    }
+
+    /// The clock a client assertion is dated with, the one of the system by default.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// RFC 7523, section 3: the client as issuer and subject, the authorization server as
+    /// audience, good for a minute and for one use (`jti`); signed with the secret.
+    fn assertion(&self) -> Result<String, SsfHttpError> {
+        let unsigned = || SsfHttpError::new("The client assertion for the introspection endpoint could not be signed");
+        let audience = self.audience.as_deref().ok_or_else(unsigned)?;
+        let now = (self.clock)()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| unsigned())?
+            .as_secs();
+        let claims = serde_json::json!({
+            "iss": self.client_id,
+            "sub": self.client_id,
+            "aud": audience,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "iat": now,
+            "exp": now + 60,
+        });
+        let key = jsonwebtoken::EncodingKey::from_secret(self.client_secret.as_bytes()).map_err(|_| unsigned())?;
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &key,
+        )
+        .map_err(|e| {
+            SsfHttpError::caused(
+                "The client assertion for the introspection endpoint could not be signed",
+                e,
+            )
+        })
+    }
+
+    /// How the client authenticates, with the `Authorization` header by default. For
+    /// [`SsfIntrospectionClientAuthentication::Jwt`] there is
+    /// [`with_client_assertion`](Self::with_client_assertion): without the audience it sets no
+    /// token is introspected.
     pub fn with_authentication(mut self, authentication: SsfIntrospectionClientAuthentication) -> Self {
         self.authentication = authentication;
         self
@@ -127,6 +205,13 @@ impl SsfTokenIntrospector for HttpSsfTokenIntrospector {
                     "&client_id={}&client_secret={}",
                     form_encoded(&self.client_id),
                     form_encoded(&self.client_secret)
+                ));
+            }
+            SsfIntrospectionClientAuthentication::Jwt => {
+                form.push_str(&format!(
+                    "&client_assertion_type={}&client_assertion={}",
+                    form_encoded(JWT_BEARER),
+                    form_encoded(&self.assertion()?)
                 ));
             }
         }

@@ -179,6 +179,13 @@ pub struct SsfTransmitterSettings {
     /// https and nothing else (RFC 8935, section 5.1). `http://localhost:9001/ssf/*` for one
     /// receiver, `http://*` for any, for development, see [`patterns`].
     pub insecure_push_endpoint_patterns: Vec<String>,
+    /// Whether the transmitter pushes to public addresses only: a push endpoint whose host is, or
+    /// leads to, an address that is [not public](crate::is_public_address) is refused, when a
+    /// stream is created and again before every push, as a host name may lead somewhere else by
+    /// then. What is left open is a name that changes between that look and the connection,
+    /// which looks the name up once more. Off by default: a transmitter may well push to
+    /// receivers next to it.
+    pub public_push_endpoints_only: bool,
     /// How a receiver is authorized at the endpoints of the transmitter, as the metadata names
     /// it (`authorization_schemes`, SSF 1.0, section 7.1): bearer tokens, `urn:ietf:rfc:6750`, by
     /// default. The CAEP Interoperability Profile 1.0 (section 2.3.7) asks for
@@ -212,6 +219,7 @@ impl SsfTransmitterSettings {
             inactivity_timeout: None,
             inactivity_action: SsfInactivityAction::Pause,
             insecure_push_endpoint_patterns: Vec::new(),
+            public_push_endpoints_only: false,
             authorization_schemes: vec!["urn:ietf:rfc:6750".to_owned()],
             outbox: SsfOutboxSettings::default(),
             clock: Arc::new(SystemTime::now),

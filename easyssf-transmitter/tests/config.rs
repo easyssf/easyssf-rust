@@ -118,9 +118,9 @@ fn refused_authenticator(toml: &str) -> SsfTransmitterConfigError {
 fn key_the_configuration_does_not_know_is_refused() {
     for toml in [
         "issuer = \"https://tx.example\"\nevent-supported = [\"caep\"]",
-        "issuer = \"https://tx.example\"\npublic-push-endpoints-only = true",
+        "issuer = \"https://tx.example\"\n[jdbc]\ninitialize-schema = true",
         "issuer = \"https://tx.example\"\n[receivers.acme]\naccess-tokens = \"t\"",
-        "issuer = \"https://tx.example\"\n[receivers.acme.introspection]\nclient-assertion-audience = \"x\"",
+        "issuer = \"https://tx.example\"\n[receivers.acme.introspection]\nassertion-audience = \"x\"",
         "issuer = \"https://tx.example\"\n[oauth2]\nmanage-scope = \"ssf.admin\"",
         "issuer = \"https://tx.example\"\n[outbox]\nmax-attempt = 3",
         "issuer = \"https://tx.example\"\n[endpoints.cors]\nenable = false",
@@ -366,6 +366,19 @@ fn authorization_server_the_transmitter_may_not_call_or_is_told_two_things_of_is
             [receivers.acme.introspection]
             uri = "https://login.example/introspect"
             client-id = "tx"
+            "#,
+            "receivers.acme.introspection.client-secret",
+        ),
+        // RFC 7518, section 3.2: a secret that signs has 32 bytes or more
+        (
+            r#"
+            [receivers.acme]
+            issuer-uri = "https://login.example/realms/demo"
+            [receivers.acme.introspection]
+            uri = "https://login.example/introspect"
+            client-id = "tx"
+            client-secret = "short"
+            client-authentication = "client-secret-jwt"
             "#,
             "receivers.acme.introspection.client-secret",
         ),
@@ -642,6 +655,7 @@ fn settings_are_those_of_the_library_unless_the_configuration_says_otherwise() {
         inactivity-timeout = "30d"
         inactivity-action = "disable"
         insecure-push-endpoint-urls = ["http://receiver.test/*"]
+        public-push-endpoints-only = true
 
         [endpoints]
         max-request-size = 1024
@@ -675,6 +689,7 @@ fn settings_are_those_of_the_library_unless_the_configuration_says_otherwise() {
     assert!(settings.verify_stream_after_creation);
     assert_eq!(settings.verify_stream_after_creation_delay, Duration::from_millis(500));
     assert!(settings.stream_per_delivery_method);
+    assert!(settings.public_push_endpoints_only);
     assert_eq!(settings.inactivity_timeout, Some(seconds(30 * 24 * 3600)));
     assert_eq!(settings.inactivity_action, SsfInactivityAction::Disable);
     assert_eq!(settings.insecure_push_endpoint_patterns, vec!["http://receiver.test/*"]);
@@ -708,6 +723,7 @@ async fn receivers_are_registered_with_what_the_configuration_says_of_them() {
         default-stream-status = "paused"
         verify-stream-after-creation = true
         verification-regardless-of-status = true
+        trace-propagation = true
         audience = ["https://acme.example"]
         access = "read"
 
@@ -739,6 +755,8 @@ async fn receivers_are_registered_with_what_the_configuration_says_of_them() {
     assert_eq!(acme.registered_default_stream_status(), Some(SsfStreamState::Paused));
     assert_eq!(acme.registered_verify_stream_after_creation(), Some(true));
     assert_eq!(acme.registered_verification_regardless_of_status(), Some(true));
+    assert_eq!(acme.registered_trace_propagation(), Some(true));
+    assert_eq!(registrations[2].registered_trace_propagation(), None);
     assert_eq!(acme.registered_audience(), ["https://acme.example"]);
     assert_eq!(acme.registered_access(), SsfReceiverAccess::Read);
     assert_eq!(acme.registered_profile(), SsfProfile::SseCaep);

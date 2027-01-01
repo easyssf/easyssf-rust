@@ -27,7 +27,8 @@ serde_json.workspace = true
 # the durations of the configuration, `config`
 humantime-serde.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
-tokio.workspace = true
+# `net` to look a host up: public push endpoints only
+tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

@@ -54,7 +54,9 @@
 //!
 //! See the README of the crate for what it leaves out.
 
+mod addresses;
 mod auth;
+mod authorizer;
 pub mod config;
 mod dpop;
 pub mod endpoints;
@@ -63,8 +65,10 @@ mod introspection;
 mod lock;
 mod mapping;
 mod metrics;
+mod observation;
 mod outbox;
 pub mod patterns;
+mod push;
 mod registration;
 mod registry;
 mod settings;
@@ -74,9 +78,13 @@ mod stream;
 mod subjects;
 mod transmitter;
 
+pub use addresses::{SsfHostResolver, is_public_address};
 pub use auth::{
     AnyOfSsfReceiverAuthenticator, FixedTokenSsfReceiverAuthenticator, JwtSsfReceiverAuthenticator, SsfAuthentication,
     SsfAuthenticationRequest, SsfAuthorizationServerMetadata, SsfReceiverAccess, SsfReceiverAuthenticator, allows_url,
+};
+pub use authorizer::{
+    SsfAccessDenied, SsfTransmitterAuthorizer, SsfTransmitterAuthorizerContext, SsfTransmitterOperation, as_system,
 };
 pub use dpop::{
     InMemorySsfDpopProofStore, JwtSsfDpopProofVerifier, SsfDpopProof, SsfDpopProofStore, SsfDpopProofVerifier,
@@ -95,7 +103,11 @@ pub use mapping::{SsfEventMapper, SsfEventMappingContext, SsfStreamEventFilter, 
 #[cfg(feature = "metrics")]
 pub use metrics::MetricsSsfTransmitterMetrics;
 pub use metrics::{NoopSsfTransmitterMetrics, SsfPushOutcome, SsfSuppressReason, SsfTransmitterMetrics};
+pub use observation::{
+    NoopSsfTransmitterObservations, SsfObservedPublication, SsfObservedSet, SsfTransmitterObservations,
+};
 pub use outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
+pub use push::{SsfHeaderPushAuthorizer, SsfPushAuthorizer, SsfPushContext};
 pub use registration::{InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore};
 pub use registry::{SsfTransmitterResolver, SsfTransmitters, SsfTransmittersEndpoints};
 pub use settings::{Clock, SsfDefaultSubjects, SsfInactivityAction, SsfOutboxSettings, SsfTransmitterSettings};

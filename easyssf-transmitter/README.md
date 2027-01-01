@@ -90,6 +90,7 @@ events-supported = ["caep", "RiscAccountDisabled"]
 # min-verification-interval = "1m"           verify-stream-after-creation = false
 # inactivity-timeout = "30d"                 inactivity-action = "pause"
 # insecure-push-endpoint-urls = ["http://localhost:*"]
+# public-push-endpoints-only = false
 
 # known by a token
 [easyssf.transmitter.receivers.acme]
@@ -97,6 +98,7 @@ access-token = "${ACME_TOKEN}"
 events = ["CaepSessionRevoked"]
 push-endpoint-urls = ["https://acme.example/*"]
 access = "read"
+# trace-propagation = false                  its pushes carry traceparent and tracestate
 
 # a client of an authorization server, whose keys are read from its metadata
 [easyssf.transmitter.receivers.ops]
@@ -169,7 +171,11 @@ reading the configuration and the status of its streams and for polling them, `M
   issuer is not shown to it, a fault of the call refuses the token, and
   `with_cache_duration` keeps the answer for an active token, which is also how long a revoked
   token is still taken. `HttpSsfTokenIntrospector` calls the endpoint as a client with
-  `client_secret_basic` or `client_secret_post`.
+  `client_secret_basic`, `client_secret_post` or, with `with_client_assertion`,
+  `client_secret_jwt` (RFC 7523): a JWT signed with the secret, for a minute and for one use,
+  so that the secret is not sent. The secret has 32 bytes or more then (RFC 7518, section 3.2),
+  and the JWT is for the issuer of the authorization server unless
+  `introspection.client-assertion-audience` names it otherwise.
 - `AnyOfSsfReceiverAuthenticator` for several.
 
 **A client identifier is unique for its authorization server only.** Where receivers are clients
@@ -234,6 +240,17 @@ transmitter has to send again and again. An `SsfSecretStore`
 what `store` returns in its place, the path of the secret in a vault for example, and the header
 itself is asked for with `resolve` right before a push. A receiver that reads its stream is shown
 the reference. By default the header stays with the stream, in clear text.
+
+**How a push is authorized.** SSF knows one way, the `Authorization` header a receiver names for
+its stream, and that is what is sent. RFC 8935, section 3 leaves the rest to the two sides, so an
+`SsfPushAuthorizer` (`SsfTransmitterBuilder::push_authorizer`) is handed the whole exchange: the
+request without any authorization, the stream it is for with the registration of its receiver
+and the header of the stream (`SsfPushContext`), and the HTTP client. It may add an access token
+the transmitter gets for itself, send with another client (one that presents a certificate for
+this receiver), and send again when the first answer asks for something, a DPoP nonce for
+instance; the push is judged by the answer it returns. An error it returns is a push that
+failed and is tried again; an `SsfHttpError` is kept with the entry of the outbox in its words,
+any other error as "The request failed".
 
 **Several instances.** Streams are changed under an `SsfTransmitterLock`
 (`SsfTransmitterBuilder::lock`), so that a receiver has one stream whichever instance it asks. The
@@ -302,6 +319,18 @@ is made in the background. `start()` does the same for all streams (`reconcile_s
 - `push_endpoint_policy` on the builder is a rule of the application on top: asked with the URL
   and the receiver when a stream is created or its delivery changed, and again right before
   every push. A SET for an endpoint that is refused at that point is given up at once.
+- **`public_push_endpoints_only`** (`public-push-endpoints-only`) keeps the transmitter from
+  calling into its own network: an endpoint whose host is, or leads to, an address that is not
+  public is refused with "delivery.endpoint_url must not lead into a private network". Not
+  public are loopback, private (RFC 1918, RFC 4193), link-local (where the metadata services of
+  cloud providers are) and site-local addresses, the shared address space of RFC 6598, "this
+  network", the unspecified address and multicast (`is_public_address`). A host with several
+  addresses is refused if one of them is not public; one that cannot be looked up is not
+  refused, as there is nothing to call. The host is looked up when a stream is created and
+  before every push, with the resolver of the system or `push_host_resolver` of the builder.
+  What is left open is a name that changes between that look and the connection, which looks
+  the name up once more: an HTTP client that connects to the address it was handed closes that.
+  Off by default, as a transmitter may well push to receivers next to it.
 - **The metadata of an authorization server** is read over https, from this machine, or from a URL
   that is allowed for development (`SsfAuthorizationServerMetadata::jwk_set_uri`): every URL that
   is called, and the `jwks_uri` it returns. An issuer without a host
@@ -392,6 +421,19 @@ own stream, is not behind the endpoints:
 - **The outbox.** `transmitter.outbox()` counts the SETs by status, lists the ones that were given
   up with the error of their last attempt, queues entries anew (`retry`) and removes them
   (`delete`). An entry is a signed SET, which may hold personal data.
+- **Who may.** All of the above is for whoever operates the transmitter, so an
+  `SsfTransmitterAuthorizer` (`SsfTransmitterBuilder::authorizer`) is asked before anything is
+  done or returned, with the operation (`SsfTransmitterOperation`, `stream:read`,
+  `stream:status`, `stream:delete`, `stream:verify`, `stream:expire`, `outbox:read`,
+  `outbox:retry`, `outbox:delete`), the issuer of the transmitter and, where the operation is
+  about one stream, its receiver and its identifier. What it refuses is answered with
+  `SsfTransmitterErrorReason::AccessDenied`, also for a stream that is not there: whoever may
+  not look does not learn whether it is. The caller is not handed over: the authorizer reads it
+  from where the application keeps it for the request it serves, a `tokio::task_local!` for
+  instance. `as_system(future)` runs something as the application itself, a job that tidies up,
+  without asking; what such a future hands to another task is checked there. A receiver at its
+  endpoints, publishing, and what the transmitter does by itself in the background are not
+  asked. Without an authorizer everything is allowed.
 - **Metrics.** An `SsfTransmitterMetrics` (`SsfTransmitterBuilder::metrics`) is told what the
   transmitter does. With the feature `metrics`, `MetricsSsfTransmitterMetrics` records it with
   the `metrics` facade under the names of the Java library, each with the tag `transmitter`:
@@ -409,6 +451,20 @@ own stream, is not behind the endpoints:
   A SET that is given up for having waited too long is not counted among the dead letters: the
   store does that by itself.
 
+- **Tracing.** An `SsfTransmitterObservations` (`SsfTransmitterBuilder::observations`) lets a
+  tracer follow an event from its publication over the SET that is queued for each stream to the
+  push that delivers it, which may happen later and in another process: `publication` and `push`
+  return the `tracing` span the work runs in, `queued` returns what links a push to that moment
+  (`traceparent` and `tracestate` for most tracers), which is kept with the SET in the outbox
+  (`SsfOutboxEntry::carried`, the member `trace` of the `METADATA` column on a database, as the
+  Java library keeps it) and handed to `push`, and `pushed` is told the outcome (`delivered`,
+  `retry`, `defer`, `dead_letter`). The trait knows the spans of `tracing` and no tracer, and
+  nothing ships that implements it: an application that traces with OpenTelemetry writes the
+  few lines with its propagator. A receiver is told nothing of a trace unless its registration
+  says so (`trace_propagation`, `trace-propagation`): then `send` is asked for the headers of
+  the request. A header the transmitter sets is not replaced by one of them, and a name or a
+  value no header may have is left out.
+
 ## Limits, and what the Java transmitter has that this one has not
 
 - **In memory unless it is given stores**: `SsfStreamStore`, `SsfStreamSubjectStore`,
@@ -423,12 +479,8 @@ own stream, is not behind the endpoints:
   is queued before it is pushed, and what a failure leaves behind is picked up by
   `reconcile_streams()`.
 - No authorization server of its own: a receiver is known by a token or is the client of one
-  that is named. Introspection authenticates with `client_secret_basic` or `client_secret_post`,
-  not with `client_secret_jwt`.
+  that is named.
 - No nonce for DPoP proofs, as in the Java library.
-- No tracing, and no limit of pushes to public addresses (`public-push-endpoints-only`).
-- Who may call the operator API is the application's to say: there is no authorizer in front of
-  it, as the Java library has one.
 - A failed push is tried again by the clock, not by the order: SETs may arrive out of order after
   a failure.
 - The event is not checked against its subject, and the `verified` member of an add-subject

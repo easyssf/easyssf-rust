@@ -64,6 +64,10 @@ pub struct SsfOutboxEntry {
     /// The generation of the stream its publisher read, see
     /// [`SsfEventStream::generation`](crate::SsfEventStream::generation).
     pub generation: u64,
+    /// What a tracer wants kept with the SET, to link its push to the moment it was queued:
+    /// the headers of W3C Trace Context for most. Empty if nothing is traced, see
+    /// [`SsfTransmitterObservations::queued`](crate::SsfTransmitterObservations::queued).
+    pub carried: std::collections::BTreeMap<String, String>,
     /// When it was queued.
     pub queued_at: SystemTime,
     /// When it was delivered or given up.

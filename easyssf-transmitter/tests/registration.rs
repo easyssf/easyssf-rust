@@ -106,7 +106,9 @@ fn registration_is_read_back_from_the_json_made_of_it() {
         .default_stream_status(SsfStreamState::Paused)
         .verify_stream_after_creation(true)
         .verification_regardless_of_status(false)
+        .trace_propagation(true)
         .attributes(object(json!({ "tier": "gold" })));
+    assert_eq!(registration.claims()["trace_propagation"], true);
     assert_eq!(
         SsfReceiverRegistration::from_claims(&registration.claims()),
         Some(registration.clone())
@@ -123,6 +125,7 @@ fn registration_is_read_back_from_the_json_made_of_it() {
         ("min_verification_interval", json!("soon")),
         ("default_stream_status", json!("asleep")),
         ("verify_stream_after_creation", json!("yes")),
+        ("trace_propagation", json!("yes")),
     ] {
         let mut claims = registration.claims();
         claims.insert(member.to_owned(), value);

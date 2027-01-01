@@ -758,3 +758,138 @@ async fn metadata_and_keys_are_read_from_any_origin() {
         assert_eq!(options.status, 405, "{url}");
     }
 }
+
+// ---- public addresses only (`SsfPushEndpointPolicyTests` of the Java library)
+
+fn public_only() -> easyssf_transmitter::SsfTransmitterBuilder {
+    let mut settings = settings();
+    settings.public_push_endpoints_only = true;
+    easyssf_transmitter::SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(PushReceiver::accepting())
+}
+
+fn push_to(endpoint: &str) -> serde_json::Value {
+    json!({ "delivery": { "method": "urn:ietf:rfc:8935", "endpoint_url": endpoint } })
+}
+
+#[tokio::test]
+async fn address_that_is_not_public_is_refused() {
+    let endpoints = endpoints(&public_only().build().unwrap());
+    for host in [
+        "127.0.0.1",
+        "127.8.8.8",
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.127.255.254",
+        "0.0.0.0",
+        "0.1.2.3",
+        "224.0.0.1",
+        "[::1]",
+        "[::]",
+        "[fe80::1]",
+        "[fec0::1]",
+        "[fc00::1]",
+        "[fd12:3456::1]",
+        "[ff02::1]",
+        "[::ffff:10.0.0.1]",
+        "[::ffff:127.0.0.1]",
+        // the same address written in other ways, which the URL Standard reads as 127.0.0.1
+        "2130706433",
+        "0x7f.1",
+        "017700000001",
+    ] {
+        let response = call(
+            &endpoints,
+            "POST",
+            "/streams",
+            Some(push_to(&format!("https://{host}/push"))),
+        )
+        .await;
+        assert_eq!(response.status, 400, "{host}");
+        assert_eq!(
+            json_of(&response)["description"],
+            "delivery.endpoint_url must not lead into a private network",
+            "{host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_that_leads_to_an_address_that_is_not_public_is_refused() {
+    let transmitter = public_only()
+        .push_host_resolver(|host| {
+            let addresses: &[&str] = match host {
+                "inside.example" => &["10.0.0.5"],
+                // one address of several is enough
+                "both.example" => &["93.184.216.34", "192.168.0.9"],
+                "outside.example" => &["93.184.216.34", "2606:2800:220:1::1"],
+                _ => &[],
+            };
+            addresses.iter().map(|address| address.parse().unwrap()).collect()
+        })
+        .build()
+        .unwrap();
+    let endpoints = endpoints(&transmitter);
+    for (host, status) in [
+        ("inside.example", 400),
+        ("both.example", 400),
+        ("outside.example", 201),
+        // nothing to call: the push fails by itself
+        ("unknown.example", 201),
+    ] {
+        let response = call(
+            &endpoints,
+            "POST",
+            "/streams",
+            Some(push_to(&format!("https://{host}/push"))),
+        )
+        .await;
+        assert_eq!(response.status, status, "{host}");
+        if status == 201 {
+            let stream_id = json_of(&response)["stream_id"].as_str().unwrap().to_owned();
+            call(&endpoints, "DELETE", &format!("/streams?stream_id={stream_id}"), None).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_address_is_pushed_to() {
+    let endpoints = endpoints(&public_only().build().unwrap());
+    for host in [
+        "93.184.216.34",
+        "100.63.255.255",
+        "100.128.0.1",
+        "172.32.0.1",
+        "11.0.0.1",
+        "[2606:2800:220:1::1]",
+        "[fb00::1]",
+        "[fe00::1]",
+    ] {
+        let response = call(
+            &endpoints,
+            "POST",
+            "/streams",
+            Some(push_to(&format!("https://{host}/push"))),
+        )
+        .await;
+        assert_eq!(response.status, 201, "{host}");
+        let stream_id = json_of(&response)["stream_id"].as_str().unwrap().to_owned();
+        call(&endpoints, "DELETE", &format!("/streams?stream_id={stream_id}"), None).await;
+    }
+}
+
+#[tokio::test]
+async fn private_address_is_pushed_to_unless_the_settings_say_otherwise() {
+    // a transmitter may well push to receivers next to it
+    let endpoints = endpoints(&transmitter());
+    assert_eq!(
+        call(&endpoints, "POST", "/streams", Some(push_to("https://10.1.2.3/push")))
+            .await
+            .status,
+        201
+    );
+}

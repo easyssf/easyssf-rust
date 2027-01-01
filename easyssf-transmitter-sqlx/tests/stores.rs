@@ -428,6 +428,7 @@ fn entry(id: &str, stream_id: &str, jti: &str, delivery: SsfDeliveryMethod, queu
         last_error: None,
         dead_letter_cause: None,
         generation: 2,
+        carried: Default::default(),
         queued_at,
         settled_at: None,
     }
@@ -667,6 +668,41 @@ async fn set_that_is_due_is_handed_to_one_instance_until_it_says_what_became_of_
             .await
             .unwrap();
         assert_eq!(taken_over.len(), 1, "{name}");
+    }
+}
+
+/// What a tracer has kept with a SET is there for its push, on whichever instance.
+#[tokio::test]
+async fn what_a_tracer_carries_is_kept_with_the_set() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let carried = std::collections::BTreeMap::from([
+            (
+                "traceparent".to_owned(),
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+            ),
+            ("tracestate".to_owned(), "vendor=\"quoted\", other=1".to_owned()),
+        ]);
+        let traced = SsfOutboxEntry {
+            carried: carried.clone(),
+            ..entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now())
+        };
+        outbox.enqueue_if_absent(ISSUER, &traced).await.unwrap();
+        outbox
+            .enqueue_if_absent(ISSUER, &entry("2", "s", "b", SsfDeliveryMethod::Push, clock.now()))
+            .await
+            .unwrap();
+        let kept = outbox.entries(ISSUER, "s").await.unwrap();
+        assert_eq!(kept[0].carried, carried, "{name}");
+        assert_eq!(kept[0].generation, 2, "{name}");
+        assert!(kept[1].carried.is_empty(), "{name}");
+        // and with the SET that is claimed for a push
+        let claimed = outbox
+            .claim_due_pushes(ISSUER, clock.now(), 10, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(claimed[0].carried, carried, "{name}");
     }
 }
 

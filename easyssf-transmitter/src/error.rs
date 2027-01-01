@@ -7,6 +7,10 @@ use std::time::Duration;
 pub enum SsfTransmitterErrorReason {
     /// 400: the request cannot be read or asks for what the transmitter does not do.
     InvalidRequest,
+    /// 403: whoever operates the transmitter may not do this, as its
+    /// [`SsfTransmitterAuthorizer`](crate::SsfTransmitterAuthorizer) says. Never the answer to a
+    /// receiver.
+    AccessDenied,
     /// 404: there is no such stream, or it is not one of the receiver.
     NotFound,
     /// 409: the receiver has a stream already (SSF 1.0, section 8.1.1.1).
@@ -23,6 +27,7 @@ impl SsfTransmitterErrorReason {
     pub fn status(self) -> u16 {
         match self {
             Self::InvalidRequest => 400,
+            Self::AccessDenied => 403,
             Self::NotFound => 404,
             Self::Conflict => 409,
             Self::TooManyRequests => 429,
@@ -34,6 +39,7 @@ impl SsfTransmitterErrorReason {
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
+            Self::AccessDenied => "access_denied",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
             Self::TooManyRequests => "too_many_requests",
@@ -49,6 +55,7 @@ pub struct SsfTransmitterError {
     reason: SsfTransmitterErrorReason,
     message: String,
     retry_after: Option<Duration>,
+    denied: Option<crate::SsfTransmitterOperation>,
 }
 
 impl SsfTransmitterError {
@@ -58,6 +65,7 @@ impl SsfTransmitterError {
             reason,
             message: message.into(),
             retry_after: None,
+            denied: None,
         }
     }
 
@@ -86,12 +94,19 @@ impl SsfTransmitterError {
             reason: SsfTransmitterErrorReason::TooManyRequests,
             message: message.into(),
             retry_after: Some(retry_after),
+            denied: None,
         }
     }
 
     /// Why the request is refused.
     pub fn reason(&self) -> SsfTransmitterErrorReason {
         self.reason
+    }
+
+    /// The operation whoever operates the transmitter may not do, for
+    /// [`SsfTransmitterErrorReason::AccessDenied`].
+    pub fn denied_operation(&self) -> Option<crate::SsfTransmitterOperation> {
+        self.denied
     }
 
     /// When the receiver may ask again, for [`SsfTransmitterErrorReason::TooManyRequests`].
@@ -104,6 +119,17 @@ impl SsfTransmitterError {
 impl From<easyssf_core::BoxError> for SsfTransmitterError {
     fn from(error: easyssf_core::BoxError) -> Self {
         Self::unavailable("A store of the transmitter failed", &*error)
+    }
+}
+
+/// The authorizer of the transmitter refused: in its words.
+impl From<crate::SsfAccessDenied> for SsfTransmitterError {
+    fn from(denied: crate::SsfAccessDenied) -> Self {
+        let operation = denied.operation();
+        Self {
+            denied: Some(operation),
+            ..Self::new(SsfTransmitterErrorReason::AccessDenied, denied.into_message())
+        }
     }
 }
 

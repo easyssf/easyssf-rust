@@ -1,12 +1,14 @@
 //! One issuer: its settings, metadata and keys, its streams, and `publish`.
 
 use easyssf_core::uris;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use tracing::Instrument;
+
 use easyssf_core::event::subjects;
-use easyssf_core::http::{SsfHttpClient, SsfHttpRequest};
+use easyssf_core::http::{SsfHttpClient, SsfHttpError, SsfHttpRequest};
 use easyssf_core::metadata::SsfTransmitterMetadata;
 use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamEvent, SsfStreamRequest, SsfStreamState, SsfStreamStatus};
 use easyssf_core::{BoxError, SsfDeliveryMethod, SsfEvent, SsfProfile, SsfSubject, SsfVersion, event_types, protocol};
@@ -16,13 +18,18 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::authorizer::{SsfTransmitterAuthorizer, SsfTransmitterAuthorizerContext, SsfTransmitterOperation};
 use crate::error::{SsfTransmitterError, SsfTransmitterErrorReason};
 use crate::lock::{
     SsfLocalTransmitterLock, SsfPlainSecretStore, SsfSecretContext, SsfSecretStore, SsfTransmitterLock, streams_lock_of,
 };
 use crate::mapping::{SsfEventMapper, SsfEventMappingContext, SsfStreamEventFilter, SsfSubjectMapper};
 use crate::metrics::{NoopSsfTransmitterMetrics, SsfPushOutcome, SsfSuppressReason, SsfTransmitterMetrics};
+use crate::observation::{
+    NoopSsfTransmitterObservations, SsfObservedPublication, SsfObservedSet, SsfTransmitterObservations,
+};
 use crate::outbox::{SsfDeadLetterCause, SsfOutboxEntry, SsfOutboxStatus, SsfOutboxUpdate};
+use crate::push::{SsfHeaderPushAuthorizer, SsfPushAuthorizer, SsfPushContext};
 use crate::registration::{
     InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore,
 };
@@ -152,6 +159,10 @@ pub struct SsfTransmitterBuilder {
     signer: Arc<dyn SsfSetSigner>,
     http: Option<Arc<dyn SsfHttpClient>>,
     push_endpoint_policy: Option<SsfPushEndpointPolicy>,
+    push_host_resolver: Option<crate::addresses::SsfHostResolver>,
+    authorizer: Option<Arc<dyn SsfTransmitterAuthorizer>>,
+    push_authorizer: Arc<dyn SsfPushAuthorizer>,
+    observations: Arc<dyn SsfTransmitterObservations>,
     registrations: Arc<dyn SsfReceiverRegistrationStore>,
     subject_matchers: Vec<Arc<dyn SsfSubjectMatcher>>,
     streams: Arc<dyn SsfStreamStore>,
@@ -260,6 +271,42 @@ impl SsfTransmitterBuilder {
         self
     }
 
+    /// How a transmitter that pushes to
+    /// [public addresses only](SsfTransmitterSettings::public_push_endpoints_only) looks a host
+    /// up: the addresses of the host, none if it has none. Asked when a stream is created and
+    /// before every push, so it should answer quickly. By default the resolver of the system is
+    /// asked.
+    pub fn push_host_resolver(
+        mut self,
+        resolver: impl Fn(&str) -> Vec<std::net::IpAddr> + Send + Sync + 'static,
+    ) -> Self {
+        self.push_host_resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Is told of every publication, of every SET that is queued and of every push, for a
+    /// tracer, see [`SsfTransmitterObservations`]. Nothing by default.
+    pub fn observations(mut self, observations: impl SsfTransmitterObservations) -> Self {
+        self.observations = Arc::new(observations);
+        self
+    }
+
+    /// Sends the pushes in the way their receivers take them for authorized: with the
+    /// `Authorization` header a receiver named for its stream by default, see
+    /// [`SsfPushAuthorizer`].
+    pub fn push_authorizer(mut self, authorizer: impl SsfPushAuthorizer) -> Self {
+        self.push_authorizer = Arc::new(authorizer);
+        self
+    }
+
+    /// Says whether whoever calls may do what the application operates the transmitter with:
+    /// look at the streams of all receivers, change and delete them, and look at the outbox and
+    /// change it. Without one everything is allowed.
+    pub fn authorizer(mut self, authorizer: impl SsfTransmitterAuthorizer) -> Self {
+        self.authorizer = Some(Arc::new(authorizer));
+        self
+    }
+
     /// The transmitter. Nothing is started.
     ///
     /// # Errors
@@ -276,6 +323,10 @@ impl SsfTransmitterBuilder {
                 signer: self.signer,
                 http: self.http,
                 push_endpoint_policy: self.push_endpoint_policy,
+                push_host_resolver: self.push_host_resolver,
+                authorizer: self.authorizer,
+                push_authorizer: self.push_authorizer,
+                observations: self.observations,
                 registrations: self.registrations,
                 subject_matchers: self.subject_matchers,
                 streams: self.streams,
@@ -301,6 +352,10 @@ struct Inner {
     signer: Arc<dyn SsfSetSigner>,
     http: Option<Arc<dyn SsfHttpClient>>,
     push_endpoint_policy: Option<SsfPushEndpointPolicy>,
+    push_host_resolver: Option<crate::addresses::SsfHostResolver>,
+    authorizer: Option<Arc<dyn SsfTransmitterAuthorizer>>,
+    push_authorizer: Arc<dyn SsfPushAuthorizer>,
+    observations: Arc<dyn SsfTransmitterObservations>,
     registrations: Arc<dyn SsfReceiverRegistrationStore>,
     subject_matchers: Vec<Arc<dyn SsfSubjectMatcher>>,
     streams: Arc<dyn SsfStreamStore>,
@@ -343,6 +398,10 @@ impl SsfTransmitter {
             signer: Arc::new(signer),
             http: None,
             push_endpoint_policy: None,
+            push_host_resolver: None,
+            authorizer: None,
+            push_authorizer: Arc::new(SsfHeaderPushAuthorizer),
+            observations: Arc::new(NoopSsfTransmitterObservations),
             registrations: Arc::new(InMemorySsfReceiverRegistrationStore::new()),
             subject_matchers: Vec::new(),
             streams: Arc::new(InMemorySsfStreamStore::new()),
@@ -546,6 +605,8 @@ impl SsfTransmitter {
     /// what its receiver registered. The receiver is not told: there is no event for it, its
     /// next request for the stream is answered with 404.
     pub async fn delete_event_stream(&self, stream_id: &str) -> Result<(), SsfTransmitterError> {
+        self.authorize_for_stream(SsfTransmitterOperation::StreamDelete, stream_id)
+            .await?;
         let stream = self.find(stream_id).await?.ok_or_else(SsfTransmitterError::not_found)?;
         self.delete_stream(stream.receiver(), Some(stream_id)).await
     }
@@ -557,12 +618,19 @@ impl SsfTransmitter {
     /// background task of [`start`](Self::start) runs this every so often; it does nothing
     /// without a timeout. Returns the streams it acted on, as they were.
     pub async fn expire_inactive_streams(&self) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::StreamExpire, None, None)
+            .await?;
+        // whoever may expire is not asked again for what that takes
+        crate::authorizer::as_system(self.expire_inactive()).await
+    }
+
+    async fn expire_inactive(&self) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
         // the timeout of each receiver, looked up once: its own, or the transmitter's
         let mut timeouts: HashMap<String, Option<Duration>> = HashMap::new();
         let now = self.now();
         let action = self.inner.settings.inactivity_action;
         let mut expired = Vec::new();
-        for stream in self.event_streams().await? {
+        for stream in self.all_streams().await? {
             let timeout = match timeouts.get(stream.receiver()) {
                 Some(timeout) => *timeout,
                 None => {
@@ -628,13 +696,67 @@ impl SsfTransmitter {
     ///
     /// [`SsfTransmitterErrorReason::Unavailable`] if the store fails, as for every method that
     /// reads or changes what the transmitter keeps.
+    ///
+    /// [`SsfTransmitterErrorReason::AccessDenied`] if the
+    /// [authorizer](SsfTransmitterBuilder::authorizer) of the transmitter says that the caller
+    /// may not, as for every method that is for whoever operates the transmitter.
     pub async fn event_streams(&self) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::StreamRead, None, None).await?;
+        self.all_streams().await
+    }
+
+    /// All streams, for the transmitter itself: nobody is asked.
+    async fn all_streams(&self) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
         Ok(self.inner.streams.find_all(self.issuer()).await?)
+    }
+
+    /// Asks the authorizer, if there is one and the task does not run something of the
+    /// application itself.
+    async fn authorize(
+        &self,
+        operation: SsfTransmitterOperation,
+        receiver: Option<&str>,
+        stream_id: Option<&str>,
+    ) -> Result<(), SsfTransmitterError> {
+        let Some(authorizer) = self
+            .inner
+            .authorizer
+            .as_ref()
+            .filter(|_| !crate::authorizer::is_system())
+        else {
+            return Ok(());
+        };
+        let context = SsfTransmitterAuthorizerContext {
+            issuer: self.issuer().to_owned(),
+            receiver: receiver.map(str::to_owned),
+            stream_id: stream_id.map(str::to_owned),
+        };
+        Ok(authorizer.authorize(operation, &context).await?)
+    }
+
+    /// Asks the authorizer about an operation on one stream, with the receiver of the stream if
+    /// there is such a stream: whoever may not does not learn whether it is there.
+    async fn authorize_for_stream(
+        &self,
+        operation: SsfTransmitterOperation,
+        stream_id: &str,
+    ) -> Result<(), SsfTransmitterError> {
+        if self.inner.authorizer.is_none() || crate::authorizer::is_system() {
+            return Ok(());
+        }
+        let stream = self.find(stream_id).await?;
+        let receiver = stream.as_ref().map(SsfEventStream::receiver);
+        self.authorize(operation, receiver, Some(stream_id)).await
     }
 
     /// The stream with the given identifier, whoever its receiver is: for the application.
     pub async fn event_stream(&self, stream_id: &str) -> Result<Option<SsfEventStream>, SsfTransmitterError> {
-        self.find(stream_id).await
+        let stream = self.find(stream_id).await?;
+        // before the answer: whoever may not look does not learn whether it is there
+        let receiver = stream.as_ref().map(SsfEventStream::receiver);
+        self.authorize(SsfTransmitterOperation::StreamRead, receiver, Some(stream_id))
+            .await?;
+        Ok(stream)
     }
 
     /// The configurations of the streams of a receiver, none if it has none (SSF 1.0, section
@@ -644,7 +766,7 @@ impl SsfTransmitter {
         receiver: &str,
     ) -> Result<Vec<SsfStreamConfiguration>, SsfTransmitterError> {
         Ok(self
-            .event_streams()
+            .all_streams()
             .await?
             .iter()
             .filter(|stream| stream.receiver() == receiver)
@@ -781,7 +903,10 @@ impl SsfTransmitter {
         let (Some(endpoint), Some(as_sent)) = (delivery.endpoint_url(), as_sent) else {
             return Err(https());
         };
-        if let Some(refusal) = self.push_endpoint_refusal(endpoint, &as_sent, receiver, registration) {
+        if let Some(refusal) = self
+            .push_endpoint_refusal(endpoint, &as_sent, receiver, registration)
+            .await
+        {
             return Err(SsfTransmitterError::invalid(refusal));
         }
         Ok(())
@@ -791,7 +916,7 @@ impl SsfTransmitter {
     /// but https (RFC 8935, section 5.1), unless the settings name http URLs the transmitter
     /// pushes to, and of those URLs the ones the registration of the receiver allows, which is
     /// every one if it names none.
-    fn push_endpoint_refusal(
+    async fn push_endpoint_refusal(
         &self,
         endpoint: &Url,
         as_sent: &str,
@@ -810,10 +935,21 @@ impl SsfTransmitter {
         if registration.is_some_and(|known| !known.allows_push_endpoint(endpoint, as_sent)) {
             return Some("delivery.endpoint_url is not one this receiver may use".to_owned());
         }
-        self.inner
+        if let Some(refusal) = self
+            .inner
             .push_endpoint_policy
             .as_ref()
             .and_then(|policy| policy(endpoint, receiver))
+        {
+            return Some(refusal);
+        }
+        // last, as it may look the host up
+        if self.inner.settings.public_push_endpoints_only
+            && crate::addresses::leads_into_a_private_network(endpoint, self.inner.push_host_resolver.as_ref()).await
+        {
+            return Some("delivery.endpoint_url must not lead into a private network".to_owned());
+        }
+        None
     }
 
     /// How often the receiver may ask for a verification: what its registration says, or the
@@ -878,7 +1014,7 @@ impl SsfTransmitter {
 
     async fn streams_of(&self, receiver: &str) -> Result<Vec<SsfEventStream>, SsfTransmitterError> {
         Ok(self
-            .event_streams()
+            .all_streams()
             .await?
             .into_iter()
             .filter(|stream| stream.receiver() == receiver)
@@ -1249,6 +1385,8 @@ impl SsfTransmitter {
         state: SsfStreamState,
         reason: Option<&str>,
     ) -> Result<SsfStreamStatus, SsfTransmitterError> {
+        self.authorize_for_stream(SsfTransmitterOperation::StreamStatus, stream_id)
+            .await?;
         if self.find(stream_id).await?.is_none() {
             return Err(SsfTransmitterError::not_found());
         }
@@ -1481,6 +1619,8 @@ impl SsfTransmitter {
     /// Sends a verification event to a stream for the application: nobody asked for it, so it
     /// has no `state` (SSF 1.0, section 8.1.4), and it does not count for the interval.
     pub async fn send_verification(&self, stream_id: &str) -> Result<(), SsfTransmitterError> {
+        self.authorize_for_stream(SsfTransmitterOperation::StreamVerify, stream_id)
+            .await?;
         let stream = self.find(stream_id).await?.ok_or_else(SsfTransmitterError::not_found)?;
         self.verify(&stream, None).await;
         Ok(())
@@ -1530,6 +1670,15 @@ impl SsfTransmitter {
     /// Publishes an event with what makes it the same event when it is published again, see
     /// [`SsfPublication`].
     pub async fn publish_with(&self, publication: SsfPublication) -> Result<Vec<String>, SsfPublishError> {
+        let observed = SsfObservedPublication {
+            issuer: self.issuer().to_owned(),
+            event_type: event_types::resolve(&publication.event_type),
+        };
+        let span = self.inner.observations.publication(&observed);
+        self.publish_observed(publication).instrument(span).await
+    }
+
+    async fn publish_observed(&self, publication: SsfPublication) -> Result<Vec<String>, SsfPublishError> {
         let event_type = event_types::resolve(&publication.event_type);
         if event_type.trim().is_empty() {
             return Err(SsfPublishError::InvalidEvent("The event has no type".to_owned()));
@@ -1612,7 +1761,7 @@ impl SsfTransmitter {
         }
         let noted = self.inner.subjects.streams_with_any(self.issuer(), &matching).await?;
         let mut streams = Vec::new();
-        for stream in self.event_streams().await? {
+        for stream in self.all_streams().await? {
             let delivers = stream
                 .configuration()
                 .events_delivered()
@@ -1746,6 +1895,14 @@ impl SsfTransmitter {
         } else {
             SsfDeliveryMethod::Poll
         };
+        // a tracer hands over what it wants kept with the SET, to link its push to this moment
+        let carried = self.inner.observations.queued(&SsfObservedSet {
+            issuer: self.issuer().to_owned(),
+            receiver: stream.receiver().to_owned(),
+            stream_id: stream.stream_id().to_owned(),
+            jti: jti.clone(),
+            event_type: event_type.to_owned(),
+        });
         let entry = SsfOutboxEntry {
             // sorts by when it was queued, also among the SETs of one millisecond
             id: uuid::Uuid::now_v7().to_string(),
@@ -1764,6 +1921,7 @@ impl SsfTransmitter {
             last_error: None,
             dead_letter_cause: None,
             generation: stream.generation(),
+            carried,
             queued_at: now,
             settled_at: None,
         };
@@ -1840,7 +1998,7 @@ impl SsfTransmitter {
     /// If a store fails; the streams before it are put right.
     pub async fn reconcile_streams(&self) -> Result<(), SsfTransmitterError> {
         let _changing = self.lock_streams().await?;
-        for stream in self.event_streams().await? {
+        for stream in self.all_streams().await? {
             self.stream_changed(&stream).await?;
         }
         Ok(())
@@ -2111,7 +2269,6 @@ impl SsfTransmitter {
 
     /// Pushes one SET to where its stream points now.
     async fn push(&self, entry: &SsfOutboxEntry, seen: &mut PushSeen) -> Push {
-        let settings = &self.inner.settings;
         let orphaned = |reason: &str| Push::GivenUp(SsfDeadLetterCause::Orphaned, reason.to_owned());
         let stream = match self.find(&entry.stream_id).await {
             Ok(Some(stream)) => stream,
@@ -2146,6 +2303,40 @@ impl SsfTransmitter {
                 "the stream has no push endpoint".to_owned(),
             );
         };
+        let set = SsfObservedSet {
+            issuer: self.issuer().to_owned(),
+            receiver: stream.receiver().to_owned(),
+            stream_id: stream.stream_id().to_owned(),
+            jti: entry.jti.clone(),
+            event_type: entry.event_type.clone(),
+        };
+        let observations = &self.inner.observations;
+        let span = observations.push(&set, &entry.carried);
+        let pushed = self
+            .push_to(entry, seen, &stream, endpoint, as_sent, &set)
+            .instrument(span.clone())
+            .await;
+        let outcome = match &pushed {
+            Push::Delivered => "delivered",
+            Push::GivenUp(..) => "dead_letter",
+            Push::Held | Push::Deferred(..) => "defer",
+            Push::Failed(_) => "retry",
+        };
+        observations.pushed(&set, &span, outcome);
+        pushed
+    }
+
+    /// The push itself, in the span of its observation.
+    async fn push_to(
+        &self,
+        entry: &SsfOutboxEntry,
+        seen: &mut PushSeen,
+        stream: &SsfEventStream,
+        endpoint: Url,
+        as_sent: String,
+        set: &SsfObservedSet,
+    ) -> Push {
+        let settings = &self.inner.settings;
         // asked again right before every push: a rule may have changed, and a host name may
         // lead somewhere else by now
         // with the registration of the receiver as it is now
@@ -2153,7 +2344,9 @@ impl SsfTransmitter {
             Ok(registration) => registration,
             Err(_) => return Push::Failed("the registration of the receiver could not be read".to_owned()),
         };
-        if let Some(refusal) = self.push_endpoint_refusal(&endpoint, &as_sent, stream.receiver(), registration.as_ref())
+        if let Some(refusal) = self
+            .push_endpoint_refusal(&endpoint, &as_sent, stream.receiver(), registration.as_ref())
+            .await
         {
             seen.not_allowed = true;
             return Push::GivenUp(
@@ -2165,15 +2358,31 @@ impl SsfTransmitter {
             return Push::Failed("the transmitter has no HTTP client to push with".to_owned());
         };
         // RFC 8935, section 2: the SET is the body, typed application/secevent+jwt
+        // without any authorization: that is the authorizer's
         let mut request = SsfHttpRequest::of("POST", endpoint.clone())
             .with_body(protocol::SET_MEDIA_TYPE, entry.set.clone())
             .with_header("Accept", "application/json")
             .with_timeout(settings.outbox.push_timeout);
+        let mut trace_headers = BTreeMap::new();
+        let agreed = registration
+            .as_ref()
+            .and_then(SsfReceiverRegistration::registered_trace_propagation)
+            .unwrap_or(false);
+        if agreed {
+            // agreed with this receiver: its pushes carry the trace of the transmitter
+            for (name, value) in self.inner.observations.send(set) {
+                if crate::observation::is_trace_header(&name, &value, &request.headers) {
+                    request = request.with_header(&name, &value);
+                    trace_headers.insert(name, value);
+                }
+            }
+        }
+        let mut authorization_header = None;
         if let Some(reference) = stream.push_authorization_header() {
             // asked for right before the push, and for nothing else
             let context = self.secret_of(stream.receiver(), stream.stream_id());
             match self.inner.secrets.resolve(context, reference).await {
-                Ok(header) => request = request.with_header("Authorization", &header),
+                Ok(header) => authorization_header = Some(header),
                 Err(_) => {
                     // not what the secret store said: a vault that is away may name its URL with
                     // a token, and what is returned is kept with the entry of the outbox
@@ -2185,11 +2394,29 @@ impl SsfTransmitter {
                 }
             }
         }
-        let response = match tokio::time::timeout(settings.outbox.push_timeout, http.send(request)).await {
+        let context = SsfPushContext {
+            issuer: self.issuer().to_owned(),
+            receiver: stream.receiver().to_owned(),
+            stream_id: stream.stream_id().to_owned(),
+            registration,
+            authorization_header,
+            trace_headers,
+        };
+        let pushed = async {
+            match self.inner.push_authorizer.push(request, &context, http).await {
+                Ok(response) => Ok(response),
+                // as `SsfHttpClient::send` has it
+                Err(error) => Err(match error.downcast::<SsfHttpError>() {
+                    Ok(said) => *said,
+                    Err(other) => SsfHttpError::caused("The request failed", other),
+                }),
+            }
+        };
+        let response = match tokio::time::timeout(settings.outbox.push_timeout, pushed).await {
             Ok(Ok(response)) => response,
             // kept in the outbox and shown to whoever operates the transmitter: in the words of
-            // an SsfHttpError. What another error of an HTTP client says may name the URL it
-            // called, and a receiver may have a token in that URL
+            // an SsfHttpError. What another error of an HTTP client or of an authorizer says may
+            // name the URL it called, and a receiver may have a token in that URL
             Ok(Err(error)) => return Push::Failed(error.to_string()),
             Err(_) => return Push::Failed("the receiver did not answer in time".to_owned()),
         };
@@ -2231,6 +2458,8 @@ impl SsfTransmitter {
     /// The SETs the outbox has for a stream, whatever became of them: for whoever operates the
     /// transmitter, and for tests.
     pub async fn outbox_entries(&self, stream_id: &str) -> Result<Vec<SsfOutboxEntry>, SsfTransmitterError> {
+        self.authorize_for_stream(SsfTransmitterOperation::OutboxRead, stream_id)
+            .await?;
         Ok(self.inner.outbox.entries(self.issuer(), stream_id).await?)
     }
 
@@ -2248,7 +2477,8 @@ impl SsfTransmitter {
         let cancel = CancellationToken::new();
         let stopped = cancel.clone();
         let transmitter = self.clone();
-        let handle = tokio::spawn(async move {
+        // what the transmitter does by itself: nobody calls, so no authorizer is asked
+        let handle = tokio::spawn(crate::authorizer::as_system(async move {
             if let Err(error) = transmitter.reconcile_streams().await {
                 tracing::warn!(%error, "Could not put right what waits for the streams");
             }
@@ -2282,7 +2512,7 @@ impl SsfTransmitter {
                     looked = tokio::time::Instant::now();
                     tokio::select! {
                         _ = stopped.cancelled() => return,
-                        expired = transmitter.expire_inactive_streams() => {
+                        expired = transmitter.expire_inactive() => {
                             if let Err(error) = expired {
                                 tracing::warn!(%error, "Could not look for inactive streams");
                             }
@@ -2295,7 +2525,7 @@ impl SsfTransmitter {
                     _ = tokio::time::sleep(interval) => {}
                 }
             }
-        });
+        }));
         *task = Some((cancel, handle));
     }
 
@@ -2337,6 +2567,11 @@ pub struct SsfOutboxAdministration {
 }
 
 impl SsfOutboxAdministration {
+    /// Asks the authorizer of the transmitter about an operation on its outbox as a whole.
+    async fn authorize(&self, operation: SsfTransmitterOperation) -> Result<(), SsfTransmitterError> {
+        self.transmitter.authorize(operation, None, None).await
+    }
+
     fn store(&self) -> (&Arc<dyn SsfOutboxStore>, &str) {
         (&self.transmitter.inner.outbox, self.transmitter.issuer())
     }
@@ -2347,6 +2582,7 @@ impl SsfOutboxAdministration {
         &self,
         delivery: SsfDeliveryMethod,
     ) -> Result<HashMap<SsfOutboxStatus, usize>, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::OutboxRead).await?;
         let (outbox, issuer) = self.store();
         Ok(outbox.count_by_status(issuer, delivery).await?)
     }
@@ -2367,6 +2603,7 @@ impl SsfOutboxAdministration {
         status: SsfOutboxStatus,
         limit: usize,
     ) -> Result<Vec<SsfOutboxEntry>, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::OutboxRead).await?;
         let (outbox, issuer) = self.store();
         Ok(outbox.find_by_status(issuer, delivery, status, limit).await?)
     }
@@ -2374,7 +2611,23 @@ impl SsfOutboxAdministration {
     /// The entry with that identifier, `None` if the transmitter has none.
     pub async fn entry(&self, id: &str) -> Result<Option<SsfOutboxEntry>, SsfTransmitterError> {
         let (outbox, issuer) = self.store();
-        Ok(outbox.find(issuer, id).await?)
+        let entry = outbox.find(issuer, id).await?;
+        // before the answer: whoever may not look does not learn whether it is there
+        if self.transmitter.inner.authorizer.is_some() && !crate::authorizer::is_system() {
+            let stream_id = entry.as_ref().map(|entry| entry.stream_id.as_str());
+            let stream = match stream_id {
+                Some(stream_id) => self.transmitter.find(stream_id).await?,
+                None => None,
+            };
+            self.transmitter
+                .authorize(
+                    SsfTransmitterOperation::OutboxRead,
+                    stream.as_ref().map(SsfEventStream::receiver),
+                    stream_id,
+                )
+                .await?;
+        }
+        Ok(entry)
     }
 
     /// Queues entries anew that were given up or delivered: they are tried as if they had just
@@ -2382,6 +2635,7 @@ impl SsfOutboxAdministration {
     /// is there for the next poll request. Entries of other transmitters are left alone.
     /// Returns how many were queued anew.
     pub async fn retry(&self, ids: &[String]) -> Result<usize, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::OutboxRetry).await?;
         let (outbox, issuer) = self.store();
         let queued = outbox.requeue(issuer, ids).await?;
         if queued > 0 {
@@ -2393,6 +2647,7 @@ impl SsfOutboxAdministration {
     /// Removes entries for good, and says how many. Entries of other transmitters are left
     /// alone.
     pub async fn delete(&self, ids: &[String]) -> Result<usize, SsfTransmitterError> {
+        self.authorize(SsfTransmitterOperation::OutboxDelete).await?;
         let (outbox, issuer) = self.store();
         Ok(outbox.delete(issuer, ids).await?)
     }

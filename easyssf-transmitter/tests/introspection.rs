@@ -319,3 +319,94 @@ async fn token_is_posted_to_the_introspection_endpoint_as_the_client() {
         assert!(basic.introspect("t").await.is_err());
     }
 }
+
+const LONG_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn client_assertion_needs_a_secret_that_is_long_enough_and_an_audience() {
+    let url = Url::parse("https://login.example/realms/demo/introspect").unwrap();
+    // RFC 7518, section 3.2
+    let short = HttpSsfTokenIntrospector::new(url.clone(), "transmitter", "s3cret", Endpoint::default(), &[])
+        .unwrap()
+        .with_client_assertion(AUTHORIZATION_SERVER)
+        .err()
+        .expect("a secret that is too short to sign with");
+    // and the secret is not what says so
+    assert!(!short.contains("s3cret"), "{short}");
+    for audience in ["", " "] {
+        assert!(
+            HttpSsfTokenIntrospector::new(url.clone(), "transmitter", LONG_SECRET, Endpoint::default(), &[])
+                .unwrap()
+                .with_client_assertion(audience)
+                .is_err()
+        );
+    }
+    // said without the audience: nothing is sent, and no secret either
+    let endpoint = Endpoint::default();
+    let unnamed = HttpSsfTokenIntrospector::new(url, "transmitter", LONG_SECRET, endpoint.clone(), &[])
+        .unwrap()
+        .with_authentication(SsfIntrospectionClientAuthentication::Jwt);
+    assert!(unnamed.introspect("opaque").await.is_err());
+    assert!(endpoint.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn client_authenticates_with_an_assertion_signed_with_its_secret_where_that_is_its_way() {
+    let url = Url::parse("https://login.example/realms/demo/introspect").unwrap();
+    let endpoint = Endpoint::default();
+    let clock = TestClock::new();
+    let introspector = HttpSsfTokenIntrospector::new(url, "transmitter", LONG_SECRET, endpoint.clone(), &[])
+        .unwrap()
+        .with_client_assertion(AUTHORIZATION_SERVER)
+        .unwrap()
+        .with_clock(clock.clock());
+    introspector.introspect("opaque").await.unwrap();
+    introspector.introspect("opaque").await.unwrap();
+    let requests = endpoint.0.lock().unwrap().clone();
+    let request = &requests[0];
+    assert_eq!(request.header("Authorization"), None);
+    let body = request.body.as_deref().unwrap();
+    // the secret signs and is not sent
+    assert!(
+        !body.contains(LONG_SECRET) && !body.contains("client_secret="),
+        "{body}"
+    );
+    let form = |request: &SsfHttpRequest| -> std::collections::HashMap<String, String> {
+        url::form_urlencoded::parse(request.body.as_deref().unwrap().as_bytes())
+            .into_owned()
+            .collect()
+    };
+    let sent = form(request);
+    assert_eq!(sent["token"], "opaque");
+    assert_eq!(
+        sent["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    );
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_audience(&[AUTHORIZATION_SERVER]);
+    validation.validate_exp = false;
+    let assertion = |form: &std::collections::HashMap<String, String>| {
+        jsonwebtoken::decode::<Map<String, Value>>(
+            &form["client_assertion"],
+            &jsonwebtoken::DecodingKey::from_secret(LONG_SECRET.as_bytes()).unwrap(),
+            &validation,
+        )
+        .expect("an assertion signed with the secret")
+        .claims
+    };
+    // RFC 7523, section 3
+    let claims = assertion(&sent);
+    assert_eq!(claims["iss"], "transmitter");
+    assert_eq!(claims["sub"], "transmitter");
+    assert_eq!(claims["aud"], AUTHORIZATION_SERVER);
+    let now = (clock.clock())()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(claims["iat"], now);
+    assert_eq!(claims["exp"], now + 60);
+    // for one use
+    let jti = claims["jti"].as_str().unwrap();
+    assert!(!jti.is_empty());
+    assert_ne!(jti, assertion(&form(&requests[1]))["jti"].as_str().unwrap());
+}

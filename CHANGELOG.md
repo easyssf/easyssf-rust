@@ -334,6 +334,18 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   published either, serves its endpoints with axum, for one transmitter or one for each tenant.
   Its metadata names `urn:ietf:rfc:6750` as its authorization scheme by default, as the Java
   transmitter does.
+  With `public-push-endpoints-only` it pushes to public addresses only: an endpoint whose host
+  is, or leads to, a loopback, private, link-local or otherwise not public address is refused
+  when a stream names it and again before every push (`is_public_address`,
+  `SsfTransmitterBuilder::push_host_resolver`). An `SsfTransmitterAuthorizer` says whether
+  whoever calls may do what the application operates a transmitter with
+  (`SsfTransmitterOperation`, `as_system`, `SsfTransmitterErrorReason::AccessDenied`), an
+  `SsfPushAuthorizer` sends a push in the way its receiver takes it for authorized, and the
+  introspection endpoint is called with `client_secret_jwt` where that is asked for
+  (`HttpSsfTokenIntrospector::with_client_assertion`, `introspection.client-assertion-audience`).
+  An `SsfTransmitterObservations` lets a tracer follow an event from its publication to its
+  push across the outbox, and the pushes to a receiver carry the trace context where its
+  registration says so (`trace_propagation`).
   What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an
   HTTP client or a store said: a push that failed is kept in the outbox by what an
   `SsfHttpError` says, a SET that is refused by its error code if it is a known one and without

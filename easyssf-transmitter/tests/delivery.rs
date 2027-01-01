@@ -1059,3 +1059,34 @@ async fn event_is_published_from_a_spawned_task() {
     let published = spawnable(transmitter.publish(&event, &subject)).await.unwrap();
     assert!(published.is_empty(), "no stream asked for it: {published:?}");
 }
+
+/// A host name may lead somewhere else than it did when the stream was created.
+#[tokio::test]
+async fn set_for_a_host_that_leads_into_a_private_network_by_now_is_given_up() {
+    let receiver = PushReceiver::accepting();
+    let inside = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = inside.clone();
+    let mut settings = settings();
+    settings.public_push_endpoints_only = true;
+    let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+        .http_client(receiver.clone())
+        .push_host_resolver(move |_| {
+            let address = match asked.load(std::sync::atomic::Ordering::SeqCst) {
+                true => "169.254.169.254",
+                false => "93.184.216.34",
+            };
+            vec![address.parse().unwrap()]
+        })
+        .build()
+        .unwrap();
+    let stream_id = create_stream(&endpoints(&transmitter), push_delivery()).await;
+    publish(&transmitter).await;
+    inside.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(transmitter.drain_now().await.given_up, 1);
+    assert_eq!(receiver.pushed(), 0);
+    let entry = &transmitter.outbox_entries(&stream_id).await.unwrap()[0];
+    assert_eq!(
+        entry.last_error.as_deref(),
+        Some("the push endpoint is not allowed: delivery.endpoint_url must not lead into a private network")
+    );
+}

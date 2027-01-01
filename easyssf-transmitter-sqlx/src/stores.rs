@@ -504,6 +504,16 @@ fn kind(delivery: SsfDeliveryMethod) -> &'static str {
 }
 
 impl SqlSsfOutboxStore {
+    /// What is kept with a SET next to its columns, as the Java library has it: the generation
+    /// of its stream, and what a tracer wants carried to its push.
+    fn metadata(entry: &SsfOutboxEntry) -> String {
+        let mut metadata = json!({ "generation": entry.generation });
+        if !entry.carried.is_empty() {
+            metadata["trace"] = json!(entry.carried);
+        }
+        metadata.to_string()
+    }
+
     fn entry(&self, row: &SsfSqlRow) -> Result<SsfOutboxEntry, BoxError> {
         let unreadable = |what: &str| unreadable(&self.table, what);
         let text = |index: usize, what: &str| row.string(index).ok_or_else(|| unreadable(what));
@@ -513,8 +523,18 @@ impl SqlSsfOutboxStore {
             _ => return Err(unreadable("KIND")),
         };
         let status = SsfOutboxStatus::from_value(&text(5, "STATUS")?).ok_or_else(|| unreadable("STATUS"))?;
-        let generation = object(row.string(7))
-            .and_then(|metadata| metadata.get("generation").and_then(Value::as_u64))
+        let metadata = object(row.string(7)).unwrap_or_default();
+        let generation = metadata.get("generation").and_then(Value::as_u64).unwrap_or_default();
+        // what a tracer had kept with the SET, by the name the Java library keeps it with
+        let carried = metadata
+            .get("trace")
+            .and_then(Value::as_object)
+            .map(|trace| {
+                trace
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                    .collect()
+            })
             .unwrap_or_default();
         Ok(SsfOutboxEntry {
             id: text(0, "ID")?,
@@ -530,6 +550,7 @@ impl SqlSsfOutboxStore {
             last_error: row.string(10),
             dead_letter_cause: row.string(11).as_deref().and_then(SsfDeadLetterCause::from_value),
             generation,
+            carried,
             queued_at: time_of_millis(row.i64(12).unwrap_or_default()),
             settled_at: row.i64(13).map(time_of_millis),
         })
@@ -591,7 +612,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
             entry.event_type.as_str().into(),
             entry.status.value().into(),
             entry.set.as_str().into(),
-            json!({ "generation": entry.generation }).to_string().into(),
+            Self::metadata(entry).into(),
             i64::from(entry.attempts).into(),
             entry.next_attempt_at.map_or(0, millis).into(),
             millis(entry.queued_at).into(),

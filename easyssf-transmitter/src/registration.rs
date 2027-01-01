@@ -34,6 +34,7 @@ pub struct SsfReceiverRegistration {
     default_stream_status: Option<SsfStreamState>,
     verify_stream_after_creation: Option<bool>,
     verification_regardless_of_status: Option<bool>,
+    trace_propagation: Option<bool>,
     profile: SsfProfile,
     attributes: Map<String, Value>,
 }
@@ -61,6 +62,7 @@ impl SsfReceiverRegistration {
             default_stream_status: None,
             verify_stream_after_creation: None,
             verification_regardless_of_status: None,
+            trace_propagation: None,
             profile: SsfProfile::Ssf10,
             attributes: Map::new(),
         }
@@ -246,6 +248,22 @@ impl SsfReceiverRegistration {
         self.verification_regardless_of_status
     }
 
+    /// Whether the pushes to this receiver carry the trace context of the transmitter, `None`
+    /// if the registration does not say: they do not then.
+    pub fn registered_trace_propagation(&self) -> Option<bool> {
+        self.trace_propagation
+    }
+
+    /// Whether the pushes to this receiver carry the trace context of the transmitter (W3C
+    /// Trace Context, `traceparent` and `tracestate`), so that what the receiver does with a SET
+    /// shows in the same trace as its publication. It tells the receiver the identifiers of
+    /// the traces of the transmitter, which is why it is said for each receiver and nothing is
+    /// sent unless it is: for a receiver of the same organisation, usually.
+    pub fn trace_propagation(mut self, propagated: bool) -> Self {
+        self.trace_propagation = Some(propagated);
+        self
+    }
+
     /// What the application keeps with the receiver.
     pub fn registered_attributes(&self) -> &Map<String, Value> {
         &self.attributes
@@ -303,6 +321,9 @@ impl SsfReceiverRegistration {
         }
         if let Some(regardless) = self.verification_regardless_of_status {
             claims.insert("verification_regardless_of_status".to_owned(), regardless.into());
+        }
+        if let Some(propagated) = self.trace_propagation {
+            claims.insert("trace_propagation".to_owned(), propagated.into());
         }
         // by the names the Java library keeps it with; SSF 1.0 is what a registration without
         // the member speaks
@@ -376,6 +397,7 @@ impl SsfReceiverRegistration {
         };
         registration.verify_stream_after_creation = flag("verify_stream_after_creation")?;
         registration.verification_regardless_of_status = flag("verification_regardless_of_status")?;
+        registration.trace_propagation = flag("trace_propagation")?;
         // a profile that is not known is not taken for SSF 1.0: the SETs would have another shape
         // than the receiver reads
         registration.profile = match claims.get("profile") {

@@ -243,6 +243,10 @@ pub struct SsfTransmitterConfig {
     /// The `http` URLs SETs are pushed to, as patterns; none, and the transmitter pushes over
     /// https only. For development.
     pub insecure_push_endpoint_urls: Vec<String>,
+    /// Whether SETs are pushed to public addresses only: an endpoint whose host is, or leads to,
+    /// a loopback, private or link-local address is refused, when a stream is created and
+    /// before every push. Off by default.
+    pub public_push_endpoints_only: Option<bool>,
     /// The receivers that may call the transmitter, by their names: the audience of their SETs.
     #[serde(deserialize_with = "in_order")]
     pub receivers: Vec<(String, SsfTransmitterReceiverConfig)>,
@@ -383,6 +387,10 @@ pub struct SsfTransmitterReceiverConfig {
     /// Whether a stream of this receiver gets its verification events also while it is paused
     /// or disabled.
     pub verification_regardless_of_status: Option<bool>,
+    /// Whether the pushes to this receiver carry the trace context of the transmitter
+    /// (`traceparent`, `tracestate`). Not by default: it tells the receiver the identifiers of
+    /// the traces of the transmitter.
+    pub trace_propagation: Option<bool>,
     /// The profile the receiver speaks: `ssf-1-0`, the default, or `sse-caep` for a receiver of
     /// the drafts, which the transmitter has to speak as well (`profiles`).
     pub profile: Option<SsfProfileConfig>,
@@ -433,9 +441,12 @@ pub struct SsfIntrospectionConfig {
     pub client_id: Option<String>,
     /// The secret of that client. Keep it out of the sources.
     pub client_secret: Option<String>,
-    /// How that client authenticates: `client-secret-basic`, the default, or
-    /// `client-secret-post`.
+    /// How that client authenticates: `client-secret-basic`, the default,
+    /// `client-secret-post` or `client-secret-jwt`.
     pub client_authentication: Option<SsfIntrospectionAuthenticationConfig>,
+    /// Whom the JWT of `client-secret-jwt` is for: the issuer of the authorization server
+    /// unless it is named otherwise here (RFC 7523, section 3 leaves it open).
+    pub client_assertion_audience: Option<String>,
 }
 
 impl fmt::Debug for SsfIntrospectionConfig {
@@ -446,6 +457,7 @@ impl fmt::Debug for SsfIntrospectionConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &self.client_secret.as_ref().map(|_| "***"))
             .field("client_authentication", &self.client_authentication)
+            .field("client_assertion_audience", &self.client_assertion_audience)
             .finish()
     }
 }
@@ -458,6 +470,8 @@ pub enum SsfIntrospectionAuthenticationConfig {
     ClientSecretBasic,
     /// In the body of the request.
     ClientSecretPost,
+    /// With a JWT signed with the secret, which is not sent then (RFC 7523, section 2.2).
+    ClientSecretJwt,
 }
 
 /// The endpoints the receivers call, at `easyssf.transmitter.endpoints`.
@@ -624,6 +638,10 @@ impl SsfTransmitterConfig {
             &mut settings.stream_per_delivery_method,
             self.stream_per_delivery_method,
         );
+        set(
+            &mut settings.public_push_endpoints_only,
+            self.public_push_endpoints_only,
+        );
         let outbox = &self.outbox;
         set(&mut settings.outbox.interval, outbox.interval);
         set(&mut settings.outbox.batch_size, outbox.batch_size);
@@ -715,6 +733,9 @@ impl SsfTransmitterConfig {
             }
             if let Some(regardless) = receiver.verification_regardless_of_status {
                 registration = registration.verification_regardless_of_status(regardless);
+            }
+            if let Some(propagated) = receiver.trace_propagation {
+                registration = registration.trace_propagation(propagated);
             }
             registrations.push(registration);
         }
@@ -948,13 +969,18 @@ impl SsfTransmitterConfig {
                         http.clone(),
                         &oauth2.insecure_urls,
                     )
-                    .map_err(|e| SsfTransmitterConfigError::at(key("uri"), e))?
-                    .with_authentication(match introspection.client_authentication {
+                    .map_err(|e| SsfTransmitterConfigError::at(key("uri"), e))?;
+                    let introspector = match introspection.client_authentication {
                         Some(SsfIntrospectionAuthenticationConfig::ClientSecretPost) => {
-                            SsfIntrospectionClientAuthentication::Post
+                            introspector.with_authentication(SsfIntrospectionClientAuthentication::Post)
                         }
-                        _ => SsfIntrospectionClientAuthentication::Basic,
-                    });
+                        Some(SsfIntrospectionAuthenticationConfig::ClientSecretJwt) => introspector
+                            .with_client_assertion(
+                                text(introspection.client_assertion_audience.as_ref()).unwrap_or(issuer.uri),
+                            )
+                            .map_err(|e| SsfTransmitterConfigError::at(key("client-secret"), e))?,
+                        _ => introspector.with_authentication(SsfIntrospectionClientAuthentication::Basic),
+                    };
                     let mut authenticator =
                         IntrospectionSsfReceiverAuthenticator::new(issuer.uri, clients, introspector)
                             .with_audiences(oauth2.audiences.clone())
