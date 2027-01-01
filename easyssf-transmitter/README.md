@@ -112,6 +112,13 @@ backoff = ["2s", "10s", "1m"]
 [easyssf.transmitter.oauth2]
 # audiences = ["ssf-api"]                    introspection-cache-duration = "30s"
 # client-token-claims = { preferred_username = "service-account-{client_id:lowercase}" }
+# manage-scope = "ssf.manage"                read-scope = "ssf.read"
+# client-id-claims = ["client_id", "azp"]
+
+# the key that signs, or the keys; without either the application has a signer of its own
+[easyssf.transmitter.signing]
+# jwk-location = "/run/secrets/ssf-signing-key.json"
+# jwk-set-location = "/run/secrets/ssf-signing-keys.json"
 
 [easyssf.transmitter.endpoints]
 # max-request-size = "256KB"                 cors.enabled = true
@@ -119,8 +126,9 @@ backoff = ["2s", "10s", "1m"]
 
 ```rust
 shared.apply()?;                                            // SsfConfig: families and aliases first
+let signer = config.signer()?.unwrap_or_else(JwtSsfSetSigner::generate);   // `signing`, or a key for this run
 let transmitter = config
-    .builder(JwtSsfSetSigner::generate())?                  // settings, registrations, subject matcher
+    .builder(signer)?                                       // settings, registrations, subject matcher
     .http_client(http.clone())
     .build()?;
 let endpoints = config.endpoints(transmitter.clone(), http)?;   // who may call, CORS
@@ -143,11 +151,25 @@ and two authorization servers that are to be introspected, as an opaque token wo
 both (RFC 7662, section 4). Nothing is called when the transmitter starts: the metadata and the
 keys of an authorization server are read when its first token comes.
 
-Not in the configuration: the signing key (the application hands the transmitter its signer),
-the stores (`easyssf-transmitter-sqlx` applies them to the builder), and of the Java starter
-`administration`, `authorization-server`, `metrics`, `observations`,
-`public-push-endpoints-only`, the scopes and client identifier claims of `oauth2`, and
-`client-registration` and `trace-propagation` of a receiver.
+`signing` names the private key as a JWK (RFC 7517) in a JSON file, RSA with its primes or EC
+of the curve P-256 or P-384, with its `kid` and, to sign with another algorithm than RS256 or
+the one of its curve, its `alg` (`JwtSsfSetSigner::of_jwk`). `jwk-set-location` names a JWK Set
+in its place: the first private key signs and all keys are published, so that a key is changed
+by putting the new one first and leaving the one before in the set until the SETs signed with
+it are delivered (`of_jwk_set`). A key whose public part does not verify what it signs is
+refused, and neither the file nor anything in it is repeated in a message. ES512 is not signed
+with: the JWT library has no P-521.
+
+An authorization server that names its scopes or the client of its tokens in its own way is
+told with `oauth2.manage-scope`, `read-scope` and `client-id-claims`
+(`with_scopes`, `with_client_id_claims` of the two authenticators); the scopes of the default
+allow nothing then.
+
+Not in the configuration: the stores (`easyssf-transmitter-sqlx` applies them to the builder),
+and of the Java starter `administration`, `authorization-server`, `metrics`, `observations`,
+`client-registration` of a receiver, and of its outbox `per-stream-batch-size`,
+`delivery-concurrency`, `parallel` and `poll.cleanup-interval`: SETs are pushed one after
+another, by one instance at a time for each SET.
 
 ## Who may call
 
@@ -477,7 +499,8 @@ own stream, is not behind the endpoints:
   [`easyssf-transmitter-sqlx`](../easyssf-transmitter-sqlx) has them on a database, with the
   schema and the migrations of the Java library. A store that fails makes the transmitter answer
   503 and leave what it was delivering for its next look. The signing key is not kept: a
-  transmitter that is to keep its key over a restart is given one.
+  transmitter that is to keep its key over a restart is given one, from a file with
+  `signing.jwk-location` or `JwtSsfSetSigner::of_jwk`.
 - **Publishing inside a transaction of the application** is not there: a store does not take
   part in a transaction of the caller, so there is no push after a commit to wait for. The SET
   is queued before it is pushed, and what a failure leaves behind is picked up by

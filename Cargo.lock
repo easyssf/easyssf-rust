@@ -1085,6 +1085,7 @@ dependencies = [
  "humantime-serde",
  "jsonwebtoken",
  "metrics",
+ "p256",
  "p384",
  "serde",
  "serde_json",

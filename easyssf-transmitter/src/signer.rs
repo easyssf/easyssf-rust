@@ -72,6 +72,158 @@ impl JwtSsfSetSigner {
         })
     }
 
+    /// A signer for a private key as a file or a secret holds it: a JWK (RFC 7517) in JSON, an
+    /// RSA key with its primes (RFC 7518, section 6.3.2) or an EC key of the curve P-256 or
+    /// P-384, with its `kid`. It signs with the `alg` of the key if it has one, else with the
+    /// algorithm of its curve or with `RS256`, which the CAEP Interoperability Profile 1.0
+    /// requires (section 2.6).
+    ///
+    /// # Errors
+    ///
+    /// If it is no such key, as [`new`](Self::new) has it, or if what it signs is not verified
+    /// by its public part. Nothing of the key is repeated.
+    pub fn of_jwk(jwk: &str) -> Result<Self, String> {
+        let jwk: Map<String, Value> = serde_json::from_str(jwk).map_err(|_| "Not a JWK".to_owned())?;
+        let (key, algorithm, key_id) = Self::private_key(&jwk)?;
+        Self::new(key, algorithm, &key_id, jwk)
+    }
+
+    /// A signer for a set of keys as a file or a secret holds it, a JWK Set (RFC 7517, section
+    /// 5) in JSON: the first private key signs, and all keys are published. It is the form in
+    /// which several instances of an application are given the same keys, and in which a key is
+    /// changed for all of them: a new set with the new key first and the key before still in it.
+    ///
+    /// # Errors
+    ///
+    /// If it is no JWK Set, has no private key, or as [`of_jwk`](Self::of_jwk) and
+    /// [`with_published_keys`](Self::with_published_keys) have it.
+    pub fn of_jwk_set(jwk_set: &str) -> Result<Self, String> {
+        let not_a_set = || "Not a JWK Set".to_owned();
+        let mut set: Map<String, Value> = serde_json::from_str(jwk_set).map_err(|_| not_a_set())?;
+        let Some(Value::Array(keys)) = set.remove("keys") else {
+            return Err(not_a_set());
+        };
+        let mut keys = keys
+            .into_iter()
+            .map(|key| match key {
+                Value::Object(key) => Ok(key),
+                _ => Err(not_a_set()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(signing) = keys.iter().position(|key| key.contains_key("d")) else {
+            return Err("The JWK Set has no private key to sign with".to_owned());
+        };
+        let signing = keys.remove(signing);
+        let (key, algorithm, key_id) = Self::private_key(&signing)?;
+        Self::new(key, algorithm, &key_id, signing)?.with_published_keys(keys)
+    }
+
+    /// The key a private JWK is, the algorithm it signs with and its `kid`.
+    fn private_key(jwk: &Map<String, Value>) -> Result<(EncodingKey, Algorithm, String), String> {
+        let text = |name: &str| jwk.get(name).and_then(Value::as_str);
+        let number = |name: &str| {
+            text(name)
+                .and_then(|value| URL_SAFE_NO_PAD.decode(value).ok())
+                .filter(|bytes| !bytes.is_empty())
+        };
+        let Some(key_id) = text("kid").filter(|kid| !kid.trim().is_empty()) else {
+            return Err("A key that signs has a key id".to_owned());
+        };
+        let named: Option<Algorithm> = match jwk.get("alg") {
+            None | Some(Value::Null) => None,
+            Some(alg) => Some(
+                serde_json::from_value(alg.clone())
+                    .map_err(|_| "The alg of the key is no algorithm a SET is signed with".to_owned())?,
+            ),
+        };
+        let no_private_key = || "The key has no private part to sign with".to_owned();
+        let (key, algorithm) = match text("kty") {
+            Some("RSA") => {
+                let algorithm = named.unwrap_or(Algorithm::RS256);
+                let suits = matches!(
+                    algorithm,
+                    Algorithm::RS256
+                        | Algorithm::RS384
+                        | Algorithm::RS512
+                        | Algorithm::PS256
+                        | Algorithm::PS384
+                        | Algorithm::PS512
+                );
+                if !suits {
+                    return Err("The alg of the key is none an RSA key signs with".to_owned());
+                }
+                if jwk.contains_key("oth") {
+                    return Err("An RSA key with more than two primes is not signed with".to_owned());
+                }
+                let (Some(n), Some(e)) = (number("n"), number("e")) else {
+                    return Err("The key is no RSA key: n or e is missing".to_owned());
+                };
+                // RFC 7518, section 3.3: 2048 bits or more
+                let leading = n.iter().take_while(|byte| **byte == 0).count();
+                if n.len() - leading < 256 {
+                    return Err("An RSA key that signs has 2048 bits or more".to_owned());
+                }
+                let d = number("d").ok_or_else(no_private_key)?;
+                let mut integers = vec![vec![0], n, e, d];
+                // RFC 7518, section 6.3.2: a producer should have them, and PKCS #1 needs them
+                for member in ["p", "q", "dp", "dq", "qi"] {
+                    integers.push(number(member).ok_or_else(|| {
+                        "A private RSA key has its primes and what is computed of them: p, q, dp, dq and qi".to_owned()
+                    })?);
+                }
+                (EncodingKey::from_rsa_der(&rsa_private_key_der(&integers)), algorithm)
+            }
+            Some("EC") => {
+                let d = number("d").ok_or_else(no_private_key)?;
+                let not_a_key = |_| "The key is no private key of its curve".to_owned();
+                let (pem, algorithm) = match text("crv") {
+                    Some("P-256") => (
+                        p256::SecretKey::from_slice(&d)
+                            .map_err(not_a_key)?
+                            .to_pkcs8_pem(Default::default()),
+                        Algorithm::ES256,
+                    ),
+                    Some("P-384") => (
+                        p384::SecretKey::from_slice(&d)
+                            .map_err(not_a_key)?
+                            .to_pkcs8_pem(Default::default()),
+                        Algorithm::ES384,
+                    ),
+                    _ => return Err("An EC key that signs is one of the curve P-256 or P-384".to_owned()),
+                };
+                if named.is_some_and(|named| named != algorithm) {
+                    return Err("The alg of the key is not the one of its curve".to_owned());
+                }
+                let pem = pem.map_err(|_| "The key is no private key of its curve".to_owned())?;
+                let key = EncodingKey::from_ec_pem(pem.as_bytes())
+                    .map_err(|_| "The key is no private key of its curve".to_owned())?;
+                (key, algorithm)
+            }
+            _ => return Err("A SET is signed with an RSA or an EC key".to_owned()),
+        };
+        // what it signs is verified by what is published of it: a key whose parts do not
+        // belong together would sign SETs no receiver takes
+        let mut header = Header::new(algorithm);
+        header.kid = Some(key_id.to_owned());
+        let verified = jsonwebtoken::encode(&header, &json!({}), &key)
+            .ok()
+            .is_some_and(|signed| {
+                let public = Value::Object(Self::public_part(jwk.clone()));
+                let mut validation = jsonwebtoken::Validation::new(algorithm);
+                validation.required_spec_claims.clear();
+                validation.validate_exp = false;
+                validation.validate_aud = false;
+                serde_json::from_value::<jsonwebtoken::jwk::Jwk>(public)
+                    .ok()
+                    .and_then(|public| jsonwebtoken::DecodingKey::from_jwk(&public).ok())
+                    .is_some_and(|public| jsonwebtoken::decode::<Value>(&signed, &public, &validation).is_ok())
+            });
+        if !verified {
+            return Err("What the key signs is not verified by its public part".to_owned());
+        }
+        Ok((key, algorithm, key_id.to_owned()))
+    }
+
     /// The key that signs as it is published.
     fn signing_key(algorithm: Algorithm, key_id: &str, jwk: Map<String, Value>) -> Result<Map<String, Value>, String> {
         if key_id.trim().is_empty() {
@@ -287,6 +439,36 @@ impl SsfSetSigner for JwtSsfSetSigner {
             .collect();
         json!({ "keys": published })
     }
+}
+
+/// `RSAPrivateKey` of PKCS #1 (RFC 8017, appendix A.1.2) in DER: a sequence of the version, n,
+/// e, d, p, q, dp, dq and qi, each an unsigned integer in big endian.
+fn rsa_private_key_der(integers: &[Vec<u8>]) -> Vec<u8> {
+    fn with_length(tag: u8, content: Vec<u8>) -> Vec<u8> {
+        let mut der = vec![tag];
+        match content.len() {
+            length if length < 0x80 => der.push(length as u8),
+            length => {
+                let bytes = length.to_be_bytes();
+                let significant = &bytes[bytes.iter().take_while(|byte| **byte == 0).count()..];
+                der.push(0x80 | significant.len() as u8);
+                der.extend_from_slice(significant);
+            }
+        }
+        der.extend(content);
+        der
+    }
+    let mut sequence = Vec::new();
+    for integer in integers {
+        let leading = integer.iter().take_while(|byte| **byte == 0).count();
+        let mut content = integer[leading..].to_vec();
+        // an INTEGER is signed: one whose first bit is set, and zero, get a zero byte in front
+        if content.first().is_none_or(|first| first & 0x80 != 0) {
+            content.insert(0, 0);
+        }
+        sequence.extend(with_length(0x02, content));
+    }
+    with_length(0x30, sequence)
 }
 
 impl std::fmt::Debug for JwtSsfSetSigner {

@@ -35,8 +35,7 @@
 //!
 //! A key the configuration does not know is refused and not passed over: a setting that is
 //! misspelled, or one the Java starter has and this transmitter has not, would otherwise look as
-//! if it held. What is not here: `signing` (the application hands the transmitter its signer),
-//! `jdbc` (the stores are applied by `easyssf-transmitter-sqlx`), `administration`,
+//! if it held. What is not here: `jdbc` (the stores are applied by `easyssf-transmitter-sqlx`), `administration`,
 //! `authorization-server`, `metrics`, `observations`, and `client-registration` of a receiver.
 
 use std::collections::{HashMap, HashSet};
@@ -66,7 +65,7 @@ use crate::registration::{
     InMemorySsfReceiverRegistrationStore, SsfReceiverRegistration, SsfReceiverRegistrationStore,
 };
 use crate::settings::{SsfDefaultSubjects, SsfInactivityAction, SsfTransmitterSettings};
-use crate::signer::SsfSetSigner;
+use crate::signer::{JwtSsfSetSigner, SsfSetSigner};
 use crate::subjects::SsfUriOriginSubjectMatcher;
 use crate::transmitter::{SsfTransmitter, SsfTransmitterBuilder};
 
@@ -254,6 +253,23 @@ pub struct SsfTransmitterConfig {
     pub outbox: SsfOutboxConfig,
     /// What holds for the receivers that are OAuth 2.0 clients.
     pub oauth2: SsfTransmitterOAuth2Config,
+    /// The key the transmitter signs its SETs with.
+    pub signing: SsfSigningConfig,
+}
+
+/// The key the transmitter signs its SETs with, at `easyssf.transmitter.signing`: one of the
+/// two, or neither for a key the application has or generates.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+pub struct SsfSigningConfig {
+    /// The file of the private key as a JWK (RFC 7517) in JSON, RSA or EC, with its `kid` and,
+    /// to sign with another algorithm than RS256 or the one of its curve, its `alg`.
+    pub jwk_location: Option<String>,
+    /// The file of the keys as a JWK Set (RFC 7517, section 5), in place of `jwk-location`:
+    /// the first private key signs, and all keys are published. To change the key, put the new
+    /// one first and leave the one before in the set until the SETs signed with it are
+    /// delivered; all instances get the same file.
+    pub jwk_set_location: Option<String>,
 }
 
 /// A delivery method as a configuration names it.
@@ -791,6 +807,50 @@ impl SsfTransmitterConfig {
             }
         }
         Ok(())
+    }
+
+    /// The signer with the key or the keys `signing` names, `None` if it names none: the
+    /// application hands the transmitter a signer of its own then, or one with a key that is
+    /// [generated](JwtSsfSetSigner::generate), which every instance and every start has another
+    /// of.
+    ///
+    /// # Errors
+    ///
+    /// If both are named, or a file cannot be read or holds no key to sign with. Neither the
+    /// file nor anything in it is repeated.
+    pub fn signer(&self) -> Result<Option<JwtSsfSetSigner>, SsfTransmitterConfigError> {
+        let location = |set: &Option<String>| SsfTransmitterReceiverConfig::text(set.as_ref()).map(str::to_owned);
+        let (key, keys) = (
+            location(&self.signing.jwk_location),
+            location(&self.signing.jwk_set_location),
+        );
+        let (setting, location, a_set) = match (key, keys) {
+            (Some(_), Some(_)) => {
+                return Err(SsfTransmitterConfigError::at(
+                    Self::key("signing.jwk-set-location"),
+                    "Set either jwk-location, for one key, or jwk-set-location, for several, not both",
+                ));
+            }
+            (None, None) => return Ok(None),
+            (Some(key), None) => ("signing.jwk-location", key, false),
+            (None, Some(keys)) => ("signing.jwk-set-location", keys, true),
+        };
+        let refused = |why: &str| SsfTransmitterConfigError::at(Self::key(setting), why);
+        // as a Spring resource names a file
+        let path = location.strip_prefix("file:").unwrap_or(&location);
+        // not what the file system said, which names the file
+        let content = std::fs::read_to_string(path).map_err(|_| refused("The file could not be read"))?;
+        let signer = match a_set {
+            true => JwtSsfSetSigner::of_jwk_set(&content),
+            false => JwtSsfSetSigner::of_jwk(&content),
+        }
+        .map_err(|why| refused(&why))?;
+        tracing::info!(
+            key = signer.key_id(),
+            published = ?signer.published_key_ids(),
+            "The transmitter signs with a key of its configuration"
+        );
+        Ok(Some(signer))
     }
 
     /// The builder of the transmitter of this configuration, with its settings, the

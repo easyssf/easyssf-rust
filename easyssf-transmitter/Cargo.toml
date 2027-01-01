@@ -41,6 +41,8 @@ uuid = { workspace = true, features = ["v7"] }
 sha2.workspace = true
 # the key a transmitter generates for itself, `JwtSsfSetSigner::generate`
 p384.workspace = true
+# a key of the curve P-256 that is given as a JWK, `JwtSsfSetSigner::of_jwk`
+p256.workspace = true
 getrandom.workspace = true
 metrics = { workspace = true, optional = true }
 

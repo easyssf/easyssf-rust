@@ -585,6 +585,93 @@ async fn scopes_and_the_claims_of_the_client_are_the_ones_the_configuration_name
     );
 }
 
+/// A file with a key of the tests, gone when it is dropped.
+struct KeyFile(std::path::PathBuf);
+
+impl KeyFile {
+    fn with(content: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("easyssf-test-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, content).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const RSA_KEY: &str = include_str!("keys/test-only-rsa-private.jwk.json");
+
+#[test]
+fn signing_key_that_cannot_be_read_is_refused_by_its_setting_and_not_repeated() {
+    let (key, keys) = (KeyFile::with(RSA_KEY), KeyFile::with("{\"keys\": []}"));
+    let both = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-location = '{}'\njwk-set-location = '{}'",
+        key.path(),
+        keys.path()
+    ))
+    .signer()
+    .unwrap_err();
+    assert_eq!(both.property(), "easyssf.transmitter.signing.jwk-set-location");
+    let missing = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-location = '/nowhere/secret-place/key.json'"
+    ))
+    .signer()
+    .unwrap_err();
+    assert_eq!(missing.property(), "easyssf.transmitter.signing.jwk-location");
+    assert!(!missing.to_string().contains("secret-place"), "{missing}");
+    // a key that is none to sign with: a public one
+    let mut public: serde_json::Map<String, Value> = serde_json::from_str(RSA_KEY).unwrap();
+    let d = public.remove("d").unwrap();
+    let public = KeyFile::with(&Value::Object(public).to_string());
+    let no_key = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-location = '{}'",
+        public.path()
+    ))
+    .signer()
+    .unwrap_err();
+    assert_eq!(no_key.property(), "easyssf.transmitter.signing.jwk-location");
+    assert_eq!(no_key.message(), "The key has no private part to sign with");
+    let no_keys = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-set-location = '{}'",
+        keys.path()
+    ))
+    .signer()
+    .unwrap_err();
+    assert_eq!(no_keys.property(), "easyssf.transmitter.signing.jwk-set-location");
+    assert!(!no_keys.to_string().contains(d.as_str().unwrap()));
+}
+
+#[test]
+fn transmitter_signs_with_the_key_or_the_keys_of_its_configuration() {
+    // no key named: the application has one
+    assert!(config(&format!("issuer = \"{ISSUER}\"")).signer().unwrap().is_none());
+    let key = KeyFile::with(RSA_KEY);
+    let signer = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-location = 'file:{}'",
+        key.path()
+    ))
+    .signer()
+    .unwrap()
+    .unwrap();
+    assert_eq!(signer.key_id(), "test-rsa-1");
+    let keys = KeyFile::with(&format!("{{\"keys\": [{RSA_KEY}]}}"));
+    let signer = config(&format!(
+        "issuer = \"{ISSUER}\"\n[signing]\njwk-set-location = '{}'",
+        keys.path()
+    ))
+    .signer()
+    .unwrap()
+    .unwrap();
+    assert_eq!(signer.published_key_ids(), ["test-rsa-1"]);
+}
+
 // ---- what is made of it
 
 #[tokio::test]
