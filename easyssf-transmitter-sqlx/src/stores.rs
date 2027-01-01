@@ -758,9 +758,13 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         );
         let args = [key(&[issuer]).into(), now.into(), now.into()];
         let candidates = self.db.query(&due, Some(limit), &args).await?;
-        // one at a time, each only if it is still free: another instance asks at the same time
+        // one at a time, each only if it is still free: another instance asks at the same time.
+        // And only if it is still to be pushed: it may have gone the way of its stream since it
+        // was read, and who pushes would hold an entry that is to be fetched, which nothing
+        // moves while it is held
         let claim = format!(
-            "UPDATE {} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE ID = ? AND STATUS = 'PENDING' AND {free}",
+            "UPDATE {} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE ID = ? AND KIND = 'push' AND STATUS = 'PENDING' \
+             AND {free}",
             self.table
         );
         let token = uuid::Uuid::new_v4().to_string();

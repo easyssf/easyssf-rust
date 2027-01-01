@@ -873,6 +873,79 @@ async fn what_waits_follows_its_stream() {
     }
 }
 
+/// After `aStalePushClaimCannotStrandAnEntryOnThePollSide` of the Java library. Another instance
+/// changes the stream after the entry was read as one that is due and before it is taken: it is
+/// to be fetched then, and who pushes does not hold it.
+#[tokio::test]
+async fn set_that_went_to_the_poll_while_it_was_taken_to_be_pushed_is_not_held() {
+    use easyssf_core::sql::{SsfSqlError, SsfSqlRow, SsfSqlValue};
+
+    /// A database on which something happens right before an entry is claimed, once.
+    struct ChangedMeanwhile {
+        db: Arc<dyn SsfSqlOperations>,
+        change: Mutex<Option<SsfTransmitterSqlStores>>,
+    }
+    #[async_trait::async_trait]
+    impl SsfSqlOperations for ChangedMeanwhile {
+        async fn update(&self, sql: &str, args: &[SsfSqlValue]) -> Result<u64, SsfSqlError> {
+            if sql.contains("SET CLAIM_TOKEN = ?") {
+                let change = self.change.lock().unwrap().take();
+                if let Some(stores) = change {
+                    stores
+                        .outbox()
+                        .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, SystemTime::now())
+                        .await
+                        .unwrap();
+                }
+            }
+            self.db.update(sql, args).await
+        }
+
+        async fn query(
+            &self,
+            sql: &str,
+            max_rows: Option<usize>,
+            args: &[SsfSqlValue],
+        ) -> Result<Vec<SsfSqlRow>, SsfSqlError> {
+            self.db.query(sql, max_rows, args).await
+        }
+
+        async fn execute(&self, sql: &str) -> Result<(), SsfSqlError> {
+            self.db.execute(sql).await
+        }
+
+        async fn table_exists(&self, table: &str) -> Result<bool, SsfSqlError> {
+            self.db.table_exists(table).await
+        }
+    }
+
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let outbox = stores.outbox();
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        let pushed = entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &pushed).await.unwrap();
+        let changing: Arc<dyn SsfSqlOperations> = Arc::new(ChangedMeanwhile {
+            db: db.clone(),
+            change: Mutex::new(Some(stores.clone())),
+        });
+        let pusher = SsfTransmitterSqlStores::new(changing, PREFIX).unwrap().outbox();
+        let taken = pusher.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert!(taken.is_empty(), "{name}");
+        let polled = outbox.pending_polls(ISSUER, "s", 10).await.unwrap();
+        assert_eq!(polled.len(), 1, "{name}");
+        assert_eq!(polled[0].claim, None, "{name}");
+        // nobody holds it: it goes back with its stream at once, and is taken to be pushed
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Push, clock.now())
+            .await
+            .unwrap();
+        let taken = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(taken.len(), 1, "{name}");
+    }
+}
+
 /// An instance that took a SET and did not get to it in time: another has it by now, and what
 /// the first says of it afterwards would undo what the other does.
 #[tokio::test]
