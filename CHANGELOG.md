@@ -61,6 +61,10 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
     leniently.
   - `SsfHttpRequest` is shown (`Debug`) with the names of its headers and without their values,
     its body and the query of its URL.
+- `SsfStreamConfiguration::satisfies` compares the `authorization_header` of a push delivery in
+  constant time, as the push endpoint does with the header of a request. The receiver asks it
+  whether the stream a transmitter returned is the one it wants, with the header it expects.
+  Found in the JavaScript port. `easyssf-core` depends on `subtle` for it.
 - `SqlSsfTokenRevocationStore` kept the older of two revocations of the same session or subject
   that two instances recorded at the same moment: the instance with the more recent time found no
   row, the other one wrote its row, and the first then took that row for recorded. A token issued

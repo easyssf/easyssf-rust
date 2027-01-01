@@ -24,6 +24,7 @@ mysql = ["sql", "dep:sqlx", "dep:futures-util", "sqlx/mysql", "sqlx/tls-rustls-r
 serde_json.workspace = true
 url.workspace = true
 async-trait.workspace = true
+subtle.workspace = true
 reqwest = { workspace = true, optional = true, features = ["rustls", "charset", "http2"] }
 encoding_rs = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

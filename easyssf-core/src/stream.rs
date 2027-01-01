@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::SsfDeliveryMethod;
@@ -786,7 +787,8 @@ impl SsfStreamConfiguration {
     /// Whether this stream is what the receiver asks for, so that there is nothing to update: the
     /// SETs go the [same way](SsfStreamDelivery::has_same_target_as), the same events are
     /// requested and the transmitter is known to send the `Authorization` header the receiver
-    /// expects. A transmitter that does not return the header, as it is a secret, leaves that
+    /// expects, which is compared in constant time, as the push endpoint does with the header of
+    /// a request. A transmitter that does not return the header, as it is a secret, leaves that
     /// open, and the stream does not satisfy a request that names one: a header that was changed
     /// since the stream was created would otherwise never reach the transmitter. The same holds
     /// for the [additional properties](SsfStreamRequest::additional_properties) of the request
@@ -801,8 +803,12 @@ impl SsfStreamConfiguration {
             if !requested.has_same_target_as(delivery.as_ref()) {
                 return false;
             }
+            // a secret: compared without saying how much of it is the same by the time it takes
             if let Some(header) = requested.authorization_header()
-                && delivery.as_ref().and_then(SsfStreamDelivery::authorization_header) != Some(header)
+                && !same_secret(
+                    header,
+                    delivery.as_ref().and_then(SsfStreamDelivery::authorization_header),
+                )
             {
                 return false;
             }
@@ -859,6 +865,11 @@ impl std::fmt::Debug for SsfStreamConfiguration {
 
 /// Whether the members hold each of the expected ones with its value. What is asked for is never
 /// `null`, so a member the transmitter leaves out or returns as `null` is another value.
+/// Whether a secret is the one that is expected, in constant time for two of the same length.
+fn same_secret(expected: &str, actual: Option<&str>) -> bool {
+    actual.is_some_and(|actual| bool::from(expected.as_bytes().ct_eq(actual.as_bytes())))
+}
+
 fn holds(members: Option<&Map<String, Value>>, expected: &Map<String, Value>) -> bool {
     expected.iter().all(|(name, value)| {
         members
@@ -1498,6 +1509,20 @@ mod tests {
         );
         assert!(!with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer a"), &events, None).unwrap()));
         assert!(with_header.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer b"), &events, None).unwrap()));
+        // or sends another one than the receiver asks for, of the same length or not
+        let authorized = returned(
+            json!({ "method": "urn:ietf:rfc:8935", "endpoint_url": "https://rx.example/push", "authorization_header": "Bearer secret" }),
+            json!({}),
+        );
+        for other in ["Bearer secreT", "Bearer secret2", "Bearer", "Bearer s\u{e9}cret"] {
+            assert!(
+                !authorized.satisfies(&SsfStreamRequest::push(&endpoint, Some(other), &events, None).unwrap()),
+                "{other}"
+            );
+        }
+        assert!(
+            authorized.satisfies(&SsfStreamRequest::push(&endpoint, Some("Bearer secret"), &events, None).unwrap())
+        );
         // a stream without a delivery satisfies no request that names one
         let bare = SsfStreamConfiguration::new(object(json!({ "stream_id": "s-1" })));
         assert!(!bare.satisfies(&SsfStreamRequest::poll(&[], None).unwrap()));
