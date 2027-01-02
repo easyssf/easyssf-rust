@@ -828,7 +828,7 @@ async fn what_waits_follows_its_stream() {
             .unwrap();
 
         // paused: what waits is held, but for the event that says so
-        outbox.hold(ISSUER, "s", &[updated]).await.unwrap();
+        outbox.hold(ISSUER, "s", &[updated], clock.now()).await.unwrap();
         assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["a"], "{name}");
         assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Pending).await, ["b"], "{name}");
         assert_eq!(jtis(&outbox, "t", SsfOutboxStatus::Pending).await, ["a"], "{name}");
@@ -963,6 +963,65 @@ async fn entry_another_instance_put_off_after_it_was_read_is_not_taken_before_it
         let due = outbox.claim_due_pushes(ISSUER, clock.now(), 1, lease).await.unwrap();
         assert_eq!(due.len(), 1, "{name}");
         assert_eq!((due[0].jti.as_str(), due[0].attempts), ("a", 1), "{name}");
+    }
+}
+
+/// After `holdingLeavesAnEntryToTheTickThatHasItUntilTheClaimHasRunOut` of the Java library. An
+/// entry an instance holds is not held with the others when its stream is paused: a push may be
+/// under way for it, and what the instance says of it afterwards has to count, or a SET the
+/// receiver has would be pushed again when the stream is enabled. One whose instance is gone,
+/// its lease run out, is held.
+#[tokio::test]
+async fn holding_leaves_an_entry_to_the_instance_that_has_it_until_its_lease_ran_out() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        let first = entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &first).await.unwrap();
+        let taken = outbox.claim_due_pushes(ISSUER, clock.now(), 1, lease).await.unwrap();
+        assert_eq!(taken.len(), 1, "{name}");
+        clock.advance(Duration::from_millis(10));
+        let second = entry("2", "s", "b", SsfDeliveryMethod::Push, clock.now());
+        outbox.enqueue_if_absent(ISSUER, &second).await.unwrap();
+        outbox.hold(ISSUER, "s", &[], clock.now()).await.unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["b"], "{name}");
+        let held_by_it = outbox.find(ISSUER, "1").await.unwrap().unwrap();
+        assert_eq!(
+            (held_by_it.status, &held_by_it.claim),
+            (SsfOutboxStatus::Pending, &taken[0].claim),
+            "{name}"
+        );
+        // the push went well, and the instance says so
+        outbox
+            .update(
+                ISSUER,
+                "1",
+                taken[0].claim.as_deref(),
+                &SsfOutboxUpdate::Delivered { at: clock.now() },
+            )
+            .await
+            .unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Delivered).await, ["a"], "{name}");
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["b"], "{name}");
+
+        // an instance that is gone: its lease ran out, and the entry is held with the others
+        outbox.release(ISSUER, "s").await.unwrap();
+        let abandoned = outbox.claim_due_pushes(ISSUER, clock.now(), 1, lease).await.unwrap();
+        assert_eq!(abandoned.len(), 1, "{name}");
+        clock.advance(lease + Duration::from_secs(1));
+        outbox.hold(ISSUER, "s", &[], clock.now()).await.unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["b"], "{name}");
+        outbox
+            .update(
+                ISSUER,
+                "2",
+                abandoned[0].claim.as_deref(),
+                &SsfOutboxUpdate::Delivered { at: clock.now() },
+            )
+            .await
+            .unwrap();
+        assert_eq!(jtis(&outbox, "s", SsfOutboxStatus::Held).await, ["b"], "{name}");
     }
 }
 

@@ -320,8 +320,11 @@ that fails, without counting an attempt. A push that is under way when its strea
 polled one is finished first: if the receiver accepts the SET it is delivered and not offered
 to the poll as well, and if the push fails the stream is read once more and the SET is handed
 over then, without an attempt counted; the same if the stream cannot be read just then.
-What a push says of a SET that was handed over meanwhile changes nothing. Delivery is at least
-once.
+What a push says of a SET that was handed over meanwhile changes nothing. A stream that is
+paused while a push is under way leaves that push to finish as well: a SET the receiver accepts
+is delivered and not pushed again when the stream is enabled, and one whose push fails is held
+with the others by the next look at it (`SsfOutboxStore::hold` leaves what is held by a claim).
+Delivery is at least once.
 
 A poll is answered at once, also with `returnImmediately: false`. The whole request is read
 before any of it is acted on, so a request that is refused has acknowledged nothing. A SET the

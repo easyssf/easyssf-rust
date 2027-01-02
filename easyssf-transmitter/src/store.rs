@@ -159,8 +159,12 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
     /// many were queued anew.
     async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
 
-    /// What waits for a paused stream is held, but for the given event types.
-    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
+    /// What waits for a paused stream is held, but for the given event types. An entry somebody
+    /// [took](Self::claim_due_pushes) and still holds at `now` stays pending and its holder's, as
+    /// for [`change_delivery`](Self::change_delivery): a push that is under way is noted when it
+    /// is over, and the SET is not pushed again when the stream is enabled. If the push fails,
+    /// the entry is held by the next look at it.
+    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str], now: SystemTime) -> Result<(), BoxError>;
 
     /// What was held for a stream is due again.
     async fn release(&self, issuer: &str, stream_id: &str) -> Result<(), BoxError>;
@@ -583,12 +587,18 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         }))
     }
 
-    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError> {
+    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str], now: SystemTime) -> Result<(), BoxError> {
+        let leases = lock(&self.leases).clone();
+        let taken = |entry: &SsfOutboxEntry| {
+            let until = entry.claim.as_ref().and_then(|claim| leases.get(claim));
+            until.is_some_and(|until| *until > now)
+        };
         self.with(issuer, |entries| {
             for entry in entries.iter_mut() {
                 if entry.stream_id == stream_id
                     && entry.status == SsfOutboxStatus::Pending
                     && !except.contains(&entry.event_type.as_str())
+                    && !taken(entry)
                 {
                     entry.claim = None;
                     entry.status = SsfOutboxStatus::Held;
@@ -708,7 +718,7 @@ forward!(SsfOutboxStore {
     async fn count_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError>;
     async fn find_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod, status: SsfOutboxStatus, limit: usize) -> Result<Vec<SsfOutboxEntry>, BoxError>;
     async fn requeue(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
-    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
+    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str], now: SystemTime) -> Result<(), BoxError>;
     async fn release(&self, issuer: &str, stream_id: &str) -> Result<(), BoxError>;
     async fn discard_queued(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError>;
     async fn change_delivery(&self, issuer: &str, stream_id: &str, delivery: SsfDeliveryMethod, now: SystemTime) -> Result<(), BoxError>;

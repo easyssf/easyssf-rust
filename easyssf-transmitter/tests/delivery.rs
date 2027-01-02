@@ -1539,6 +1539,107 @@ async fn set_that_is_being_pushed_when_its_stream_becomes_polled_is_pushed_or_fe
     }
 }
 
+/// After `resultForAnEntryWhoseStreamWasPausedMeanwhileCounts` of the Java library. A stream that
+/// is paused while a push is under way leaves that push to finish: a SET the receiver accepts is
+/// delivered and not pushed again when the stream is enabled, and one whose push fails waits
+/// with the others.
+#[tokio::test]
+async fn set_that_is_being_pushed_when_its_stream_is_paused_is_delivered_and_not_pushed_again() {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use easyssf_core::BoxError;
+    use easyssf_core::http::{SsfHttpClient, SsfHttpRequest};
+    use easyssf_transmitter::{InMemorySsfOutboxStore, SsfTransmitterEndpoints};
+
+    /// A receiver whose stream is paused while it is pushed to for the first time.
+    #[derive(Clone, Default)]
+    struct PausedMeanwhile {
+        endpoints: Arc<OnceLock<(SsfTransmitterEndpoints, String)>>,
+        answers: Arc<Mutex<Vec<u16>>>,
+        pushed: Arc<Mutex<usize>>,
+    }
+    #[async_trait::async_trait]
+    impl SsfHttpClient for PausedMeanwhile {
+        async fn execute(&self, _request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+            let first = {
+                let mut pushed = self.pushed.lock().unwrap();
+                *pushed += 1;
+                *pushed == 1
+            };
+            if first {
+                let (endpoints, stream_id) = self.endpoints.get().unwrap();
+                call(
+                    endpoints,
+                    "POST",
+                    "/status",
+                    Some(json!({ "stream_id": stream_id, "status": "paused" })),
+                )
+                .await;
+            }
+            let mut answers = self.answers.lock().unwrap();
+            let answer = if answers.is_empty() { 202 } else { answers.remove(0) };
+            Ok(SsfHttpResponse::new(answer, ""))
+        }
+    }
+
+    for (answer, delivered) in [(202, true), (503, false)] {
+        let receiver = PausedMeanwhile::default();
+        receiver.answers.lock().unwrap().push(answer);
+        let clock = TestClock::new();
+        let mut settings = settings();
+        settings.clock = clock.clock();
+        settings.outbox.batch_size = 1;
+        let transmitter = SsfTransmitter::builder(settings, easyssf_transmitter::JwtSsfSetSigner::generate())
+            .http_client(receiver.clone())
+            .outbox_store(Arc::new(InMemorySsfOutboxStore::new()))
+            .build()
+            .unwrap();
+        let endpoints = endpoints(&transmitter);
+        let stream_id = create_stream(&endpoints, push_delivery()).await;
+        let _ = receiver.endpoints.set((endpoints.clone(), stream_id.clone()));
+        let jti = publish(&transmitter).await;
+        let later = publish(&transmitter).await;
+        let summary = transmitter.drain_now().await;
+        let status_of = |jti: String| {
+            let (transmitter, stream_id) = (transmitter.clone(), stream_id.clone());
+            async move {
+                let entries = transmitter.outbox_entries(&stream_id).await.unwrap();
+                let entry = entries.iter().find(|entry| entry.jti == jti).unwrap();
+                (entry.status, entry.attempts)
+            }
+        };
+        // what waited with it is held
+        assert_eq!(status_of(later.clone()).await, (SsfOutboxStatus::Held, 0));
+        if delivered {
+            // noted when the push was over
+            assert_eq!(summary.delivered, 1);
+            assert_eq!(status_of(jti.clone()).await, (SsfOutboxStatus::Delivered, 0));
+        } else {
+            // the push failed, as a push does; the next look finds the stream paused
+            assert_eq!((summary.delivered, summary.retried), (0, 1));
+            assert_eq!(status_of(jti.clone()).await, (SsfOutboxStatus::Pending, 1));
+            clock.advance(Duration::from_secs(2));
+            assert_eq!(transmitter.drain_now().await.held, 1);
+            assert_eq!(status_of(jti.clone()).await, (SsfOutboxStatus::Held, 1));
+        }
+        assert_eq!(*receiver.pushed.lock().unwrap(), 1);
+        // enabled again: what the receiver has is not pushed once more
+        call(
+            &endpoints,
+            "POST",
+            "/status",
+            Some(json!({ "stream_id": stream_id, "status": "enabled" })),
+        )
+        .await;
+        for _ in 0..3 {
+            transmitter.drain_now().await;
+        }
+        assert_eq!(*receiver.pushed.lock().unwrap(), if delivered { 2 } else { 3 });
+        assert_eq!(status_of(jti).await.0, SsfOutboxStatus::Delivered);
+        assert_eq!(status_of(later).await.0, SsfOutboxStatus::Delivered);
+    }
+}
+
 /// After `failedPushOfAStreamThatCannotBeReadAfterwardsCostsNoAttempt` of the Java library.
 /// After a push that failed the stream is read once more, as it may be polled by now. If it
 /// cannot be read, the attempt is not counted: it might be the last one of a SET that is to be

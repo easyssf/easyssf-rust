@@ -913,12 +913,15 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         Ok(queued)
     }
 
-    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str]) -> Result<(), BoxError> {
-        let (condition, args) = Self::waiting_but("('PENDING')", issuer, stream_id, except);
+    async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str], now: SystemTime) -> Result<(), BoxError> {
+        let (condition, mut args) = Self::waiting_but("('PENDING')", issuer, stream_id, except);
+        // and what nobody has: a push may be under way for what somebody took
         let sql = format!(
-            "UPDATE {} SET STATUS = 'HELD', CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE {condition}",
+            "UPDATE {} SET STATUS = 'HELD', CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE {condition} AND \
+             (CLAIM_TOKEN IS NULL OR CLAIMED_UNTIL <= ?)",
             self.table
         );
+        args.push(millis(now).into());
         self.db.update(&sql, &args).await?;
         Ok(())
     }

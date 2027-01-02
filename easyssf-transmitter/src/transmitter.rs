@@ -1515,7 +1515,11 @@ impl SsfTransmitter {
         }
         match stream.state() {
             SsfStreamState::Disabled => outbox.discard_queued(issuer, stream.stream_id(), &independent).await?,
-            SsfStreamState::Paused => outbox.hold(issuer, stream.stream_id(), &independent).await?,
+            SsfStreamState::Paused => {
+                outbox
+                    .hold(issuer, stream.stream_id(), &independent, self.now())
+                    .await?
+            }
             SsfStreamState::Enabled => {
                 outbox.release(issuer, stream.stream_id()).await?;
                 if stream.is_push() {
