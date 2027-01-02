@@ -326,8 +326,9 @@ over then, without an attempt counted; the same if the stream cannot be read jus
 What a push says of a SET that was handed over meanwhile changes nothing. A stream that is
 paused while a push is under way leaves that push to finish as well: a SET the receiver accepts
 is delivered and not pushed again when the stream is enabled, and one whose push fails is held
-with the others by the next look at it (`SsfOutboxStore::hold` leaves what is held by a claim).
-Delivery is at least once.
+with the others by the next look at it and tried again when the stream is enabled, or given up
+if that was its last attempt: the push was made while the stream was enabled, and it counts
+(`SsfOutboxStore::hold` leaves what is held by a claim). Delivery is at least once.
 
 A poll is answered at once, also with `returnImmediately: false`. The whole request is read
 before any of it is acted on, so a request that is refused has acknowledged nothing. A SET the

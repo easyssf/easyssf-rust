@@ -168,7 +168,8 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
     /// [took](Self::claim_due_pushes) and still holds at `now` stays pending and its holder's, as
     /// for [`change_delivery`](Self::change_delivery): a push that is under way is noted when it
     /// is over, and the SET is not pushed again when the stream is enabled. If the push fails,
-    /// the entry is held by the next look at it.
+    /// the attempt counts as any other: the entry is held by the next look at it, or given up
+    /// if that was its last attempt.
     async fn hold(&self, issuer: &str, stream_id: &str, except: &[&str], now: SystemTime) -> Result<(), BoxError>;
 
     /// What was held for a stream is due again.
