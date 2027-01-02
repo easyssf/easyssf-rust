@@ -54,6 +54,9 @@ stands for: an issuer is a URL of any length, and the default collations of MySQ
   `SsfSecretStore`, which puts a reference in its place. There is no secret store on a database
   here.
 - The signing key is not kept.
+- An entry of the outbox has the kind the Java library gives it, `ssf-push` or `ssf-poll`
+  (`SsfOutboxKinds`). The store knows no other kind: an application has no entries of its own in
+  this outbox.
 - A SET that is due is handed to one of the instances that share the tables: it is claimed for
   `claim_lease`, and given back with what became of the push, or by not doing so in time. It is
   claimed only while it is still due and still to be pushed: another instance may have pushed

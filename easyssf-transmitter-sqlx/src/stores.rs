@@ -496,10 +496,11 @@ const OUTBOX_COLUMNS: &str = "ID, KIND, OWNER_NAME, CORRELATION_ID, ENTRY_TYPE, 
 /// The statuses of a SET that still waits.
 const WAITS: &str = "('PENDING', 'HELD')";
 
+/// The kind of an entry, as `SsfOutboxKinds` of the Java library names it.
 fn kind(delivery: SsfDeliveryMethod) -> &'static str {
     match delivery {
-        SsfDeliveryMethod::Push => "push",
-        SsfDeliveryMethod::Poll => "poll",
+        SsfDeliveryMethod::Push => "ssf-push",
+        SsfDeliveryMethod::Poll => "ssf-poll",
     }
 }
 
@@ -518,8 +519,8 @@ impl SqlSsfOutboxStore {
         let unreadable = |what: &str| unreadable(&self.table, what);
         let text = |index: usize, what: &str| row.string(index).ok_or_else(|| unreadable(what));
         let delivery = match text(1, "KIND")?.as_str() {
-            "push" => SsfDeliveryMethod::Push,
-            "poll" => SsfDeliveryMethod::Poll,
+            "ssf-push" => SsfDeliveryMethod::Push,
+            "ssf-poll" => SsfDeliveryMethod::Poll,
             _ => return Err(unreadable("KIND")),
         };
         let status = SsfOutboxStatus::from_value(&text(5, "STATUS")?).ok_or_else(|| unreadable("STATUS"))?;
@@ -677,7 +678,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
     ) -> Result<usize, BoxError> {
         let sql = format!(
             "UPDATE {} SET STATUS = 'DELIVERED', SETTLED_AT = ?, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL \
-             WHERE DEDUP_KEY = ? AND KIND = 'poll' AND STATUS IN {WAITS}",
+             WHERE DEDUP_KEY = ? AND KIND = 'ssf-poll' AND STATUS IN {WAITS}",
             self.table
         );
         let mut settled = 0;
@@ -697,7 +698,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
     ) -> Result<Vec<SsfOutboxEntry>, BoxError> {
         let sql = format!(
             "UPDATE {} SET STATUS = 'DEAD_LETTER', DEAD_LETTER_CAUSE = ?, LAST_ERROR = ?, SETTLED_AT = ?, \
-             CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE DEDUP_KEY = ? AND KIND = 'poll' AND STATUS IN {WAITS}",
+             CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE DEDUP_KEY = ? AND KIND = 'ssf-poll' AND STATUS IN {WAITS}",
             self.table
         );
         let mut refused = Vec::new();
@@ -724,7 +725,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
     ) -> Result<Vec<SsfOutboxEntry>, BoxError> {
         let args = [key(&[issuer]).into(), key(&[stream_id]).into()];
         self.select(
-            "KIND = 'poll' AND ISSUER_KEY = ? AND OWNER_KEY = ? AND STATUS = 'PENDING'",
+            "KIND = 'ssf-poll' AND ISSUER_KEY = ? AND OWNER_KEY = ? AND STATUS = 'PENDING'",
             Some(limit),
             &args,
         )
@@ -733,7 +734,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
 
     async fn count_pending_polls(&self, issuer: &str, stream_id: &str) -> Result<usize, BoxError> {
         let sql = format!(
-            "SELECT COUNT(*) FROM {} WHERE KIND = 'poll' AND ISSUER_KEY = ? AND OWNER_KEY = ? AND STATUS = 'PENDING'",
+            "SELECT COUNT(*) FROM {} WHERE KIND = 'ssf-poll' AND ISSUER_KEY = ? AND OWNER_KEY = ? AND STATUS = 'PENDING'",
             self.table
         );
         let args = [key(&[issuer]).into(), key(&[stream_id]).into()];
@@ -752,7 +753,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         // what nobody has, or had for longer than it said it would
         let free = "(CLAIMED_UNTIL IS NULL OR CLAIMED_UNTIL <= ?)";
         let due = format!(
-            "SELECT ID FROM {} WHERE KIND = 'push' AND ISSUER_KEY = ? AND STATUS = 'PENDING' AND NEXT_ATTEMPT_AT <= ? \
+            "SELECT ID FROM {} WHERE KIND = 'ssf-push' AND ISSUER_KEY = ? AND STATUS = 'PENDING' AND NEXT_ATTEMPT_AT <= ? \
              AND {free} ORDER BY CREATED_AT, ID",
             self.table
         );
@@ -765,7 +766,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         // it, failed and put it off, and it would be pushed again at once, whatever the backoff
         // or the `Retry-After` of the receiver says, and an attempt counted early
         let claim = format!(
-            "UPDATE {} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE ID = ? AND KIND = 'push' AND STATUS = 'PENDING' \
+            "UPDATE {} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE ID = ? AND KIND = 'ssf-push' AND STATUS = 'PENDING' \
              AND NEXT_ATTEMPT_AT <= ? AND {free}",
             self.table
         );
@@ -830,7 +831,7 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
             None => "",
         };
         let sql = format!(
-            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND KIND = 'push' AND STATUS IN \
+            "UPDATE {} SET {set}, CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ID = ? AND KIND = 'ssf-push' AND STATUS IN \
              {WAITS}{held}",
             self.table
         );

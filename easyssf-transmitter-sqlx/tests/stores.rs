@@ -806,6 +806,38 @@ async fn outbox_is_looked_at_and_put_right_by_whoever_operates_the_transmitter()
     }
 }
 
+/// The kind of an entry is kept as the Java library keeps it (`SsfOutboxKinds`): `ssf-push` for
+/// a SET that is pushed, `ssf-poll` for one that is fetched, also when it goes the way of its
+/// stream.
+#[tokio::test]
+async fn kind_of_an_entry_is_kept_by_the_name_the_java_library_has_for_it() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let pushed = entry("1", "s", "a", SsfDeliveryMethod::Push, clock.now());
+        let polled = entry("2", "t", "b", SsfDeliveryMethod::Poll, clock.now());
+        for queued in [&pushed, &polled] {
+            outbox.enqueue_if_absent(ISSUER, queued).await.unwrap();
+        }
+        let kinds = || async {
+            let sql = format!("SELECT KIND FROM {PREFIX}OUTBOX ORDER BY ID");
+            let rows = db.query(&sql, None, &[]).await.unwrap();
+            rows.iter().filter_map(|row| row.string(0)).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds().await, ["ssf-push", "ssf-poll"], "{name}");
+        outbox
+            .change_delivery(ISSUER, "s", SsfDeliveryMethod::Poll, clock.now())
+            .await
+            .unwrap();
+        assert_eq!(kinds().await, ["ssf-poll", "ssf-poll"], "{name}");
+        // and read by it
+        let entries = outbox.entries(ISSUER, "s").await.unwrap();
+        assert_eq!(entries[0].delivery, SsfDeliveryMethod::Poll, "{name}");
+        assert_eq!(outbox.pending_polls(ISSUER, "s", 10).await.unwrap().len(), 1, "{name}");
+        assert_eq!(outbox.pending_polls(ISSUER, "t", 10).await.unwrap().len(), 1, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn what_waits_follows_its_stream() {
     for (name, db) in databases().await.databases {
