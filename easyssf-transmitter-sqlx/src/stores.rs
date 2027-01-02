@@ -761,17 +761,19 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         // one at a time, each only if it is still free: another instance asks at the same time.
         // And only if it is still to be pushed: it may have gone the way of its stream since it
         // was read, and who pushes would hold an entry that is to be fetched, which nothing
-        // moves while it is held
+        // moves while it is held. And only if it is still due: another instance may have pushed
+        // it, failed and put it off, and it would be pushed again at once, whatever the backoff
+        // or the `Retry-After` of the receiver says, and an attempt counted early
         let claim = format!(
             "UPDATE {} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE ID = ? AND KIND = 'push' AND STATUS = 'PENDING' \
-             AND {free}",
+             AND NEXT_ATTEMPT_AT <= ? AND {free}",
             self.table
         );
         let token = uuid::Uuid::new_v4().to_string();
         let until = now.saturating_add(lease.as_millis().min(i64::MAX as u128) as i64);
         let mut claimed = false;
         for id in candidates.iter().filter_map(|row| row.string(0)) {
-            let args = [token.as_str().into(), until.into(), id.into(), now.into()];
+            let args = [token.as_str().into(), until.into(), id.into(), now.into(), now.into()];
             claimed |= self.db.update(&claim, &args).await? > 0;
         }
         if !claimed {

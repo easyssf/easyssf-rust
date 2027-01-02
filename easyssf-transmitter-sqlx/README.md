@@ -55,7 +55,9 @@ stands for: an issuer is a URL of any length, and the default collations of MySQ
   here.
 - The signing key is not kept.
 - A SET that is due is handed to one of the instances that share the tables: it is claimed for
-  `claim_lease`, and given back with what became of the push, or by not doing so in time. What
+  `claim_lease`, and given back with what became of the push, or by not doing so in time. It is
+  claimed only while it is still due and still to be pushed: another instance may have pushed
+  it, failed and put it off between the read of what is due and the claim. What
   an instance says of a SET another instance has claimed by now changes nothing. Streams are
   changed under `SqlSsfTransmitterLock`, a row of the table `EASYSSF_LOCK` with a holder and a
   lease, which `apply` gives the transmitter: a receiver has one stream whichever instance it
