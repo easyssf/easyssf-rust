@@ -1025,6 +1025,40 @@ async fn holding_leaves_an_entry_to_the_instance_that_has_it_until_its_lease_ran
     }
 }
 
+/// Entries an instance took and did not get to are handed back by it: they are due as before,
+/// for anybody. Not those another instance has by now.
+#[tokio::test]
+async fn entries_an_instance_did_not_get_to_are_handed_back_by_the_instance_that_has_them() {
+    for (name, db) in databases().await.databases {
+        let outbox = stores(&db).await.outbox();
+        let clock = TestClock::new();
+        let lease = Duration::from_secs(30);
+        for (id, jti) in [("1", "a"), ("2", "b")] {
+            let queued = entry(id, "s", jti, SsfDeliveryMethod::Push, clock.now());
+            outbox.enqueue_if_absent(ISSUER, &queued).await.unwrap();
+            clock.advance(Duration::from_millis(10));
+        }
+        let first = outbox.claim_due_pushes(ISSUER, clock.now(), 1, lease).await.unwrap();
+        let second = outbox.claim_due_pushes(ISSUER, clock.now(), 1, lease).await.unwrap();
+        assert_eq!((first[0].jti.as_str(), second[0].jti.as_str()), ("a", "b"), "{name}");
+        let ids = ["1".to_owned(), "2".to_owned(), "nothing".to_owned()];
+        // not under the issuer of another transmitter, and not what another has
+        let claim = first[0].claim.as_deref().unwrap();
+        assert_eq!(outbox.release_claims(OTHER, &ids, claim).await.unwrap(), 0, "{name}");
+        assert_eq!(
+            outbox.release_claims(ISSUER, &ids, "of nobody").await.unwrap(),
+            0,
+            "{name}"
+        );
+        assert_eq!(outbox.release_claims(ISSUER, &ids, claim).await.unwrap(), 1, "{name}");
+        assert_eq!(outbox.release_claims(ISSUER, &ids, claim).await.unwrap(), 0, "{name}");
+        assert_eq!(outbox.release_claims(ISSUER, &[], claim).await.unwrap(), 0, "{name}");
+        let again = outbox.claim_due_pushes(ISSUER, clock.now(), 10, lease).await.unwrap();
+        assert_eq!(again.len(), 1, "{name}");
+        assert_eq!((again[0].jti.as_str(), again[0].attempts), ("a", 0), "{name}");
+    }
+}
+
 /// After `aStalePushClaimCannotStrandAnEntryOnThePollSide` of the Java library. Another instance
 /// changes the stream after the entry was read as one that is due and before it is taken: it is
 /// to be fetched then, and who pushes does not hold it.
@@ -1517,7 +1551,28 @@ impl SsfHttpClient for Accepting {
     }
 }
 
-fn transmitter(stores: &SsfTransmitterSqlStores, receiver: &Accepting, clock: &TestClock) -> SsfTransmitter {
+/// A receiver that answers a push with the statuses it is given, in order, and accepts after.
+#[derive(Clone, Default)]
+struct Answering {
+    answers: Arc<Mutex<Vec<u16>>>,
+    pushed: Arc<Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl SsfHttpClient for Answering {
+    async fn execute(&self, _request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        *self.pushed.lock().unwrap() += 1;
+        let mut answers = self.answers.lock().unwrap();
+        let answer = if answers.is_empty() { 202 } else { answers.remove(0) };
+        Ok(SsfHttpResponse::new(answer, String::new()))
+    }
+}
+
+fn transmitter(
+    stores: &SsfTransmitterSqlStores,
+    receiver: &(impl SsfHttpClient + Clone + 'static),
+    clock: &TestClock,
+) -> SsfTransmitter {
     let settings = SsfTransmitterSettings {
         default_subjects: SsfDefaultSubjects::None,
         clock: clock.clock(),
@@ -1528,6 +1583,49 @@ fn transmitter(stores: &SsfTransmitterSqlStores, receiver: &Accepting, clock: &T
         .http_client(receiver.clone())
         .build()
         .unwrap()
+}
+
+/// After a push that failed the other SETs of the stream are left for the next look, and that
+/// look has them: the instance that took them hands them back, and does not keep them from
+/// everybody, itself included, until its lease has run out (`releaseClaims` of the Java
+/// library).
+#[tokio::test]
+async fn sets_that_are_left_after_a_failed_push_are_there_for_the_next_look() {
+    for (name, db) in databases().await.databases {
+        let stores = stores(&db).await;
+        let clock = TestClock::new();
+        let receiver = Answering::default();
+        receiver.answers.lock().unwrap().push(503);
+        let alice = subjects::iss_sub("https://idp.example", "alice");
+        let revoked = SsfGenericEvent::builder("CaepSessionRevoked").build();
+        let transmitter = transmitter(&stores, &receiver, &clock);
+        let push = SsfStreamRequest::builder()
+            .delivery(SsfStreamDelivery::push(&Url::parse("https://rx.example/ssf/push").unwrap()).unwrap());
+        let stream = transmitter.create_stream("pushed", &push).await.unwrap();
+        let stream_id = stream.stream_id().unwrap();
+        transmitter
+            .add_subject("pushed", Some(stream_id), &alice)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let published = transmitter
+                .publish(&revoked, &SsfSubject::from(Some(&alice)))
+                .await
+                .unwrap();
+            assert_eq!(published.len(), 1, "{name}");
+            clock.advance(Duration::from_millis(10));
+        }
+        // the receiver is down: tried once, and the others are left
+        let summary = transmitter.drain_now().await;
+        assert_eq!((summary.retried, summary.delivered), (1, 0), "{name}");
+        assert_eq!(*receiver.pushed.lock().unwrap(), 1, "{name}");
+        let entries = transmitter.outbox_entries(stream_id).await.unwrap();
+        assert!(entries.iter().all(|entry| entry.claim.is_none()), "{name}");
+        // the next look, long before a lease has run out
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(transmitter.drain_now().await.delivered, 3, "{name}");
+        assert_eq!(*receiver.pushed.lock().unwrap(), 4, "{name}");
+    }
 }
 
 /// What the stores are for: an application that stops and starts again has its streams, the

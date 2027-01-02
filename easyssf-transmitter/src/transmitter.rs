@@ -2225,11 +2225,16 @@ impl SsfTransmitter {
         // a SET this instance has for longer than a push and its bookkeeping take is one it
         // did not get to: another instance may have it then
         let lease = settings.claim_lease;
-        for entry in outbox
+        let mut taken = outbox
             .claim_due_pushes(issuer, self.now(), settings.batch_size, lease)
             .await?
-        {
+            .into_iter();
+        // what this look took and does not get to
+        let mut untouched: Vec<SsfOutboxEntry> = Vec::new();
+        let mut looked = Ok(());
+        for entry in taken.by_ref() {
             if failed.contains(&entry.stream_id) {
+                untouched.push(entry);
                 continue;
             }
             let started = std::time::Instant::now();
@@ -2327,11 +2332,22 @@ impl SsfTransmitter {
                     }
                 }
             };
-            outbox
-                .update(issuer, &entry.id, entry.claim.as_deref(), &update)
-                .await?;
+            if let Err(error) = outbox.update(issuer, &entry.id, entry.claim.as_deref(), &update).await {
+                looked = Err(error);
+                break;
+            }
         }
-        Ok(())
+        // handed back, so that the next look has them and not the one after the lease: they are
+        // due as before. Also what is left when the store failed, if it takes that
+        untouched.extend(taken);
+        if let Some(claim) = untouched.first().and_then(|entry| entry.claim.clone()) {
+            let ids: Vec<String> = untouched.into_iter().map(|entry| entry.id).collect();
+            let released = outbox.release_claims(issuer, &ids, &claim).await;
+            if looked.is_ok() {
+                looked = released.map(|_| ());
+            }
+        }
+        looked
     }
 
     /// Pushes one SET to where its stream points now.

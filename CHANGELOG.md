@@ -369,7 +369,9 @@ Brings the port to easyssf for Java 0.10.0, which is not released yet (its branc
   meanwhile was pushed again at once, against the backoff or the `Retry-After` of the receiver.
   A stream that is paused while a push is under way leaves that push to finish, so that a SET the
   receiver accepted is not pushed again when the stream is enabled (`SsfOutboxStore::hold` takes
-  the time and leaves what is held by a claim). A SET that is
+  the time and leaves what is held by a claim). After a push that failed a look hands back the
+  other SETs of the stream it took (`SsfOutboxStore::release_claims`): on a database they
+  waited for the claim to run out, five minutes, and not for the next look. A SET that is
   fetched waits and is kept for a time of its own (`outbox.poll`), and one that is pushed is
   given up after 3 days and no longer after a week, as in the Java library.
   What it says, logs and keeps names no URL of a receiver and quotes nothing a receiver, an

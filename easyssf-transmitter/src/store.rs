@@ -131,6 +131,11 @@ pub trait SsfOutboxStore: Send + Sync + 'static {
         update: &SsfOutboxUpdate,
     ) -> Result<(), BoxError>;
 
+    /// Hands entries back that were [taken](Self::claim_due_pushes) with the claim and not got
+    /// to: they are due as before, for whoever looks next. An entry another claim holds by now is
+    /// left. Returns how many were handed back.
+    async fn release_claims(&self, issuer: &str, ids: &[String], claim: &str) -> Result<usize, BoxError>;
+
     /// Drops entries, and says how many there were.
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
 
@@ -531,6 +536,19 @@ impl SsfOutboxStore for InMemorySsfOutboxStore {
         Ok(())
     }
 
+    async fn release_claims(&self, issuer: &str, ids: &[String], claim: &str) -> Result<usize, BoxError> {
+        Ok(self.with(issuer, |entries| {
+            let mut released = 0;
+            for entry in entries.iter_mut() {
+                if ids.contains(&entry.id) && entry.claim.as_deref() == Some(claim) {
+                    entry.claim = None;
+                    released += 1;
+                }
+            }
+            released
+        }))
+    }
+
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
         Ok(self.with(issuer, |entries| {
             let before = entries.len();
@@ -713,6 +731,7 @@ forward!(SsfOutboxStore {
     async fn count_pending_polls(&self, issuer: &str, stream_id: &str) -> Result<usize, BoxError>;
     async fn claim_due_pushes(&self, issuer: &str, now: SystemTime, limit: usize, lease: Duration) -> Result<Vec<SsfOutboxEntry>, BoxError>;
     async fn update(&self, issuer: &str, id: &str, claim: Option<&str>, update: &SsfOutboxUpdate) -> Result<(), BoxError>;
+    async fn release_claims(&self, issuer: &str, ids: &[String], claim: &str) -> Result<usize, BoxError>;
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError>;
     async fn find(&self, issuer: &str, id: &str) -> Result<Option<SsfOutboxEntry>, BoxError>;
     async fn count_by_status(&self, issuer: &str, delivery: SsfDeliveryMethod) -> Result<HashMap<SsfOutboxStatus, usize>, BoxError>;

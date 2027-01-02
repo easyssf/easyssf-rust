@@ -302,7 +302,8 @@ held by that claim: if the lease ran out and another instance took the SET, or i
 changed meanwhile, the entry is left as the other has it (`SsfOutboxStore::update`).
 
 A look through the outbox pushes one SET per request, the SETs of one stream in the order they
-were queued. It runs when a SET is queued and every five seconds (`start()`), or when the
+were queued unless a push failed (see
+[Limits](#limits-and-what-the-java-transmitter-has-that-this-one-has-not)). It runs when a SET is queued and every five seconds (`start()`), or when the
 application calls `drain_now()`.
 
 | The receiver | The entry |
@@ -312,7 +313,9 @@ application calls `drain_now()`.
 | answers 429 or 503 with `Retry-After` in seconds | is put off until then, an hour at most; no attempt is counted |
 | fails in another way, cannot be reached or does not answer in time | is tried again after 1 s, 5 s, 30 s, 2 min, 10 min, 1 h, 6 h and 24 h, and given up after the ninth attempt |
 
-After a failure the other SETs of that stream are left for the next look. A SET whose stream is
+After a failure the other SETs of that stream are left for the next look: a receiver that is
+down is tried once per look, not once per SET, and what the look took and did not get to it
+hands back (`SsfOutboxStore::release_claims`), so that it is due as before. A SET whose stream is
 gone or disabled is given up as orphaned. A SET whose stream is polled by now is not given up:
 the stream was changed while the SET was being queued, and it is handed over to the poll with
 what else waits for the stream, or put off for 5 s while the streams are being changed or if

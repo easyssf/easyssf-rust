@@ -842,6 +842,22 @@ impl SsfOutboxStore for SqlSsfOutboxStore {
         Ok(())
     }
 
+    async fn release_claims(&self, issuer: &str, ids: &[String], claim: &str) -> Result<usize, BoxError> {
+        let mut released = 0;
+        for batch in ids.chunks(100) {
+            let sql = format!(
+                "UPDATE {} SET CLAIM_TOKEN = NULL, CLAIMED_UNTIL = NULL WHERE ISSUER_KEY = ? AND CLAIM_TOKEN = ? AND \
+                 ID IN ({})",
+                self.table,
+                vec!["?"; batch.len()].join(", ")
+            );
+            let mut args: Vec<SsfSqlValue> = vec![key(&[issuer]).into(), claim.into()];
+            args.extend(batch.iter().map(|id| SsfSqlValue::from(id.as_str())));
+            released += self.db.update(&sql, &args).await? as usize;
+        }
+        Ok(released)
+    }
+
     async fn delete(&self, issuer: &str, ids: &[String]) -> Result<usize, BoxError> {
         let mut deleted = 0;
         for batch in ids.chunks(100) {
