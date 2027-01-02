@@ -20,6 +20,8 @@
 //! // POST encoded_set to /ssf/push, or transmitter.queue_set(&encoded_set) for a polling receiver
 //! ```
 
+mod certificate;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -73,6 +75,7 @@ pub struct TestSigningKey {
     encoding_key: EncodingKey,
     private_key_pem: String,
     jwk: Value,
+    certificate_der: Vec<u8>,
 }
 
 impl TestSigningKey {
@@ -86,12 +89,18 @@ impl TestSigningKey {
             "n": URL_SAFE_NO_PAD.encode(key.n_bytes()),
             "e": URL_SAFE_NO_PAD.encode(key.e_bytes()),
         });
+        let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key");
+        let public_key = certificate::PublicKey::Rsa {
+            n: &key.n_bytes(),
+            e: &key.e_bytes(),
+        };
         Self {
             kid: kid.to_owned(),
             bits,
             curve: None,
             algorithm: Algorithm::RS256,
-            encoding_key: EncodingKey::from_rsa_pem(pem.as_bytes()).expect("key"),
+            certificate_der: certificate::self_signed(kid, &public_key, &encoding_key, Algorithm::RS256),
+            encoding_key,
             private_key_pem: pem.to_string(),
             jwk,
         }
@@ -125,15 +134,39 @@ impl TestSigningKey {
             "x": URL_SAFE_NO_PAD.encode(&point[1..=coordinate]),
             "y": URL_SAFE_NO_PAD.encode(&point[1 + coordinate..]),
         });
+        let encoding_key = EncodingKey::from_ec_pem(pem.as_bytes()).expect("key");
+        let public_key = certificate::PublicKey::Ec {
+            point: &point,
+            p384: curve == TestCurve::P384,
+        };
         Self {
             kid: kid.to_owned(),
             bits: coordinate * 8,
             curve: Some(curve),
             algorithm,
-            encoding_key: EncodingKey::from_ec_pem(pem.as_bytes()).expect("key"),
+            certificate_der: certificate::self_signed(kid, &public_key, &encoding_key, algorithm),
+            encoding_key,
             private_key_pem: pem.to_string(),
             jwk,
         }
+    }
+
+    /// A certificate of the key, signed by the key itself, in DER: for a client that names its
+    /// key by the certificate, see [`TestTransmitter::require_private_key_jwt_with_certificates`].
+    pub fn certificate_der(&self) -> &[u8] {
+        &self.certificate_der
+    }
+
+    /// The [certificate](Self::certificate_der) in PEM format.
+    pub fn certificate_pem(&self) -> String {
+        certificate::pem(&self.certificate_der)
+    }
+
+    /// The SHA-256 thumbprint of the DER encoding of the [certificate](Self::certificate_der),
+    /// as an `x5t#S256` header names it (RFC 7515, section 4.1.8).
+    pub fn certificate_thumbprint(&self) -> String {
+        use sha2::Digest;
+        URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&self.certificate_der))
     }
 
     /// The `kid` of the key, in the JWK Set and in the header of every token signed with it.
@@ -230,6 +263,10 @@ enum ClientAuthentication {
     ClientSecret,
     PrivateKeyJwt {
         client_keys: Vec<Value>,
+    },
+    /// By the thumbprint of a certificate, each with the key of the certificate
+    PrivateKeyJwtByCertificate {
+        certificates: Vec<(String, Value)>,
     },
     ClientAssertion {
         issuer: String,
@@ -385,6 +422,28 @@ impl TestTransmitter {
     pub fn require_private_key_jwt(&self, client_keys: &[&TestSigningKey]) {
         *self.inner.client_authentication.lock().unwrap() = ClientAuthentication::PrivateKeyJwt {
             client_keys: client_keys.iter().map(|key| key.public_jwk()).collect(),
+        };
+    }
+
+    /// Makes the token endpoint authenticate the client with `private_key_jwt` like an
+    /// authorization server that finds the key of a client by its certificate, Microsoft Entra
+    /// ID for instance: the assertion has to name the [certificate](TestSigningKey::certificate_der)
+    /// of one of the given keys in its `x5t#S256` header (RFC 7515, section 4.1.8) and to be
+    /// signed with that key. A `kid` does not find a certificate. The claims are held to what
+    /// [`require_private_key_jwt`](Self::require_private_key_jwt) demands.
+    pub fn require_private_key_jwt_with_certificates(&self, client_keys: &[&TestSigningKey]) {
+        *self.inner.client_authentication.lock().unwrap() = ClientAuthentication::PrivateKeyJwtByCertificate {
+            certificates: client_keys
+                .iter()
+                .map(|key| {
+                    // without the kid: the certificate names the key
+                    let mut jwk = key.public_jwk();
+                    if let Some(jwk) = jwk.as_object_mut() {
+                        jwk.remove("kid");
+                    }
+                    (key.certificate_thumbprint(), jwk)
+                })
+                .collect(),
         };
     }
 
@@ -678,6 +737,30 @@ impl TestTransmitter {
         Self::sign(&self.inner.key, Some(Self::SECEVENT_JWT_TYPE), claims)
     }
 
+    /// Signs the claims of a SET given as JSON text as they are, typed `secevent+jwt`, with the
+    /// transmitter's key: for a SET no JSON writer produces, one with an escaped surrogate
+    /// without its pair (`"\\uD800"`, RFC 8259, section 8.2) for instance, which a
+    /// [`Value`] cannot hold.
+    pub fn sign_set_json(&self, claims_json: &str) -> String {
+        let key = &self.inner.key;
+        let header = json!({ "typ": Self::SECEVENT_JWT_TYPE, "alg": key.algorithm(), "kid": key.kid });
+        Self::sign_json(key, &header.to_string(), claims_json)
+    }
+
+    /// Signs a header and claims given as JSON text as they are, with the
+    /// [algorithm of the key](TestSigningKey::algorithm), whatever the header says: for a JWS no
+    /// JWT library produces.
+    pub fn sign_json(key: &TestSigningKey, header_json: &str, claims_json: &str) -> String {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(claims_json)
+        );
+        let signature =
+            jsonwebtoken::crypto::sign(input.as_bytes(), &key.encoding_key, key.algorithm()).expect("signed JWS");
+        format!("{input}.{signature}")
+    }
+
     /// An access token of the identity provider, as an OAuth client would present it.
     pub fn access_token(&self, subject: &str, session_id: &str, issued_at: SystemTime) -> String {
         let claims = json!({
@@ -850,6 +933,24 @@ impl TestTransmitter {
             }
             ClientAuthentication::PrivateKeyJwt { client_keys } => {
                 self.verify_client_assertion(form, Self::CLIENT_ID, Self::CLIENT_ID, &client_keys, true)
+            }
+            ClientAuthentication::PrivateKeyJwtByCertificate { certificates } => {
+                let named = form
+                    .get("client_assertion")
+                    .and_then(|assertion| jsonwebtoken::decode_header(assertion).ok())
+                    .and_then(|header| header.x5t_s256);
+                let Some(named) = named else {
+                    return Err("The client assertion names no certificate (x5t#S256)".to_owned());
+                };
+                let keys: Vec<Value> = certificates
+                    .into_iter()
+                    .filter(|(thumbprint, _)| *thumbprint == named)
+                    .map(|(_, key)| key)
+                    .collect();
+                if keys.is_empty() {
+                    return Err("The client assertion names a certificate that is not one of the client".to_owned());
+                }
+                self.verify_client_assertion(form, Self::CLIENT_ID, Self::CLIENT_ID, &keys, true)
             }
             ClientAuthentication::ClientAssertion {
                 issuer,

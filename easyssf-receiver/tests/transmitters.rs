@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Recorder, metadata_resolver, verifier};
-use easyssf_core::stream::SsfStreamConfiguration;
+use easyssf_core::stream::SsfStreamRequest;
 use easyssf_receiver::poll::{SsfPoller, SsfPollerOptions};
 use easyssf_receiver::push::SsfPushHandler;
 use easyssf_receiver::set::{
@@ -165,7 +165,7 @@ async fn poller_fetches_as_soon_as_the_stream_is_registered() {
     let registrar = SsfStreamRegistrar::for_managed_stream(
         client,
         stream.clone(),
-        SsfStreamConfiguration::poll(&["CaepSessionRevoked".to_owned()], None),
+        SsfStreamRequest::poll(&["CaepSessionRevoked".to_owned()], None).unwrap(),
     );
     let endpoint_stream = stream.clone();
     let poller = SsfPoller::new(

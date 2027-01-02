@@ -271,3 +271,64 @@ async fn safety_window_is_configurable_but_at_most_a_quarter_of_the_lifetime() {
     assert_eq!(transmitter.token_requests(), 2);
     let _ = Arc::new(());
 }
+
+#[tokio::test]
+async fn metadata_failure_does_not_disclose_the_query() {
+    let url = Url::parse("https://idp.example/metadata?token=example-secret").unwrap();
+    let answered = SsfTransmitterMetadataResolver::new(
+        "https://idp.example",
+        Some(url.clone()),
+        common::Answering(503, ""),
+        SsfTransmitterUriPolicy::DEFAULT,
+    )
+    .unwrap();
+    let not_reached = SsfTransmitterMetadataResolver::new(
+        "https://idp.example",
+        Some(url),
+        common::QuotingItsUrl,
+        SsfTransmitterUriPolicy::DEFAULT,
+    )
+    .unwrap();
+    let not_json = SsfTransmitterMetadataResolver::new(
+        "https://idp.example",
+        Some(Url::parse("https://idp.example/metadata?token=example-secret").unwrap()),
+        common::Answering(200, "\"example-secret\""),
+        SsfTransmitterUriPolicy::DEFAULT,
+    )
+    .unwrap();
+    // another issuer is text of whoever answered, and is not quoted
+    let other_issuer = SsfTransmitterMetadataResolver::new(
+        "https://idp.example",
+        Some(Url::parse("https://idp.example/metadata?token=example-secret").unwrap()),
+        common::Answering(200, r#"{"issuer":"https://example-secret.example"}"#),
+        SsfTransmitterUriPolicy::DEFAULT,
+    )
+    .unwrap();
+    for (resolver, said) in [
+        (answered, "The transmitter answered with status 503"),
+        (not_reached, "The request failed"),
+        (not_json, "The metadata is not a JSON object"),
+        (other_issuer, "does not match the configured transmitter issuer"),
+    ] {
+        let error = resolver.resolve().await.unwrap_err().to_string();
+        // the location is of the configuration and is named, without its query
+        assert!(error.contains("https://idp.example/metadata"), "{error}");
+        assert!(error.contains(said), "{error}");
+        assert!(
+            !error.contains("example-secret") && !error.contains("connection refused"),
+            "{error}"
+        );
+    }
+    // a metadata URL that is refused
+    let refused = SsfTransmitterMetadataResolver::new(
+        "https://idp.example",
+        Some(Url::parse("http://idp.example/metadata?token=example-secret").unwrap()),
+        common::Answering(200, "{}"),
+        SsfTransmitterUriPolicy::DEFAULT,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(refused.contains("Transmitter metadata URL must use https"), "{refused}");
+    assert!(!refused.contains("example-secret"), "{refused}");
+}

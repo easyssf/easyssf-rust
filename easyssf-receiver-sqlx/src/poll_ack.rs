@@ -8,8 +8,8 @@ use easyssf_receiver::poll::{SsfPendingAck, SsfPollAckStore};
 use easyssf_receiver::{BoxError, Clock, system_clock};
 
 use crate::cleanup::SsfExpiringStore;
-use crate::ops::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
 use crate::schema::SsfSqlSchema;
+use easyssf_core::sql::{SsfSqlError, SsfSqlOperations, SsfSqlValue};
 
 fn millis(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
@@ -112,6 +112,18 @@ impl SqlSsfPollAckStore {
         .await
     }
 
+    /// Refuses an issuer, or the poll endpoint a poller is known by, that the table cannot keep,
+    /// see [`SsfSqlSchema::require_storable_issuer`]. The store asks with every access; an
+    /// application asks when it starts, as
+    /// [`SsfSqlStores::prepare_tables`](crate::SsfSqlStores::prepare_tables) does.
+    ///
+    /// # Errors
+    ///
+    /// If the issuer has more than 255 characters as the database counts them.
+    pub async fn require_storable_issuer(&self, issuer: &str) -> Result<(), SsfSqlError> {
+        SsfSqlSchema::require_storable_issuer(&*self.db, issuer, &self.table).await
+    }
+
     async fn remove_expired(&self, now: SystemTime) -> Result<(), SsfSqlError> {
         let due = self.next_cleanup.lock().unwrap().is_none_or(|next| now > next);
         if due {
@@ -124,17 +136,19 @@ impl SqlSsfPollAckStore {
 #[async_trait]
 impl SsfPollAckStore for SqlSsfPollAckStore {
     async fn record(&self, issuer: &str, ack: SsfPendingAck) -> Result<(), BoxError> {
+        self.require_storable_issuer(issuer).await?;
         let now = (self.clock)();
         self.remove_expired(now).await?;
         let description = ack
             .error_description
             .as_deref()
             // text for a person, which may quote what the transmitter sent: without U+0000,
-            // which PostgreSQL takes in no text column
+            // which PostgreSQL takes in no text column, and without what stands for text that
+            // is not Unicode
             .map(|d| {
-                d.chars()
+                easyssf_core::unicode::storable(d)
+                    .chars()
                     .take(Self::MAX_DESCRIPTION_LENGTH)
-                    .map(|c| if c == '\0' { '\u{FFFD}' } else { c })
                     .collect::<String>()
             });
         let args = [
@@ -153,6 +167,7 @@ impl SsfPollAckStore for SqlSsfPollAckStore {
     }
 
     async fn pending(&self, issuer: &str, limit: usize) -> Result<Vec<SsfPendingAck>, BoxError> {
+        self.require_storable_issuer(issuer).await?;
         let rows = self.db.query(&self.select, Some(limit), &[issuer.into()]).await?;
         Ok(rows
             .iter()
@@ -167,6 +182,7 @@ impl SsfPollAckStore for SqlSsfPollAckStore {
     }
 
     async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.require_storable_issuer(issuer).await?;
         for chunk in jtis.chunks(self.delete_batch_size) {
             let mut args: Vec<SsfSqlValue> = Vec::with_capacity(chunk.len() + 1);
             args.push(issuer.into());
@@ -178,6 +194,7 @@ impl SsfPollAckStore for SqlSsfPollAckStore {
     }
 
     async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.require_storable_issuer(issuer).await?;
         let rows = self.db.query(&self.count, Some(1), &[issuer.into()]).await?;
         Ok(rows.first().and_then(|row| row.i64(0)).unwrap_or(0).max(0) as usize)
     }

@@ -7,11 +7,19 @@ members = [
     "easyssf-receiver-axum",
     "easyssf-receiver-actix-web",
     "easyssf-test",
+    # a proof of concept, not published
+    "easyssf-transmitter",
+    "easyssf-transmitter-sqlx",
+    "easyssf-transmitter-axum",
     # the example applications, not published
     "examples-receiver/example-support",
     "examples-receiver/example-resource-server",
     "examples-receiver/example-oidc-client",
     "examples-receiver/example-scim-provisioning",
+    "examples-transmitter/example-transmitter",
+    "examples-transmitter/example-wise-transmitter",
+    "examples-transmitter/example-relay",
+    "examples-transmitter/example-multi-tenant-transmitter",
 ]
 
 [workspace.package]
@@ -31,6 +39,9 @@ easyssf-receiver-sqlx = { path = "easyssf-receiver-sqlx", version = "0.10.0-alph
 easyssf-test = { path = "easyssf-test", version = "0.10.0-alpha.1" }
 easyssf-receiver-axum = { path = "easyssf-receiver-axum", version = "0.10.0-alpha.1" }
 example-support = { path = "examples-receiver/example-support" }
+# not published: only the examples and the tests of the transmitter name it
+easyssf-transmitter = { path = "easyssf-transmitter" }
+easyssf-transmitter-axum = { path = "easyssf-transmitter-axum" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 jsonwebtoken = { version = "12", default-features = false }

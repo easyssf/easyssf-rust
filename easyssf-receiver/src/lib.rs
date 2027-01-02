@@ -10,7 +10,6 @@
 //! a few lines, see [`set::SsfSetProcessor`] and [`push::SsfPushHandler`]; assembling it from
 //! configuration is [`receiver::SsfReceiver`].
 
-use std::sync::Arc;
 use std::time::SystemTime;
 
 #[cfg(all(feature = "rust-crypto", feature = "aws-lc-rs"))]
@@ -39,19 +38,13 @@ pub mod session;
 pub mod set;
 pub mod stream;
 pub mod transmitter;
+mod x509;
 
 pub use receiver::SsfReceiver;
 
-/// The error a handler or a store returns.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub use easyssf_core::BoxError;
 
-/// A clock: the time now. Tests replace it.
-pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
-
-/// The system clock.
-pub fn system_clock() -> Clock {
-    Arc::new(SystemTime::now)
-}
+pub use easyssf_core::{Clock, system_clock};
 
 pub(crate) fn unix_millis(time: SystemTime) -> i64 {
     match time.duration_since(SystemTime::UNIX_EPOCH) {

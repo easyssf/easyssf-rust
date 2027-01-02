@@ -79,16 +79,14 @@ impl SsfSqlRow {
 }
 
 /// A statement of a store failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum SsfSqlError {
     /// An insert violated a unique constraint: the row exists already.
-    #[error("Duplicate key: {sql}")]
     DuplicateKey {
         /// The statement.
         sql: String,
     },
     /// The statement failed otherwise.
-    #[error("Could not run {sql}: {message}")]
     Failed {
         /// The statement.
         sql: String,
@@ -98,6 +96,17 @@ pub enum SsfSqlError {
         sqlstate: Option<String>,
     },
 }
+
+impl std::fmt::Display for SsfSqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateKey { sql } => write!(f, "Duplicate key: {sql}"),
+            Self::Failed { sql, message, .. } => write!(f, "Could not run {sql}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SsfSqlError {}
 
 impl SsfSqlError {
     /// A failure of a statement.
@@ -124,7 +133,7 @@ impl SsfSqlError {
 }
 
 /// Runs the SQL of the stores. Implement it over whatever the application uses to access its
-/// database, so that its connection pool and transactions apply; [`SqlxSsfSqlOperations`](crate::SqlxSsfSqlOperations)
+/// database, so that its connection pool and transactions apply; `SqlxSsfSqlOperations`
 /// is the implementation on sqlx.
 ///
 /// The statements of the stores use `?` as placeholder, in the order of the arguments, and
@@ -162,8 +171,8 @@ pub trait SsfSqlOperations: Send + Sync + 'static {
     }
 
     /// The name of the database: `MySQL`, `MariaDB`, `PostgreSQL` or `SQLite` for instance.
-    /// [`SsfSqlSchema`](crate::SsfSqlSchema) takes it to choose the statements only one database
-    /// needs, see [`exact_identifier_statements`](crate::SsfSqlSchema::exact_identifier_statements).
+    /// A schema takes it to choose the statements only one database needs, see
+    /// [`SsfSqlScripts::database`](super::SsfSqlScripts::database).
     /// `None`, which this default returns, if it is not known.
     ///
     /// # Errors

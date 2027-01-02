@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::ops::SsfSqlError;
+use easyssf_core::sql::SsfSqlError;
 
 /// A store whose rows expire and are purged, by the store itself when it is written to and
 /// periodically by [`SqlSsfStoreCleanup`].

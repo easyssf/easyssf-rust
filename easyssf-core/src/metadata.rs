@@ -3,8 +3,8 @@
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::SsfDeliveryMethod;
 use crate::support::{string_member, strings_member};
+use crate::{SsfDeliveryMethod, SsfVersion};
 
 /// The transmitter configuration metadata published at `.well-known/ssf-configuration` (SSF 1.0,
 /// section 7.1).
@@ -112,6 +112,153 @@ impl SsfTransmitterMetadata {
     fn url(&self, name: &str) -> Option<Url> {
         string_member(&self.claims, name).and_then(|value| Url::parse(value).ok())
     }
+
+    /// Reads the metadata a transmitter published: `None` unless `issuer` is a string. Every
+    /// other member is read if it is of its type and is absent otherwise; nothing else is
+    /// checked.
+    pub fn from_claims(claims: Map<String, Value>) -> Option<Self> {
+        let issuer = string_member(&claims, "issuer")?.to_owned();
+        let jwks_uri = string_member(&claims, "jwks_uri").and_then(|value| Url::parse(value).ok());
+        Some(Self::new(issuer, jwks_uri, claims))
+    }
+
+    /// The version of the specification the transmitter implements: the first implementer's
+    /// draft if it names none (SSF 1.0, section 7.1), `None` for a version easyssf does not know.
+    pub fn version(&self) -> Option<SsfVersion> {
+        SsfVersion::from_spec_version(self.spec_version())
+    }
+
+    /// Writes the metadata of a transmitter: a method for each member of SSF 1.0, section 7.1,
+    /// and [`claim`](SsfTransmitterMetadataBuilder::claim) for any other.
+    pub fn builder(issuer: &str) -> SsfTransmitterMetadataBuilder {
+        SsfTransmitterMetadataBuilder {
+            issuer: issuer.to_owned(),
+            jwks_uri: None,
+            members: Vec::new(),
+            further: Map::new(),
+        }
+    }
+}
+
+/// Builds the metadata of a transmitter (SSF 1.0, section 7.1). What is not named is left out.
+#[derive(Debug, Clone)]
+pub struct SsfTransmitterMetadataBuilder {
+    issuer: String,
+    jwks_uri: Option<Url>,
+    members: Vec<(&'static str, Value)>,
+    further: Map<String, Value>,
+}
+
+impl SsfTransmitterMetadataBuilder {
+    fn member(mut self, name: &'static str, value: Value) -> Self {
+        self.members.retain(|(known, _)| *known != name);
+        self.members.push((name, value));
+        self
+    }
+
+    /// The `spec_version`.
+    pub fn spec_version(self, version: SsfVersion) -> Self {
+        self.member("spec_version", version.value().into())
+    }
+
+    /// The `jwks_uri`, where the keys the SETs are signed with are published.
+    pub fn jwks_uri(mut self, jwks_uri: &Url) -> Self {
+        self.jwks_uri = Some(jwks_uri.clone());
+        self.member("jwks_uri", jwks_uri.as_str().into())
+    }
+
+    /// The `delivery_methods_supported`, by the names of SSF 1.0.
+    pub fn delivery_methods_supported(self, methods: &[SsfDeliveryMethod]) -> Self {
+        let uris: Vec<Value> = methods.iter().map(|method| method.uri().into()).collect();
+        self.member("delivery_methods_supported", uris.into())
+    }
+
+    /// The `configuration_endpoint`.
+    pub fn configuration_endpoint(self, endpoint: &Url) -> Self {
+        self.member("configuration_endpoint", endpoint.as_str().into())
+    }
+
+    /// The `status_endpoint`.
+    pub fn status_endpoint(self, endpoint: &Url) -> Self {
+        self.member("status_endpoint", endpoint.as_str().into())
+    }
+
+    /// The `add_subject_endpoint`.
+    pub fn add_subject_endpoint(self, endpoint: &Url) -> Self {
+        self.member("add_subject_endpoint", endpoint.as_str().into())
+    }
+
+    /// The `remove_subject_endpoint`.
+    pub fn remove_subject_endpoint(self, endpoint: &Url) -> Self {
+        self.member("remove_subject_endpoint", endpoint.as_str().into())
+    }
+
+    /// The `verification_endpoint`.
+    pub fn verification_endpoint(self, endpoint: &Url) -> Self {
+        self.member("verification_endpoint", endpoint.as_str().into())
+    }
+
+    /// The `critical_subject_members`.
+    pub fn critical_subject_members<S: AsRef<str>>(self, members: &[S]) -> Self {
+        let members: Vec<Value> = members.iter().map(|member| member.as_ref().into()).collect();
+        self.member("critical_subject_members", members.into())
+    }
+
+    /// The `authorization_schemes`, each by its `spec_urn`: `urn:ietf:rfc:6749` for OAuth 2.0.
+    pub fn authorization_schemes<S: AsRef<str>>(self, spec_urns: &[S]) -> Self {
+        let schemes: Vec<Value> = spec_urns
+            .iter()
+            .map(|urn| serde_json::json!({ "spec_urn": urn.as_ref() }))
+            .collect();
+        self.member("authorization_schemes", schemes.into())
+    }
+
+    /// The `default_subjects`: `ALL` or `NONE`.
+    pub fn default_subjects(self, default_subjects: &str) -> Self {
+        self.member("default_subjects", default_subjects.into())
+    }
+
+    /// Any other member. A value of JSON `null` takes it out.
+    pub fn claim(mut self, name: &str, value: impl Into<Value>) -> Self {
+        match value.into() {
+            Value::Null => {
+                self.further.remove(name);
+            }
+            value => {
+                self.further.insert(name.to_owned(), value);
+            }
+        }
+        self
+    }
+
+    /// The metadata, in the order of the specification.
+    pub fn build(self) -> SsfTransmitterMetadata {
+        const ORDER: [&str; 11] = [
+            "spec_version",
+            "issuer",
+            "jwks_uri",
+            "delivery_methods_supported",
+            "configuration_endpoint",
+            "status_endpoint",
+            "add_subject_endpoint",
+            "remove_subject_endpoint",
+            "verification_endpoint",
+            "critical_subject_members",
+            "authorization_schemes",
+        ];
+        let mut claims = Map::new();
+        for name in ORDER.into_iter().chain(["default_subjects"]) {
+            if name == "issuer" {
+                claims.insert(name.to_owned(), Value::String(self.issuer.clone()));
+            } else if let Some((_, value)) = self.members.iter().find(|(known, _)| *known == name) {
+                claims.insert(name.to_owned(), value.clone());
+            }
+        }
+        for (name, value) in self.further {
+            claims.insert(name, value);
+        }
+        SsfTransmitterMetadata::new(self.issuer, self.jwks_uri, claims)
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +266,64 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn builder_writes_what_a_receiver_reads() {
+        let url = |path: &str| Url::parse(&format!("https://tx.example{path}")).unwrap();
+        let metadata = SsfTransmitterMetadata::builder("https://tx.example")
+            .spec_version(SsfVersion::Ssf10)
+            .jwks_uri(&url("/jwks"))
+            .delivery_methods_supported(&[SsfDeliveryMethod::Push, SsfDeliveryMethod::Poll])
+            .configuration_endpoint(&url("/streams"))
+            .status_endpoint(&url("/status"))
+            .add_subject_endpoint(&url("/subjects/add"))
+            .remove_subject_endpoint(&url("/subjects/remove"))
+            .verification_endpoint(&url("/verify"))
+            .authorization_schemes(&["urn:ietf:rfc:6749"])
+            .default_subjects("NONE")
+            .claim("vendor", 1)
+            .claim("gone", "x")
+            .claim("gone", Value::Null)
+            .build();
+        let read = SsfTransmitterMetadata::from_claims(metadata.claims().clone()).unwrap();
+        assert_eq!(read, metadata);
+        assert_eq!(read.issuer(), "https://tx.example");
+        assert_eq!(read.version(), Some(SsfVersion::Ssf10));
+        assert_eq!(read.jwks_uri().unwrap().as_str(), "https://tx.example/jwks");
+        assert!(read.supports_delivery_method(SsfDeliveryMethod::Poll));
+        assert_eq!(read.add_subject_endpoint().unwrap().path(), "/subjects/add");
+        assert_eq!(read.authorization_schemes()[0]["spec_urn"], "urn:ietf:rfc:6749");
+        assert_eq!(read.default_subjects(), Some("NONE"));
+        assert_eq!(read.claims()["vendor"], 1);
+        assert!(!read.claims().contains_key("gone"));
+        // in the order of the specification
+        let names: Vec<&String> = read.claims().keys().take(3).collect();
+        assert_eq!(names, ["spec_version", "issuer", "jwks_uri"]);
+    }
+
+    #[test]
+    fn metadata_without_an_issuer_is_none_and_a_version_is_known_or_not() {
+        assert!(
+            SsfTransmitterMetadata::from_claims(json!({ "jwks_uri": "https://t" }).as_object().unwrap().clone())
+                .is_none()
+        );
+        assert!(SsfTransmitterMetadata::from_claims(json!({ "issuer": 1 }).as_object().unwrap().clone()).is_none());
+        let of = |claims: Value| SsfTransmitterMetadata::from_claims(claims.as_object().unwrap().clone()).unwrap();
+        // no version: the first implementer's draft (SSF 1.0, section 7.1)
+        assert_eq!(
+            of(json!({ "issuer": "https://t" })).version(),
+            Some(SsfVersion::Ssf10Id1)
+        );
+        assert_eq!(
+            of(json!({ "issuer": "https://t", "spec_version": "1_0-ID3" })).version(),
+            Some(SsfVersion::Ssf10Id3)
+        );
+        assert_eq!(
+            of(json!({ "issuer": "https://t", "spec_version": "2_0" })).version(),
+            None
+        );
+        assert!(SsfVersion::Ssf10Id2.is_draft() && !SsfVersion::Ssf10.is_draft());
+    }
 
     #[test]
     fn exposes_the_members_of_the_final_specification() {

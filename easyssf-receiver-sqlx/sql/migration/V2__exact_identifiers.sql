@@ -1,0 +1,3 @@
+-- easyssf receiver, schema version 2: the identifiers the tables keep (ISSUER, JTI, ID) are compared exactly.
+-- H2 and PostgreSQL do so by default, so there is nothing to run on them; MySQL and MariaDB have a script each,
+-- V2__exact_identifiers.mysql.sql and V2__exact_identifiers.mariadb.sql.

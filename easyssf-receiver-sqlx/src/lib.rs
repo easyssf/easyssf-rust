@@ -24,18 +24,19 @@
 
 mod cleanup;
 mod dedup;
-mod ops;
 mod poll_ack;
 mod revocation;
 mod schema;
-mod sqlx_ops;
 mod stores;
 
 pub use cleanup::{SqlSsfStoreCleanup, SsfExpiringStore};
 pub use dedup::SqlSsfJtiDedupStore;
-pub use ops::{SsfSqlError, SsfSqlOperations, SsfSqlRow, SsfSqlValue};
+// what runs the SQL is in easyssf-core, for the stores of a transmitter as well
+pub use easyssf_core::sql::{
+    SqlxSsfSqlOperations, SsfSqlError, SsfSqlKeys, SsfSqlMigrationApplier, SsfSqlMigrationStep, SsfSqlMigrator,
+    SsfSqlOperations, SsfSqlRow, SsfSqlScripts, SsfSqlValue, placeholders,
+};
 pub use poll_ack::SqlSsfPollAckStore;
 pub use revocation::SqlSsfTokenRevocationStore;
 pub use schema::{SsfSqlMigration, SsfSqlSchema, SsfSqlSchemaUpgrade};
-pub use sqlx_ops::{SqlxSsfSqlOperations, placeholders};
 pub use stores::SsfSqlStores;

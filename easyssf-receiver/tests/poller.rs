@@ -1298,7 +1298,12 @@ async fn set_the_ack_store_fails_on_does_not_keep_the_others_from_being_handled(
     assert_eq!(transmitter.queued_set_count(), 1);
     // and the SET shows, in the health for instance
     let error = poller.last_poll_error().expect("the failure of the SET");
-    assert!(error.contains(&second) && error.contains("value too long"), "{error}");
+    // by what failed and not by what the store said, which may name what it was asked for
+    assert!(
+        error.contains(&second) && error.ends_with("the acknowledgement store failed"),
+        "{error}"
+    );
+    assert!(!error.contains("value too long"), "{error}");
     assert!(poller.last_successful_poll_at().is_some());
 }
 
@@ -1711,4 +1716,458 @@ async fn report_the_poller_keeps_itself_is_not_sent_to_another_endpoint() {
     assert_eq!(first.reported_errors().len(), 2);
     assert_eq!(first.reported_errors()[1].0, pending);
     assert_eq!(poller.pending_ack_count().await, 0);
+}
+
+// ---- what a store cannot keep: U+0000, text that is not Unicode
+
+/// An acknowledgement store like the database store on PostgreSQL, which keeps U+0000 in no text
+/// column, and on Oracle Database, which takes an empty string for NULL.
+#[derive(Default)]
+struct NoNul {
+    inner: InMemorySsfPollAckStore,
+    refused: AtomicUsize,
+}
+
+#[async_trait]
+impl SsfPollAckStore for NoNul {
+    async fn record(&self, issuer: &str, ack: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+        let description = ack.error_description.as_deref().unwrap_or_default();
+        if ack.jti.is_empty() {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err("ORA-01400: cannot insert NULL into (JTI)".into());
+        }
+        if ack.jti.contains('\0') || description.contains('\0') {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err("invalid byte sequence for encoding \"UTF8\": 0x00".into());
+        }
+        self.inner.record(issuer, ack).await
+    }
+
+    async fn pending(
+        &self,
+        issuer: &str,
+        limit: usize,
+    ) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+        self.inner.pending(issuer, limit).await
+    }
+
+    async fn remove(&self, issuer: &str, jtis: &[String]) -> Result<(), BoxError> {
+        self.inner.remove(issuer, jtis).await
+    }
+
+    async fn size(&self, issuer: &str) -> Result<usize, BoxError> {
+        self.inner.size(issuer).await
+    }
+}
+
+#[tokio::test]
+async fn set_with_a_jti_that_holds_nul_is_reported_and_not_delivered_again() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let store = Arc::new(NoNul::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter).handler(recorder.handler()),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!("order-\u{0}-1"));
+    transmitter.queue_set(&transmitter.sign_set(&claims));
+    // listed under another key than its jti, which holds U+0000: the description quotes it
+    claims.insert("jti".to_owned(), json!("quoted-\u{0}"));
+    transmitter.queue_set_with_jti("listed-elsewhere", &transmitter.sign_set(&claims));
+    let fine = queue(&transmitter);
+
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(recorder.jtis(), std::slice::from_ref(&fine));
+    let reported = transmitter.reported_errors();
+    assert_eq!(
+        reported.iter().map(|(jti, _)| jti.as_str()).collect::<Vec<_>>(),
+        ["order-\u{0}-1", "listed-elsewhere"]
+    );
+    assert_eq!(reported[0].1["err"], "invalid_request");
+    let description = reported[1].1["description"].as_str().unwrap();
+    assert!(description.contains("quoted-\u{FFFD}"), "{description}");
+    // the store was never given what it cannot keep
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+    assert!(poller.last_poll_error().is_none());
+    assert_eq!(transmitter.queued_set_count(), 0);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+}
+
+/// Oracle Database takes an empty string for NULL, which the column of the `jti` does not allow:
+/// the poller keeps the report for an empty key itself, on any database.
+#[tokio::test]
+async fn set_listed_under_an_empty_key_is_reported_and_not_delivered_again() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(NoNul::default());
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    transmitter.queue_set_with_jti("", "not-a-set");
+
+    assert_eq!(poller.poll_now().await.unwrap(), 1);
+    let reported = transmitter.reported_errors();
+    assert_eq!(reported.iter().map(|(jti, _)| jti.as_str()).collect::<Vec<_>>(), [""]);
+    // the store is not asked
+    assert_eq!(store.refused.load(Ordering::SeqCst), 0);
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 0);
+    assert_eq!(poller.poll_now().await.unwrap(), 0);
+}
+
+/// RFC 8259, section 8.2: a JSON string may hold an escaped surrogate without its pair. A SET
+/// listed under such a `jti` must not make the SETs next to it unreadable, and is reported under
+/// the key it came with.
+#[tokio::test]
+async fn set_listed_under_a_jti_that_is_not_unicode_is_reported_as_it_came_and_the_others_are_handled() {
+    let transmitter = TestTransmitter::new();
+    let recorder = Recorder::default();
+    let fine = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let fine_jti = TestTransmitter::claims_of(&fine)["jti"].as_str().unwrap().to_owned();
+    let mut claims = transmitter.set_claims("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    claims.insert("jti".to_owned(), json!("bad-PLACEHOLDER"));
+    let not_unicode = transmitter.sign_set_json(
+        &serde_json::Value::Object(claims)
+            .to_string()
+            .replace("PLACEHOLDER", "\\uD800"),
+    );
+    let response = format!(r#"{{"sets":{{"bad-\uD800":"{not_unicode}","{fine_jti}":"{fine}"}}}}"#);
+    let http = Scripted::default()
+        .respond(200, &response)
+        .respond(200, r#"{"sets":{}}"#);
+    let store = Arc::new(NoNul::default());
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        http.clone(),
+        FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter).handler(recorder.handler())),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            ..options()
+        },
+    );
+    assert_eq!(poller.poll_now().await.unwrap(), 2);
+    // the SET next to it was handled
+    assert_eq!(recorder.jtis(), std::slice::from_ref(&fine_jti));
+    assert!(poller.last_poll_error().is_none());
+    let requests = http.requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].body.clone().unwrap();
+    // reported under the key as it came, which no JSON writer produces
+    assert!(
+        body.contains(r#""setErrs":{"bad-\uD800":{"err":"invalid_request""#),
+        "{body}"
+    );
+    assert!(body.contains(&format!(r#""ack":["{fine_jti}"]"#)), "{body}");
+    // and nothing else of the request is text that is not Unicode
+    let rest = body.replacen(r#""bad-\uD800":"#, r#""bad":"#, 1);
+    assert!(serde_json::from_str::<serde_json::Value>(&rest).is_ok(), "{rest}");
+    // never given to the store, and settled
+    assert_eq!(store.inner.size(&transmitter.poll_uri()).await.unwrap(), 0);
+    assert_eq!(poller.pending_ack_count().await, 0);
+}
+
+/// A key that only looks like what the poller puts in place of a surrogate, in a response that
+/// is Unicode, is a key like any other.
+#[tokio::test]
+async fn key_of_a_response_that_is_unicode_is_reported_as_it_is() {
+    let transmitter = TestTransmitter::new();
+    let set = transmitter.set("CaepSessionRevoked", Some(iss_sub(transmitter.issuer(), "alice")));
+    let key = "k-\u{FDD0}D800\u{FDD1}";
+    transmitter.queue_set_with_jti(key, &set);
+    let poller = poller(&transmitter, &Recorder::default());
+    assert_eq!(poller.poll_now().await.unwrap(), 1);
+    assert_eq!(transmitter.reported_errors()[0].0, key);
+}
+
+/// The bound of the reports the poller keeps itself holds for all keys together: what waits for
+/// another endpoint makes room for the one that is polled now.
+#[tokio::test]
+async fn report_for_the_endpoint_polled_now_takes_the_place_of_one_that_waits_for_another() {
+    let first = TestTransmitter::new();
+    let second = TestTransmitter::with_metadata(easyssf_test::MetadataLocation::Ssf, Some("second.example"));
+    let endpoint = Arc::new(Mutex::new(Url::parse(&first.poll_uri()).unwrap()));
+    let supplied = endpoint.clone();
+    let poller = SsfPoller::new(
+        ByHost(first.clone(), second.clone()),
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(supplied.lock().unwrap().clone())),
+        Arc::new(processor(&first)),
+        SsfPollerOptions {
+            ack_store: Arc::new(ColumnOf255::default()),
+            max_events: 200,
+            max_ack_batch: 1,
+            ..options()
+        },
+    );
+    for i in 0..100 {
+        queue_with_jti_of(&first, &format!("long-{i:03}-"), 300);
+    }
+    // one batch goes with the request that acknowledges right away, 99 reports wait
+    assert_eq!(poller.poll_now().await.unwrap(), 100);
+    assert_eq!(poller.pending_ack_count().await, 99);
+
+    *endpoint.lock().unwrap() = Url::parse(&second.poll_uri()).unwrap();
+    let mut claims = second.set_claims("CaepSessionRevoked", Some(iss_sub(second.issuer(), "alice")));
+    for i in 0..3 {
+        claims.insert("jti".to_owned(), json!(format!("second-{i}-{}", "j".repeat(300))));
+        second.queue_set(&second.sign_set(&claims));
+    }
+    // the SETs of the second endpoint are of another issuer than the processor verifies: they
+    // are rejected, and reported to the endpoint they came from
+    assert_eq!(poller.poll_now().await.unwrap(), 3);
+    assert_eq!(second.reported_errors().len(), 1);
+    assert_eq!(poller.pending_ack_count().await, 2);
+    // two of what waited for the first endpoint made room
+    *endpoint.lock().unwrap() = Url::parse(&first.poll_uri()).unwrap();
+    assert_eq!(poller.pending_ack_count().await, 97);
+}
+
+/// RFC 9110, section 10.2.3: also a poller that stops keeps to what the transmitter asked for.
+#[tokio::test]
+async fn stop_does_not_flush_while_the_transmitter_asked_to_wait() {
+    let transmitter = TestTransmitter::new();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let http = Scripted::default();
+    let poller = SsfPoller::new(
+        http.clone().respond(200, r#"{"sets":{}}"#),
+        FixedSsfTransmitterTokenProvider("configured-token".to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(transmitter.issuer().to_owned()),
+            ..options()
+        },
+    );
+    owe(&store, transmitter.issuer(), 2).await;
+    // without a pause the flush sends them
+    poller.start();
+    eventually(Duration::from_secs(2), "the first poll", || !http.requests().is_empty()).await;
+    poller.stop().await;
+    assert_eq!(store.size(transmitter.issuer()).await.unwrap(), 0);
+
+    let limited = TestTransmitter::new();
+    let endpoint = Url::parse(&limited.poll_uri()).unwrap();
+    let store = Arc::new(InMemorySsfPollAckStore::default());
+    let asked = Scripted::default().respond(429, "");
+    let poller = SsfPoller::new(
+        RetryAfter(asked.clone()),
+        FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned()),
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&limited)),
+        SsfPollerOptions {
+            ack_store: store.clone(),
+            transmitter: Some(limited.issuer().to_owned()),
+            ..options()
+        },
+    );
+    owe(&store, limited.issuer(), 2).await;
+    poller.start();
+    eventually(Duration::from_secs(2), "the transmitter asked to wait", || {
+        poller.paused_until().is_some()
+    })
+    .await;
+    assert_eq!(asked.requests().len(), 1);
+    poller.stop().await;
+    // no request while it waits; they stay pending, as after any flush that does not get through
+    assert_eq!(asked.requests().len(), 1);
+    assert_eq!(store.size(limited.issuer()).await.unwrap(), 2);
+    assert!(poller.paused_until().is_some());
+}
+
+/// Answers every request as scripted, with `Retry-After: 60`.
+struct RetryAfter(Scripted);
+
+#[async_trait]
+impl SsfHttpClient for RetryAfter {
+    async fn execute(&self, request: SsfHttpRequest) -> Result<SsfHttpResponse, BoxError> {
+        Ok(self.0.execute(request).await?.with_header("Retry-After", "60"))
+    }
+}
+
+/// The poll endpoint is a URL of the transmitter, which may put a token into it. What says that
+/// a poll failed, or that the endpoint is refused, ends up in logs and in the health of the
+/// application, and does not name the URL at all.
+#[tokio::test]
+async fn failed_poll_does_not_name_the_poll_endpoint() {
+    let transmitter = TestTransmitter::new();
+    let poller_for = |endpoint: &str, http: Arc<dyn SsfHttpClient>, uri_policy| {
+        let endpoint = Url::parse(endpoint).unwrap();
+        let endpoint: PollEndpoint = Arc::new(move || Some(endpoint.clone()));
+        let token = FixedSsfTransmitterTokenProvider(TestTransmitter::ACCESS_TOKEN.to_owned());
+        let options = SsfPollerOptions {
+            uri_policy,
+            ..options()
+        };
+        SsfPoller::new(http, token, endpoint, Arc::new(processor(&transmitter)), options)
+    };
+    let unnamed = |poller: &SsfPoller, error: &str| {
+        for named in ["s3cr3t", "pw0rd", "part", "transmitter.example", "connection refused"] {
+            assert!(!error.contains(named), "{error}");
+        }
+        assert_eq!(poller.last_poll_error().as_deref(), Some(error));
+    };
+    // refused by the policy, in the words of the policy
+    let with_token = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t#part",
+        Arc::new(transmitter.clone()),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = with_token.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must not have a fragment");
+    unnamed(&with_token, &error);
+    let insecure = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t",
+        Arc::new(transmitter.clone()),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = insecure.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must use https");
+    unnamed(&insecure, &error);
+
+    // an endpoint with user information is refused, with any policy, and is not called
+    let called = Arc::new(Scripted::default().respond(200, r#"{"sets":{}}"#));
+    let with_password = poller_for(
+        "https://user:pw0rd@transmitter.example/poll",
+        called.clone(),
+        SsfTransmitterUriPolicy::INSECURE,
+    );
+    let error = with_password.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "The poll endpoint must not have user information");
+    unnamed(&with_password, &error);
+    assert!(called.requests().is_empty());
+
+    // called, and failed with what an HTTP client says, which names the URL it called
+    let failing = poller_for(
+        "http://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::QuotingItsUrl),
+        SsfTransmitterUriPolicy::INSECURE,
+    );
+    let error = failing.poll_now().await.unwrap_err();
+    assert_eq!(error.to_string(), "Poll request failed: The request failed");
+    unnamed(&failing, &error.to_string());
+    // what the client said is there for whoever handles the error
+    let mut source = std::error::Error::source(&error);
+    let mut underneath = String::new();
+    while let Some(cause) = source {
+        underneath.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    assert!(underneath.contains("connection refused"), "{underneath}");
+
+    // an HTTP client of an integration says what went wrong in an SsfHttpError
+    let saying = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Saying("the proxy is away")),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = saying.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed: the proxy is away");
+
+    // answered with an error
+    let transmitter_says_no = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Answering(
+            503,
+            r#"{"err":"temporarily_unavailable","description":"see https://transmitter.example/poll?token=s3cr3t"}"#,
+        )),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = transmitter_says_no.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed with status 503");
+    unnamed(&transmitter_says_no, &error);
+
+    // answered with what is no poll response: in the words of the poller, not of a parser
+    let no_json = poller_for(
+        "https://transmitter.example/poll?token=s3cr3t",
+        Arc::new(common::Answering(200, "\"s3cr3t\"")),
+        SsfTransmitterUriPolicy::DEFAULT,
+    );
+    let error = no_json.poll_now().await.unwrap_err().to_string();
+    assert!(error.starts_with("Poll request failed: "), "{error}");
+    unnamed(&no_json, &error);
+}
+
+/// The acknowledgement store is asked under a key, which is the poll endpoint where the poller
+/// has no name of its transmitter. A store of the application may name that key in what it
+/// returns: what is kept as the last error says that the store failed and no more.
+#[tokio::test]
+async fn failure_of_a_store_is_kept_without_what_the_store_said() {
+    struct NamingItsKey;
+    #[async_trait]
+    impl SsfPollAckStore for NamingItsKey {
+        async fn record(&self, _: &str, _: easyssf_receiver::poll::SsfPendingAck) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn pending(&self, key: &str, _: usize) -> Result<Vec<easyssf_receiver::poll::SsfPendingAck>, BoxError> {
+            Err(format!("no acknowledgements for {key}?token=s3cr3t").into())
+        }
+        async fn remove(&self, _: &str, _: &[String]) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn size(&self, _: &str) -> Result<usize, BoxError> {
+            Ok(0)
+        }
+    }
+    let transmitter = TestTransmitter::new();
+    let poller = poller_with(
+        &transmitter,
+        processor(&transmitter),
+        SsfPollerOptions {
+            ack_store: Arc::new(NamingItsKey),
+            ..options()
+        },
+    );
+    let error = poller.poll_now().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Could not read the pending acknowledgements: the acknowledgement store failed"
+    );
+    assert_eq!(poller.last_poll_error(), Some(error.to_string()));
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .to_string()
+            .contains("s3cr3t")
+    );
+}
+
+/// A token provider of an application or an integration says a failure in words of its own,
+/// which may quote the URL it called. They are not put into what the poller logs and shows.
+#[tokio::test]
+async fn failure_of_a_token_provider_that_is_not_the_one_of_easyssf_is_not_quoted() {
+    struct Failing;
+    #[async_trait]
+    impl easyssf_receiver::transmitter::SsfTransmitterTokenProvider for Failing {
+        async fn access_token(
+            &self,
+        ) -> Result<Option<String>, easyssf_receiver::transmitter::SsfTransmitterUnavailable> {
+            Err(easyssf_receiver::transmitter::SsfTransmitterUnavailable::new(
+                "POST https://auth.example/token?key=provider-secret",
+            ))
+        }
+    }
+    let transmitter = TestTransmitter::new();
+    let endpoint = Url::parse(&transmitter.poll_uri()).unwrap();
+    let poller = SsfPoller::new(
+        transmitter.clone(),
+        Failing,
+        Arc::new(move || Some(endpoint.clone())),
+        Arc::new(processor(&transmitter)),
+        options(),
+    );
+    let error = poller.poll_now().await.unwrap_err().to_string();
+    assert_eq!(error, "Poll request failed: the token provider failed");
+    assert_eq!(poller.last_poll_error(), Some(error));
 }

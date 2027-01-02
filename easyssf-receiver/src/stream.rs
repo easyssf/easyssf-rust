@@ -1,14 +1,15 @@
 //! Stream management (SSF 1.0, section 8.1): the client, the stream of the receiver, its
 //! registration and the verification events.
 
-use std::collections::{HashMap, HashSet};
+use easyssf_core::uris;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
+use easyssf_core::event_types;
 use easyssf_core::metadata::SsfTransmitterMetadata;
-use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamStatus};
-use easyssf_core::{SsfDeliveryMethod, event_types};
+use easyssf_core::stream::{SsfStreamConfiguration, SsfStreamRequest, SsfStreamStatus};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -35,8 +36,9 @@ pub enum SsfStreamError {
     },
     /// The transmitter returned a stream whose issuer is not the issuer the transmitter metadata
     /// was obtained from (SSF 1.0, section 8.1.1). Such a stream must not be used: its SETs would
-    /// not verify.
-    #[error("The transmitter returned stream {} with the issuer '{}' instead of '{expected_issuer}'", stream.stream_id().unwrap_or(""), stream.issuer().unwrap_or(""))]
+    /// not verify. The message does not quote the issuer the transmitter returned, which is text
+    /// of the transmitter: it is at `stream.issuer()` for whoever handles this.
+    #[error("The transmitter returned stream {} with another issuer than {}", stream.stream_id().unwrap_or(""), uris::for_message_text(expected_issuer))]
     IssuerMismatch {
         /// The issuer of the transmitter.
         expected_issuer: String,
@@ -140,23 +142,24 @@ impl SsfStreamClient {
         self.checked(&body).await
     }
 
-    /// Creates a stream, see [`SsfStreamConfiguration::push`] and [`SsfStreamConfiguration::poll`].
+    /// Creates a stream, see [`SsfStreamRequest::push`] and [`SsfStreamRequest::poll`]. The
+    /// members of the request are sent as they are, also the ones a transmitter defines for
+    /// itself ([`SsfStreamRequest::property`]).
     ///
     /// # Errors
     ///
     /// [`SsfStreamError::IssuerMismatch`] if the transmitter created the stream with another
     /// issuer than its own; the stream must not be used then.
-    pub async fn create_stream(
-        &self,
-        stream: &SsfStreamConfiguration,
-    ) -> Result<SsfStreamConfiguration, SsfStreamError> {
+    pub async fn create_stream(&self, stream: &SsfStreamRequest) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
-            .exchange("POST", self.configuration_endpoint().await?, Some(stream.claims()))
+            .exchange("POST", self.configuration_endpoint().await?, Some(&stream.claims()))
             .await?;
         self.checked(&body).await
     }
 
-    /// Updates the given members of a stream, the others are left as they are.
+    /// Updates the members of a stream the request names, the others are left as they are (SSF
+    /// 1.0, section 8.1.1.3): `SsfStreamRequest::builder().description("...")` changes the
+    /// description only.
     ///
     /// # Errors
     ///
@@ -164,13 +167,13 @@ impl SsfStreamClient {
     pub async fn update_stream(
         &self,
         stream_id: &str,
-        changes: &Map<String, Value>,
+        changes: &SsfStreamRequest,
     ) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
             .exchange(
                 "PATCH",
                 self.configuration_endpoint().await?,
-                Some(&with_stream_id(changes, stream_id)),
+                Some(&with_stream_id(&changes.claims(), stream_id)),
             )
             .await?;
         self.checked(&body).await
@@ -184,13 +187,13 @@ impl SsfStreamClient {
     pub async fn replace_stream(
         &self,
         stream_id: &str,
-        stream: &SsfStreamConfiguration,
+        stream: &SsfStreamRequest,
     ) -> Result<SsfStreamConfiguration, SsfStreamError> {
         let body = self
             .exchange(
                 "PUT",
                 self.configuration_endpoint().await?,
-                Some(&with_stream_id(stream.claims(), stream_id)),
+                Some(&with_stream_id(&stream.claims(), stream_id)),
             )
             .await?;
         self.checked(&body).await
@@ -342,15 +345,24 @@ impl SsfStreamClient {
         url: Url,
         body: Option<&Map<String, Value>>,
     ) -> Result<String, SsfStreamError> {
-        let failed = |e: BoxError| SsfStreamError::call(format!("{method} {url} failed: {e}"), 0, Some(e));
-        let token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+        // without the endpoint, which is a URL of the transmitter and may hold a token: the
+        // message is logged and shown by the health of the receiver. And in the words of an
+        // SsfHttpError: what another error of an HTTP client says may quote the URL it called
+        let failed = |e: easyssf_core::http::SsfHttpError| {
+            SsfStreamError::call(
+                format!("Stream management request ({method}) failed: {e}"),
+                0,
+                Some(e.into()),
+            )
+        };
+        let token = self.access_token(method).await?;
         let mut response = self.send(method, &url, body, token.as_deref()).await.map_err(failed)?;
         if response.status == 401 {
             // the access token expired or was revoked: try once more with a new one. A provider
             // that has no other token, a configured one for example, is not asked the same
             // question twice
             self.token_provider.invalidate().await;
-            let new_token = self.token_provider.access_token().await.map_err(|e| failed(e.into()))?;
+            let new_token = self.access_token(method).await?;
             if new_token != token {
                 response = self
                     .send(method, &url, body, new_token.as_deref())
@@ -361,9 +373,9 @@ impl SsfStreamClient {
         if !response.is_successful() {
             return Err(SsfStreamError::call(
                 format!(
-                    "{method} {url} failed with status {}{}",
+                    "Stream management request ({method}) failed with status {}{}",
                     response.status,
-                    error_of(&response.body, body)
+                    error_of(&response.body)
                 ),
                 response.status,
                 None,
@@ -372,60 +384,60 @@ impl SsfStreamClient {
         Ok(response.body)
     }
 
+    /// The access token of the provider, which may be one of the application: what it failed
+    /// with is said as the provider says it may be, see
+    /// [`SsfTransmitterTokenProvider::reason_of`].
+    async fn access_token(&self, method: &str) -> Result<Option<String>, SsfStreamError> {
+        self.token_provider.access_token().await.map_err(|e| {
+            SsfStreamError::call(
+                format!(
+                    "Stream management request ({method}) failed: {}",
+                    self.token_provider.reason_of(&e)
+                ),
+                0,
+                Some(e.into()),
+            )
+        })
+    }
+
     async fn send(
         &self,
         method: &str,
         url: &Url,
         body: Option<&Map<String, Value>>,
         access_token: Option<&str>,
-    ) -> Result<SsfHttpResponse, BoxError> {
+    ) -> Result<SsfHttpResponse, easyssf_core::http::SsfHttpError> {
         let mut request = SsfHttpRequest::of(method, url.clone())
             .with_header("Accept", "application/json")
             .with_bearer_token(access_token);
         if let Some(body) = body {
             request = request.with_json_body(Value::Object(body.clone()).to_string());
         }
-        self.http.execute(request).await
+        self.http.send(request).await
     }
 }
 
-const ERROR_MEMBERS: [&str; 4] = ["err", "error", "description", "error_description"];
-const MAX_ERROR_LENGTH: usize = 300;
+const ERROR_CODE_MEMBERS: [&str; 2] = [easyssf_core::protocol::ERR, "error"];
 
 /// What the transmitter says about a failed call, for the message of the error, which is logged
-/// and shown by the health of the receiver. Only the error code and description of an error
-/// document are taken (SSF 1.0 leaves the body of an error response open, transmitters answer
-/// with `err` and `description` or with the `error` and `error_description` of OAuth 2.0), not
-/// the body as it is: a transmitter that echoes the rejected stream configuration would put the
-/// `authorization_header` of the push endpoint into the logs.
-fn error_of(response_body: &str, request_body: Option<&Map<String, Value>>) -> String {
+/// and shown by the health of the receiver: its error code and nothing else (SSF 1.0 leaves the
+/// body of an error response open, transmitters answer with `err` or with the `error` of OAuth
+/// 2.0), if it is one easyssf knows, see [`easyssf_core::protocol::known_error_code`]: a
+/// transmitter may put anything where a code belongs, the `authorization_header` it was sent for
+/// instance. The description is text of the transmitter, which may quote the request with the
+/// `authorization_header` of the push endpoint, or a URL with a token in its query, and what
+/// such a text holds cannot be told for certain: it is not part of the message, and is logged
+/// nowhere.
+fn error_of(response_body: &str) -> String {
     let Ok(Value::Object(error)) = serde_json::from_str::<Value>(response_body) else {
         return String::new();
     };
-    let mut text = String::new();
-    for member in ERROR_MEMBERS {
-        if let Some(value) = error.get(member).and_then(Value::as_str).map(str::trim)
-            && !value.is_empty()
-        {
-            text.push_str(if text.is_empty() { ": " } else { ", " });
-            text.push_str(value);
-        }
-    }
-    if text.chars().count() > MAX_ERROR_LENGTH {
-        text = text.chars().take(MAX_ERROR_LENGTH).collect::<String>() + "...";
-    }
-    // a description may quote the request all the same
-    if let Some(secret) = request_body.and_then(authorization_header_of)
-        && !secret.is_empty()
-    {
-        text = text.replace(secret, "***");
-    }
-    text
-}
-
-/// The `authorization_header` of the delivery of a stream configuration (SSF 1.0, section 8.1.1).
-fn authorization_header_of(stream: &Map<String, Value>) -> Option<&str> {
-    stream.get("delivery")?.get("authorization_header")?.as_str()
+    ERROR_CODE_MEMBERS
+        .iter()
+        .filter_map(|member| error.get(*member).and_then(Value::as_str))
+        .find_map(easyssf_core::protocol::known_error_code)
+        .map(|code| format!(": {code}"))
+        .unwrap_or_default()
 }
 
 fn parse(body: &str) -> Result<Map<String, Value>, SsfStreamError> {
@@ -445,11 +457,7 @@ fn parse(body: &str) -> Result<Map<String, Value>, SsfStreamError> {
 }
 
 fn to_status(claims: &Map<String, Value>) -> SsfStreamStatus {
-    SsfStreamStatus {
-        stream_id: claims.get("stream_id").and_then(Value::as_str).unwrap_or("").to_owned(),
-        status: claims.get("status").and_then(Value::as_str).unwrap_or("").to_owned(),
-        reason: claims.get("reason").and_then(Value::as_str).map(str::to_owned),
-    }
+    SsfStreamStatus::from_claims(claims)
 }
 
 fn with_stream_id_query(mut endpoint: Url, stream_id: &str) -> Url {
@@ -736,7 +744,7 @@ pub type SsfStreamRegistrarListener = Arc<dyn Fn(&SsfStreamConfiguration) + Send
 
 enum RegistrarMode {
     Existing(String),
-    Managed(SsfStreamConfiguration),
+    Managed(Box<SsfStreamRequest>),
 }
 
 struct RegistrarTask {
@@ -802,14 +810,21 @@ impl SsfStreamRegistrar {
         Self::create(client, receiver_stream, RegistrarMode::Existing(stream_id.to_owned()))
     }
 
-    /// Discovers, updates or creates the stream of the receiver, see
-    /// [`SsfStreamConfiguration::push`] and [`SsfStreamConfiguration::poll`].
+    /// Discovers, updates or creates the stream of the receiver, see [`SsfStreamRequest::push`]
+    /// and [`SsfStreamRequest::poll`]. An existing stream is used as it is if it
+    /// [satisfies](SsfStreamConfiguration::satisfies) the request, and updated otherwise: also
+    /// one whose transmitter has another value, or returns none, for a property of its own that
+    /// is asked for.
     pub fn for_managed_stream(
         client: Arc<SsfStreamClient>,
         receiver_stream: Arc<SsfReceiverStream>,
-        desired_stream: SsfStreamConfiguration,
+        desired_stream: SsfStreamRequest,
     ) -> Arc<Self> {
-        Self::create(client, receiver_stream, RegistrarMode::Managed(desired_stream))
+        Self::create(
+            client,
+            receiver_stream,
+            RegistrarMode::Managed(Box::new(desired_stream)),
+        )
     }
 
     fn create(client: Arc<SsfStreamClient>, receiver_stream: Arc<SsfReceiverStream>, mode: RegistrarMode) -> Arc<Self> {
@@ -966,14 +981,17 @@ impl SsfStreamRegistrar {
                 }
                 Err(error @ SsfStreamError::IssuerMismatch { .. }) => {
                     // trying again would only find or create the same stream
-                    tracing::error!(%error, "Not using the SSF stream");
-                    *self.last_error.lock().unwrap() = Some(error.to_string());
+                    let error = error.to_string();
+                    tracing::error!(error, "Not using the SSF stream");
+                    *self.last_error.lock().unwrap() = Some(error);
                     *self.state.lock().unwrap() = SsfStreamRegistrarState::Failed;
                     return;
                 }
                 Err(error) => {
-                    *self.last_error.lock().unwrap() = Some(error.to_string());
-                    tracing::warn!(retry_in = ?delay, %error, "Could not set up the SSF stream, trying again");
+                    // shown by the health: what the stream client says itself
+                    let error = error.to_string();
+                    tracing::warn!(retry_in = ?delay, error, "Could not set up the SSF stream, trying again");
+                    *self.last_error.lock().unwrap() = Some(error);
                 }
             }
             tokio::select! {
@@ -1008,16 +1026,16 @@ impl SsfStreamRegistrar {
             RegistrarMode::Managed(desired) => desired,
         };
         let streams = self.client.streams().await?;
-        let existing = streams.iter().find(|stream| has_desired_delivery(stream, desired));
+        let existing = streams.iter().find(|stream| {
+            desired
+                .requested_delivery()
+                .is_some_and(|delivery| delivery.has_same_target_as(stream.delivery().as_ref()))
+        });
         let (stream, action, created) = match existing {
-            Some(existing)
-                if has_desired_events(existing, desired) && has_desired_authorization_header(existing, desired) =>
-            {
-                (existing.clone(), "Using existing", false)
-            }
+            Some(existing) if existing.satisfies(desired) => (existing.clone(), "Using existing", false),
             Some(existing) => (
                 self.client
-                    .update_stream(existing.stream_id().unwrap_or(""), &changes(desired))
+                    .update_stream(existing.stream_id().unwrap_or(""), desired)
                     .await?,
                 "Updated",
                 false,
@@ -1042,7 +1060,7 @@ impl SsfStreamRegistrar {
                 // differently
                 Err(error) if error.status() == 409 && streams.len() == 1 => (
                     self.client
-                        .update_stream(streams[0].stream_id().unwrap_or(""), &changes(desired))
+                        .update_stream(streams[0].stream_id().unwrap_or(""), desired)
                         .await?,
                     "Updated",
                     false,
@@ -1071,7 +1089,6 @@ impl SsfStreamRegistrar {
         tracing::info!(
             stream = stream.stream_id().unwrap_or(""),
             delivery = stream.delivery_method().unwrap_or(""),
-            endpoint = stream.delivery_endpoint_url().map(|u| u.to_string()).unwrap_or_default(),
             events = ?stream.events_delivered().iter().map(|e| event_types::alias_of(e)).collect::<Vec<_>>(),
             audience = ?stream.audience(),
             "{action} SSF stream"
@@ -1083,45 +1100,4 @@ impl SsfStreamRegistrar {
             listener(stream);
         }
     }
-}
-
-fn has_desired_events(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    let resolved = |events: Vec<String>| events.iter().map(|e| event_types::resolve(e)).collect::<HashSet<_>>();
-    resolved(stream.events_requested()) == resolved(desired.events_requested())
-}
-
-/// Whether the transmitter is known to send the `Authorization` header the receiver expects with
-/// a push (SSF 1.0, section 8.1.1, `authorization_header` of the delivery). A transmitter that
-/// does not return the header, as it is a secret, leaves that open: the delivery is sent again
-/// then, a header that was changed since the stream was created would otherwise never reach the
-/// transmitter and every push would be answered with 401.
-fn has_desired_authorization_header(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    match authorization_header_of(desired.claims()) {
-        None => true,
-        Some(desired) => authorization_header_of(stream.claims()) == Some(desired),
-    }
-}
-
-fn has_desired_delivery(stream: &SsfStreamConfiguration, desired: &SsfStreamConfiguration) -> bool {
-    if stream.delivery_method() != desired.delivery_method() {
-        return false;
-    }
-    stream.delivery_method() == Some(SsfDeliveryMethod::Poll.uri())
-        || stream.delivery_endpoint_url() == desired.delivery_endpoint_url()
-}
-
-fn changes(desired: &SsfStreamConfiguration) -> Map<String, Value> {
-    let mut changes = Map::new();
-    changes.insert(
-        "delivery".to_owned(),
-        desired.claims().get("delivery").cloned().unwrap_or(Value::Null),
-    );
-    changes.insert(
-        "events_requested".to_owned(),
-        Value::Array(desired.events_requested().into_iter().map(Value::String).collect()),
-    );
-    if let Some(description) = desired.description() {
-        changes.insert("description".to_owned(), Value::String(description.to_owned()));
-    }
-    changes
 }

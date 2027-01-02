@@ -207,6 +207,16 @@ impl SsfRiscEvent {
     }
 }
 
+impl crate::events::SsfEvent for SsfRiscEvent {
+    fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    fn payload(&self) -> &Map<String, Value> {
+        &self.payload
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};

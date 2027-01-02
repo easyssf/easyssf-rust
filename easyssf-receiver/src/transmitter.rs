@@ -1,6 +1,7 @@
 //! The transmitter as the receiver sees it: its issuer and endpoints, its metadata, the access
 //! token to call it with, and everything the receiver holds for it.
 
+use easyssf_core::uris;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use base64::Engine;
 use easyssf_core::metadata::SsfTransmitterMetadata;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Map, Value};
-use url::{Host, Url};
+use url::Url;
 
 use crate::http::{SsfHttpClient, SsfHttpRequest};
 use crate::poll::SsfPoller;
@@ -54,7 +55,9 @@ impl SsfTransmitterUnavailable {
 }
 
 /// What the issuer of a transmitter and the endpoints it publishes must look like. SSF requires
-/// `https` and an issuer without query or fragment. Loopback addresses (`localhost`, `127.0.0.1`,
+/// `https` and an issuer without query or fragment, and nothing of it logs in with a password in
+/// a URL, so user information is refused. What the policy says of a URL it refuses never names
+/// the URL: a URL of the transmitter may hold a token, and the message is logged and shown. Loopback addresses (`localhost`, `127.0.0.1`,
 /// `::1`) may use `http`, so that a transmitter on the developer's machine works;
 /// [`INSECURE`](Self::INSECURE) extends that to every host, for test setups only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,26 +93,18 @@ impl SsfTransmitterUriPolicy {
     /// `127.1` is the address `127.0.0.1` here and counts as loopback, unlike in the Java and Go
     /// libraries, which refuse it: the HTTP client connects to that very address.
     pub fn is_loopback(url: &Url) -> bool {
-        match url.host() {
-            Some(Host::Domain(name)) => {
-                let name = name.to_ascii_lowercase();
-                name == "localhost" || name.ends_with(".localhost")
-            }
-            Some(Host::Ipv4(address)) => address.is_loopback(),
-            Some(Host::Ipv6(address)) => {
-                address.is_loopback() || address.to_ipv4_mapped().is_some_and(|mapped| mapped.is_loopback())
-            }
-            None => false,
-        }
+        easyssf_core::uris::is_loopback(url)
     }
 
     /// Checks the issuer of a transmitter and returns it as a URL.
     pub fn check_issuer(&self, issuer: &str) -> Result<Url, String> {
         let url = parse(issuer, "Transmitter issuer")?;
         if url.query().is_some() || url.fragment().is_some() {
-            return Err(format!(
-                "Transmitter issuer must not have a query or fragment: {issuer}"
-            ));
+            return Err("Transmitter issuer must not have a query or fragment".to_owned());
+        }
+        if uris::has_user_information(&url) || uris::has_user_information_text(issuer) {
+            // an issuer names a transmitter, it is the iss of its SETs: nothing to log in with
+            return Err("Transmitter issuer must not have user information".to_owned());
         }
         self.check_scheme(&url, "Transmitter issuer")?;
         Ok(url)
@@ -120,7 +115,12 @@ impl SsfTransmitterUriPolicy {
     pub fn check_endpoint(&self, url: &Url, description: &str) -> Result<(), String> {
         parse(url.as_str(), description)?;
         if url.fragment().is_some() {
-            return Err(format!("{description} must not have a fragment: {url}"));
+            return Err(format!("{description} must not have a fragment"));
+        }
+        if uris::has_user_information(url) {
+            // nothing of SSF needs it, RFC 9110, section 4.2.4 deprecates it, and a password in
+            // a URL ends up where URLs do
+            return Err(format!("{description} must not have user information"));
         }
         self.check_scheme(url, description)
     }
@@ -130,7 +130,7 @@ impl SsfTransmitterUriPolicy {
         if scheme == "https" || (scheme == "http" && (self.allow_insecure_http || Self::is_loopback(url))) {
             return Ok(());
         }
-        Err(format!("{description} must use https: {url}"))
+        Err(format!("{description} must use https"))
     }
 }
 
@@ -141,9 +141,10 @@ impl Default for SsfTransmitterUriPolicy {
 }
 
 fn parse(value: &str, description: &str) -> Result<Url, String> {
-    let url = Url::parse(value).map_err(|e| format!("{description} is not a valid URI: {value} ({e})"))?;
+    // without the value: the message is logged, and shown where the configuration is refused
+    let url = Url::parse(value).map_err(|_| format!("{description} is not a valid URI"))?;
     if url.host_str().is_none_or(str::is_empty) {
-        return Err(format!("{description} must be an absolute URI with a host: {value}"));
+        return Err(format!("{description} must be an absolute URI with a host"));
     }
     Ok(url)
 }
@@ -209,8 +210,12 @@ impl SsfTransmitterMetadataResolver {
             format!("{base}{WELL_KNOWN_PATH}{path}"),
             format!("{base}{path}{WELL_KNOWN_PATH}"),
         ] {
-            let uri =
-                Url::parse(&candidate).map_err(|e| format!("Cannot derive the metadata location of {issuer}: {e}"))?;
+            let uri = Url::parse(&candidate).map_err(|e| {
+                format!(
+                    "Cannot derive the metadata location of {}: {e}",
+                    uris::for_message_text(issuer)
+                )
+            })?;
             if !uris.contains(&uri) {
                 uris.push(uri);
             }
@@ -246,13 +251,18 @@ impl SsfTransmitterMetadataResolver {
         for uri in &self.metadata_uris {
             match self.fetch(uri).await {
                 Ok(metadata) => {
-                    tracing::info!(transmitter = self.issuer, %uri, "Resolved SSF transmitter metadata");
+                    tracing::info!(
+                        transmitter = uris::for_message_text(&self.issuer),
+                        uri = uris::for_message(uri),
+                        "Resolved SSF transmitter metadata"
+                    );
                     let metadata = Arc::new(metadata);
                     *self.metadata.lock().unwrap() = Some(metadata.clone());
                     return Ok(metadata);
                 }
                 Err(failure) => {
-                    tracing::debug!(%uri, %failure, "Could not resolve SSF transmitter metadata");
+                    let uri = uris::for_message(uri);
+                    tracing::debug!(uri, failure, "Could not resolve SSF transmitter metadata");
                     failures.push(format!("{uri}: {failure}"));
                 }
             }
@@ -264,26 +274,29 @@ impl SsfTransmitterMetadataResolver {
     }
 
     async fn fetch(&self, uri: &Url) -> Result<SsfTransmitterMetadata, String> {
+        // in the words of an SsfHttpError: what another error of an HTTP client says may quote
+        // the URL it called
         let response = self
             .http
-            .execute(SsfHttpRequest::get(uri.clone()))
+            .send(SsfHttpRequest::get(uri.clone()))
             .await
             .map_err(|e| e.to_string())?;
         if !response.is_successful() {
             return Err(format!("The transmitter answered with status {}", response.status));
         }
+        // not in the words of the parser, which quotes what it stumbled over
         let claims: Map<String, Value> =
-            serde_json::from_str(&response.body).map_err(|e| format!("The metadata is not JSON: {e}"))?;
+            serde_json::from_str(&response.body).map_err(|_| "The metadata is not a JSON object".to_owned())?;
         let metadata_issuer = claims.get("issuer").and_then(Value::as_str);
         if metadata_issuer != Some(self.issuer.as_str()) {
-            return Err(format!(
-                "SSF transmitter metadata issuer '{}' does not match the configured transmitter issuer '{}'",
-                metadata_issuer.unwrap_or(""),
-                self.issuer
-            ));
+            // not the issuer the metadata names, which is text of whoever answered
+            return Err(
+                "The issuer of the SSF transmitter metadata does not match the configured transmitter issuer"
+                    .to_owned(),
+            );
         }
         let jwks_uri = match claims.get("jwks_uri").and_then(Value::as_str) {
-            Some(value) => Some(Url::parse(value).map_err(|e| format!("jwks_uri is not a valid URL: {e}"))?),
+            Some(value) => Some(Url::parse(value).map_err(|_| "jwks_uri is not a valid URL".to_owned())?),
             None => None,
         };
         let metadata = SsfTransmitterMetadata::new(self.issuer.clone(), jwks_uri, claims);
@@ -308,7 +321,7 @@ impl SsfTransmitterMetadataResolver {
             self.uri_policy
                 .check_endpoint(&endpoint, &format!("SSF transmitter metadata {name}"))?;
             if SsfTransmitterUriPolicy::is_insecure(&endpoint) && !SsfTransmitterUriPolicy::is_loopback(&endpoint) {
-                insecure.push(format!("{name} {endpoint}"));
+                insecure.push(name);
             }
         }
         if !insecure.is_empty()
@@ -337,6 +350,18 @@ pub trait SsfTransmitterTokenProvider: Send + Sync + 'static {
     /// Called when the transmitter rejected the access token (HTTP 401), so that the next call
     /// of [`access_token`](Self::access_token) returns a new one. Does nothing by default.
     async fn invalidate(&self) {}
+
+    /// What this provider has to say of a failure of its own in a message that is logged or
+    /// shown, the last error of a poll in the health of an application for instance. By default
+    /// no more than that it failed: what an application or an integration writes into an error
+    /// are its words, and may quote the URL it called. [`ClientCredentialsSsfTransmitterTokenProvider`]
+    /// answers with the message, which names the token endpoint without what may be a secret; a
+    /// provider whose messages are as careful may do the same. The error itself is the source
+    /// of what the poller and the stream management return.
+    fn reason_of(&self, failure: &SsfTransmitterUnavailable) -> String {
+        let _ = failure;
+        "the token provider failed".to_owned()
+    }
 }
 
 #[async_trait]
@@ -348,6 +373,10 @@ impl<T: SsfTransmitterTokenProvider> SsfTransmitterTokenProvider for Arc<T> {
     async fn invalidate(&self) {
         (**self).invalidate().await
     }
+
+    fn reason_of(&self, failure: &SsfTransmitterUnavailable) -> String {
+        (**self).reason_of(failure)
+    }
 }
 
 #[async_trait]
@@ -358,6 +387,10 @@ impl SsfTransmitterTokenProvider for Arc<dyn SsfTransmitterTokenProvider> {
 
     async fn invalidate(&self) {
         (**self).invalidate().await
+    }
+
+    fn reason_of(&self, failure: &SsfTransmitterUnavailable) -> String {
+        (**self).reason_of(failure)
     }
 }
 
@@ -451,6 +484,7 @@ pub struct SsfClientAssertionKey {
     key: EncodingKey,
     algorithm: Algorithm,
     key_id: Option<String>,
+    certificate_thumbprint: Option<String>,
 }
 
 impl SsfClientAssertionKey {
@@ -471,6 +505,7 @@ impl SsfClientAssertionKey {
                 key,
                 algorithm: Algorithm::RS256,
                 key_id: None,
+                certificate_thumbprint: None,
             });
         }
         let key = EncodingKey::from_ec_pem(pem).map_err(|e| {
@@ -484,6 +519,7 @@ impl SsfClientAssertionKey {
                     key,
                     algorithm,
                     key_id: None,
+                    certificate_thumbprint: None,
                 });
             }
         }
@@ -502,6 +538,7 @@ impl SsfClientAssertionKey {
             key,
             algorithm,
             key_id: None,
+            certificate_thumbprint: None,
         }
         .with_algorithm(algorithm)
     }
@@ -530,6 +567,46 @@ impl SsfClientAssertionKey {
         Ok(self)
     }
 
+    /// Makes the assertions name the certificate of the key, for an authorization server that
+    /// has a certificate registered for the client and finds it by its thumbprint instead of a
+    /// `kid`: the assertions carry the `x5t#S256` header, the SHA-256 thumbprint of the DER
+    /// encoding of the certificate (RFC 7515, section 4.1.8). Microsoft Entra ID requires it
+    /// ("Microsoft identity platform certificate credentials", which also asks for the algorithm
+    /// `PS256`, see [`with_algorithm`](Self::with_algorithm)). The `kid` is sent as well if one
+    /// was given.
+    ///
+    /// `certificate` is the certificate of the private key the assertions are signed with, in
+    /// PEM format (`-----BEGIN CERTIFICATE-----`) or in DER. Set the algorithm first: the key is
+    /// tried with the one it has.
+    ///
+    /// # Errors
+    ///
+    /// If the certificate cannot be read, or is not the one of the key.
+    pub fn with_certificate(mut self, certificate: &[u8]) -> Result<Self, String> {
+        use sha2::Digest;
+        let certificate = crate::x509::Certificate::read(certificate)?;
+        // signed and verified rather than compared: a key does not show its material
+        const PROBE: &[u8] = b"easyssf";
+        let of_the_key = certificate.decoding_key().is_some_and(|public_key| {
+            jsonwebtoken::crypto::sign(PROBE, &self.key, self.algorithm)
+                .and_then(|signature| jsonwebtoken::crypto::verify(&signature, PROBE, &public_key, self.algorithm))
+                // an error: a certificate for a key of another type
+                .unwrap_or(false)
+        });
+        if !of_the_key {
+            return Err("The certificate is not the one of the private key of the client".to_owned());
+        }
+        self.certificate_thumbprint =
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&certificate.der)));
+        Ok(self)
+    }
+
+    /// The `x5t#S256` header of the assertions, the SHA-256 thumbprint of the certificate of the
+    /// key (RFC 7515, section 4.1.8), if a [certificate](Self::with_certificate) was given.
+    pub fn certificate_thumbprint(&self) -> Option<&str> {
+        self.certificate_thumbprint.as_deref()
+    }
+
     /// The JWS algorithm of the assertions.
     pub fn algorithm(&self) -> Algorithm {
         self.algorithm
@@ -546,6 +623,7 @@ impl std::fmt::Debug for SsfClientAssertionKey {
         f.debug_struct("SsfClientAssertionKey")
             .field("algorithm", &self.algorithm)
             .field("key_id", &self.key_id)
+            .field("certificate_thumbprint", &self.certificate_thumbprint)
             .finish_non_exhaustive()
     }
 }
@@ -691,7 +769,7 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
             // draft-jones-jose-update-alg-recommendations-00, section 3.1: deprecated
             tracing::warn!(
                 client_id,
-                token_uri = %token_uri,
+                token_uri = uris::for_message(&token_uri),
                 algorithm = ?key.algorithm,
                 "The client assertions are signed with an algorithm on a 256-bit elliptic curve, which is being \
                  deprecated for JOSE; use an RSA key of 3072 bits or more or an EC key of the curve P-384"
@@ -746,7 +824,11 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
     }
 
     /// The JWT the client authenticates with: RFC 7523, section 3 for the claims, a new `jti`
-    /// each time, as the authorization server may refuse a second use.
+    /// each time, as the authorization server may refuse a second use. It is valid for a minute
+    /// from now (`iat`, `nbf`, `exp`). The `typ` header and `nbf` are optional there; Microsoft
+    /// Entra ID lists both for its certificate credentials. An authorization server that
+    /// validates `nbf` and whose clock is behind the receiver's by more than it tolerates refuses
+    /// the assertion as not yet valid.
     fn client_assertion(&self, key: &SsfClientAssertionKey) -> Result<String, SsfTransmitterUnavailable> {
         let client_id = self.client_id.as_deref().unwrap_or_default();
         let now = crate::unix_seconds((self.options.clock)());
@@ -763,15 +845,18 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
             "aud": audience,
             "jti": uuid::Uuid::new_v4().to_string(),
             "iat": now,
+            "nbf": now,
             "exp": now + Self::CLIENT_ASSERTION_LIFETIME.as_secs() as i64,
         });
         let mut header = Header::new(key.algorithm);
+        header.typ = Some("JWT".to_owned());
         header.kid = key.key_id.clone();
+        header.x5t_s256 = key.certificate_thumbprint.clone();
         jsonwebtoken::encode(&header, &claims, &key.key).map_err(|e| {
             SsfTransmitterUnavailable::caused(
                 format!(
                     "Could not sign the client assertion for the token endpoint {}",
-                    self.token_uri
+                    uris::for_message(&self.token_uri)
                 ),
                 e,
             )
@@ -786,7 +871,7 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
             SsfTransmitterUnavailable::caused(
                 format!(
                     "Could not obtain the client assertion for the token endpoint {}",
-                    self.token_uri
+                    uris::for_message(&self.token_uri)
                 ),
                 e,
             )
@@ -794,7 +879,7 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
         if assertion.trim().is_empty() {
             return Err(SsfTransmitterUnavailable::new(format!(
                 "There is no client assertion for the token endpoint {}",
-                self.token_uri
+                uris::for_message(&self.token_uri)
             )));
         }
         Ok(assertion)
@@ -851,22 +936,33 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
 
     async fn request_token(&self) -> Result<CachedToken, SsfTransmitterUnavailable> {
         let request = self.token_request().await?;
-        let unavailable = |e: BoxError| {
-            SsfTransmitterUnavailable::caused(
-                format!(
-                    "Could not obtain an access token for the SSF transmitter from {}",
-                    self.token_uri
-                ),
-                e,
-            )
+        // what went wrong is said in words of easyssf: this message is what a poll that needed
+        // the token fails with. The token endpoint is of the configuration and is named, without
+        // what may be a secret
+        let unavailable = |reason: String, source: Option<BoxError>| {
+            let message = format!(
+                "Could not obtain an access token for the SSF transmitter from {}: {reason}",
+                uris::for_message(&self.token_uri)
+            );
+            match source {
+                Some(source) => SsfTransmitterUnavailable::caused(message, source),
+                None => SsfTransmitterUnavailable::new(message),
+            }
         };
-        let response = self.http.execute(request).await.map_err(unavailable)?;
+        let response = self
+            .http
+            .send(request)
+            .await
+            .map_err(|e| unavailable(e.to_string(), Some(e.into())))?;
         if !response.is_successful() {
             return Err(unavailable(
-                format!("The token endpoint answered with status {}", response.status).into(),
+                format!("the token endpoint answered with status {}", response.status),
+                None,
             ));
         }
-        let body: Map<String, Value> = serde_json::from_str(&response.body).map_err(|e| unavailable(e.into()))?;
+        // not in the words of the parser, which quotes what it stumbled over
+        let body: Map<String, Value> = serde_json::from_str(&response.body)
+            .map_err(|e| unavailable("the token response is not a JSON object".to_owned(), Some(e.into())))?;
         let Some(token) = body
             .get("access_token")
             .and_then(Value::as_str)
@@ -874,7 +970,7 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
         else {
             return Err(SsfTransmitterUnavailable::new(format!(
                 "The token response of {} has no access_token",
-                self.token_uri
+                uris::for_message(&self.token_uri)
             )));
         };
         let expires_in = body.get("expires_in").and_then(Value::as_u64).unwrap_or(60);
@@ -890,6 +986,12 @@ impl ClientCredentialsSsfTransmitterTokenProvider {
 
 #[async_trait]
 impl SsfTransmitterTokenProvider for ClientCredentialsSsfTransmitterTokenProvider {
+    /// The message: it names the token endpoint without what may be a secret, and nothing an
+    /// HTTP client or a parser said.
+    fn reason_of(&self, failure: &SsfTransmitterUnavailable) -> String {
+        failure.message().to_owned()
+    }
+
     async fn access_token(&self) -> Result<Option<String>, SsfTransmitterUnavailable> {
         let mut cached = self.cached.lock().await;
         let now = (self.options.clock)();
@@ -1381,6 +1483,72 @@ mod tests {
                 .check_issuer("ftp://idp.example/realms/demo")
                 .is_err()
         );
+    }
+
+    /// What the policy says of a URL it refuses is logged and shown, the last error of a poll in
+    /// the health for instance: it never names the URL.
+    #[test]
+    fn rejected_urls_are_not_named_in_messages() {
+        let policy = SsfTransmitterUriPolicy::DEFAULT;
+        for (issuer, said) in [
+            ("https://idp.example/issuer?token=example-secret", "query or fragment"),
+            ("https://idp.example/issuer#example-secret", "query or fragment"),
+            ("/issuer?token=example-secret", "not a valid URI"),
+            ("https://bad host/issuer?token=example-secret", "not a valid URI"),
+            ("http://idp.example/example-secret", "must use https"),
+            ("mailto:example-secret@idp.example", "absolute URI"),
+        ] {
+            let refused = policy.check_issuer(issuer).unwrap_err();
+            assert!(refused.contains(said), "{issuer}: {refused}");
+            assert!(!refused.contains("example-secret"), "{issuer}: {refused}");
+            assert!(!refused.contains("idp.example"), "{issuer}: {refused}");
+        }
+        for (endpoint, said) in [
+            (
+                "http://idp.example/poll?token=example-secret",
+                "The poll endpoint must use https",
+            ),
+            (
+                "https://idp.example/poll?token=example-secret#example-secret",
+                "The poll endpoint must not have a fragment",
+            ),
+        ] {
+            let refused = policy
+                .check_endpoint(&Url::parse(endpoint).unwrap(), "The poll endpoint")
+                .unwrap_err();
+            assert_eq!(refused, said, "{endpoint}");
+        }
+    }
+
+    /// Nothing of SSF logs in with a password in a URL: an issuer names a transmitter, and a
+    /// poll and the stream management are authorized with an access token.
+    #[test]
+    fn rejects_user_information_in_an_issuer_and_in_an_endpoint() {
+        for policy in [SsfTransmitterUriPolicy::DEFAULT, SsfTransmitterUriPolicy::INSECURE] {
+            for issuer in [
+                "https://user:pw0rd@idp.example/issuer",
+                "https://pw0rd@idp.example/issuer",
+                // none for a parser, and written all the same
+                "https://@idp.example/issuer",
+            ] {
+                assert_eq!(
+                    policy.check_issuer(issuer).unwrap_err(),
+                    "Transmitter issuer must not have user information",
+                    "{issuer}"
+                );
+            }
+            for endpoint in ["https://user:pw0rd@idp.example/poll", "https://pw0rd@idp.example/poll"] {
+                assert_eq!(
+                    policy
+                        .check_endpoint(&Url::parse(endpoint).unwrap(), "The poll endpoint")
+                        .unwrap_err(),
+                    "The poll endpoint must not have user information",
+                    "{endpoint}"
+                );
+            }
+            // an @ in the path is none
+            assert!(policy.check_issuer("https://idp.example/tenants/a@b").is_ok());
+        }
     }
 
     #[test]

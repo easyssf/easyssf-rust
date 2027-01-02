@@ -124,11 +124,161 @@ async fn user_event_terminates_all_sessions_of_the_user() {
         complex(Some(iss_sub(IDP, "alice")), Some(opaque("s1"))),
     )
     .await;
-    assert_eq!(
-        terminated, 2,
-        "the session of the event is ignored, the user is widened"
-    );
-    assert_eq!(sessions.terminated.lock().unwrap()[0].session_id(), None);
+    assert_eq!(terminated, 2, "the user is widened to all sessions");
+    // the session by itself first: a receiver that does not find the user of the event in it
+    // would otherwise leave open the one session the transmitter names
+    let asked = sessions.terminated.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].session_id(), Some("s1"));
+    assert_eq!(asked[1].session_id(), None);
+    assert_eq!(asked[1].subject(), Some("alice"));
+}
+
+/// Records what a handler asks of it, and takes the login out of a session if it can.
+#[derive(Default)]
+struct Asked {
+    terminated: Mutex<Vec<SsfSubject>>,
+    reauthenticated: Mutex<Vec<SsfSubject>>,
+    reauthenticates: bool,
+}
+
+#[async_trait]
+impl SsfSessionTerminator for Asked {
+    async fn terminate_sessions(&self, subject: &SsfSubject) -> Result<usize, BoxError> {
+        self.terminated.lock().unwrap().push(subject.clone());
+        Ok(1)
+    }
+
+    async fn require_authentication(&self, subject: &SsfSubject, issuers: &[String]) -> Result<usize, BoxError> {
+        if !self.reauthenticates {
+            return self.terminate_sessions_within(subject, issuers).await;
+        }
+        self.reauthenticated.lock().unwrap().push(subject.clone());
+        Ok(1)
+    }
+}
+
+async fn handle(
+    transmitter: &TestTransmitter,
+    handler: SsfSessionTerminationEventHandler,
+    event_type: &str,
+    subject: Map<String, Value>,
+) {
+    processor(transmitter)
+        .handler(handler)
+        .process(&transmitter.set(event_type, Some(subject)), SsfDeliveryMethod::Push)
+        .await
+        .unwrap();
+}
+
+fn types(event_types: &[&str]) -> Vec<String> {
+    event_types.iter().map(|event_type| (*event_type).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn user_event_that_names_a_session_and_no_user_terminates_that_session() {
+    let transmitter = TestTransmitter::new();
+    let asked = Arc::new(Asked::default());
+    // nothing says whose session it is: ending no session would leave open the one the
+    // transmitter revoked
+    handle(
+        &transmitter,
+        SsfSessionTerminationEventHandler::new(asked.clone()),
+        "CaepCredentialChange",
+        complex(None, Some(opaque("session-1"))),
+    )
+    .await;
+    let terminated = asked.terminated.lock().unwrap();
+    assert_eq!(terminated.len(), 1);
+    assert_eq!(terminated[0].session_id(), Some("session-1"));
+    assert!(!terminated[0].has_user());
+}
+
+#[tokio::test]
+async fn event_type_of_both_lists_terminates_the_session_and_the_sessions_of_the_user_once_each() {
+    let transmitter = TestTransmitter::new();
+    let both = |asked: &Arc<Asked>| {
+        SsfSessionTerminationEventHandler::with_event_types(
+            asked.clone(),
+            &types(&["CaepSessionRevoked"]),
+            &types(&["CaepSessionRevoked"]),
+        )
+    };
+    // the session, where nothing says whose it is
+    let asked = Arc::new(Asked::default());
+    handle(
+        &transmitter,
+        both(&asked),
+        "CaepSessionRevoked",
+        complex(None, Some(opaque("session-1"))),
+    )
+    .await;
+    assert_eq!(asked.terminated.lock().unwrap().len(), 1);
+    assert_eq!(asked.terminated.lock().unwrap()[0].session_id(), Some("session-1"));
+    // the session and all sessions of the user, as until 0.9.0: the session also where the
+    // receiver does not find the user of the event in it
+    let asked = Arc::new(Asked::default());
+    handle(
+        &transmitter,
+        both(&asked),
+        "CaepSessionRevoked",
+        complex(Some(iss_sub(IDP, "alice")), Some(opaque("session-1"))),
+    )
+    .await;
+    let terminated = asked.terminated.lock().unwrap();
+    assert_eq!(terminated.len(), 2);
+    assert_eq!(terminated[0].session_id(), Some("session-1"));
+    assert_eq!(terminated[1].session_id(), None);
+    assert_eq!(terminated[1].subject(), Some("alice"));
+}
+
+#[tokio::test]
+async fn event_that_asks_for_a_new_login_is_not_acted_on_for_a_subject_of_another_issuer() {
+    let transmitter = TestTransmitter::new();
+    let asked = Arc::new(Asked {
+        reauthenticates: true,
+        ..Asked::default()
+    });
+    let handler = SsfSessionTerminationEventHandler::with_event_types(asked.clone(), &[], &[])
+        .reauthentication_event_types(&types(&["CaepCredentialChange"]));
+    handle(&transmitter, handler, "CaepCredentialChange", iss_sub(OTHER, "alice")).await;
+    assert!(asked.reauthenticated.lock().unwrap().is_empty());
+    assert!(asked.terminated.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn event_that_is_only_logged_ends_no_session() {
+    let transmitter = TestTransmitter::new();
+    let asked = Arc::new(Asked::default());
+    let handler = SsfSessionTerminationEventHandler::with_event_types(asked.clone(), &[], &[])
+        .logged_event_types(&types(&["CaepSessionRevoked"]));
+    handle(&transmitter, handler, "CaepSessionRevoked", iss_sub(IDP, "alice")).await;
+    assert!(asked.terminated.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn event_that_asks_for_a_new_login_ends_no_session() {
+    let transmitter = TestTransmitter::new();
+    let asked = Arc::new(Asked {
+        reauthenticates: true,
+        ..Asked::default()
+    });
+    let handler = SsfSessionTerminationEventHandler::with_event_types(asked.clone(), &[], &[])
+        .reauthentication_event_types(&types(&["CaepCredentialChange"]));
+    handle(&transmitter, handler, "CaepCredentialChange", iss_sub(IDP, "alice")).await;
+    assert_eq!(asked.reauthenticated.lock().unwrap().len(), 1);
+    assert!(asked.terminated.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminator_that_cannot_take_the_login_out_of_a_session_ends_it() {
+    let transmitter = TestTransmitter::new();
+    let asked = Arc::new(IssuerUnawareSessions::default());
+    let handler = SsfSessionTerminationEventHandler::with_event_types(asked.clone(), &[], &[])
+        .reauthentication_event_types(&types(&["CaepCredentialChange"]));
+    handle(&transmitter, handler, "CaepCredentialChange", iss_sub(IDP, "alice")).await;
+    // nobody stays logged in who should not
+    assert_eq!(asked.terminated.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -958,7 +958,15 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 name = "easyssf-core"
 version = "0.10.0-alpha.1"
 dependencies = [
+ "async-trait",
+ "encoding_rs",
+ "futures-util",
+ "reqwest 0.13.5",
  "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "subtle",
+ "tokio",
  "url",
 ]
 
@@ -970,13 +978,12 @@ dependencies = [
  "base64 0.23.1",
  "easyssf-core",
  "easyssf-test",
- "encoding_rs",
  "humantime-serde",
  "jsonwebtoken",
  "metrics",
- "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.27",
  "tokio",
@@ -1060,7 +1067,68 @@ dependencies = [
  "p384",
  "rsa 0.10.0",
  "serde_json",
+ "sha2 0.11.3",
  "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "easyssf-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-receiver",
+ "easyssf-test",
+ "getrandom 0.4.4",
+ "humantime-serde",
+ "jsonwebtoken",
+ "metrics",
+ "p256",
+ "p384",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "easyssf-transmitter-axum"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "http 1.6.0",
+ "http-body-util",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "easyssf-transmitter-sqlx"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
  "url",
  "uuid",
 ]
@@ -1203,6 +1271,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-multi-tenant-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "easyssf-transmitter-axum",
+ "example-support",
+ "http 1.6.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "example-oidc-client"
 version = "0.10.0-alpha.1"
 dependencies = [
@@ -1220,6 +1308,26 @@ dependencies = [
  "tower-sessions",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "example-relay"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-receiver",
+ "easyssf-receiver-axum",
+ "easyssf-test",
+ "easyssf-transmitter",
+ "easyssf-transmitter-axum",
+ "example-support",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1268,6 +1376,43 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "example-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "easyssf-transmitter-axum",
+ "example-support",
+ "http 1.6.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "example-wise-transmitter"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "easyssf-core",
+ "easyssf-transmitter",
+ "easyssf-transmitter-axum",
+ "example-support",
+ "http 1.6.0",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,32 @@
+[package]
+name = "example-relay"
+description = "Example: an application that is a receiver of its identity provider and a transmitter for the services behind it. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+example-support.workspace = true
+easyssf-transmitter-axum.workspace = true
+easyssf-core = { workspace = true, features = ["reqwest"] }
+easyssf-transmitter.workspace = true
+# the workspace dependency turns the default features off; the crypto backend and the HTTP client
+# that calls the identity provider are needed here
+easyssf-receiver = { workspace = true, features = ["rust-crypto", "reqwest"] }
+easyssf-receiver-axum.workspace = true
+axum = { workspace = true, features = ["tokio", "http1", "json"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["rustls", "charset", "http2", "json"] }
+
+[dev-dependencies]
+easyssf-test.workspace = true
+base64.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+# The configuration of the multi-tenant transmitter example.
+
+[server]
+# SERVER_PORT overrides the port
+port = ${SERVER_PORT:9002}
+
+[example]
+# where the receivers reach the application: the issuer of a tenant is this and /tenants/<name>
+base-url = "${BASE_URL:http://localhost:9002}"
+# the tenants the application starts with; more are added with POST /admin/tenants/<name>
+tenants = ["acme", "globex"]
+
+# no [easyssf.transmitter] table: that would describe one transmitter, and here are many

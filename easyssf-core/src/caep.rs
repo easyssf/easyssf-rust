@@ -304,6 +304,16 @@ impl SsfCaepEvent {
     }
 }
 
+impl crate::events::SsfEvent for SsfCaepEvent {
+    fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    fn payload(&self) -> &Map<String, Value> {
+        &self.payload
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
